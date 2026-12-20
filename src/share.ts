@@ -1,8 +1,8 @@
-// Packs Hum into one zip a friend can unzip and double-click: the code, its libraries, double-click
+// Packs Groat into one zip a friend can unzip and double-click: the code, its libraries, double-click
 // starters for Windows / Mac / Linux, a "START HERE" guide, and your node's internet address as a seed.
 // Your keys, chain data, phone password and settings are never included (checked before writing).
 //
-//   npm run share            writes Hum-for-friends.zip to your Desktop
+//   npm run share            writes Groat-for-friends.zip to your Desktop
 import { execFileSync } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -144,7 +144,7 @@ UPDATING TO A NEW VERSION
   old one by itself and uses the same wallet. When it's running, you can delete the old folder.
 
 GOOD TO KNOW
-  - On Windows, Hum mines on your graphics card if it has one (about 60x faster than the processor on
+  - On Windows, Groat mines on your graphics card if it has one (about 60x faster than the processor on
     our test PC). On Mac and Linux it mines on the processor; to use the graphics card there, open a
     terminal in this folder and run: npm install
     Choose processor / graphics card / both and the mining power (pause to max) on the dashboard.
@@ -157,7 +157,7 @@ GOOD TO KNOW
 export function publicReadme(md: string): string {
   return md
     .replace(/\n## v1 → v2 upgrade[\s\S]*?(?=\n## )/, '\n')
-    .replace(/\n- The GPU-mined Hum chain that came before[^\n]*\n[^\n]*/, '')
+    .replace(/\n- The GPU-mined Groat chain that came before[^\n]*\n[^\n]*/, '')
     .replace(/\n- \*\*`data-(clc|v1)\/wallet\.json`[^\n]*/g, '')
     .replace(/ \(without `data\/`, `data-v1\/` and `data-clc\/`, but \*\*with\*\* `genesis\.json`\)/, ' (without `data/`, but **with** `genesis.json`)')
     .replace(/192\.168\.\d+\.\d+/g, '192.168.1.20');
@@ -250,6 +250,6 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   } catch { /* node not running: no address built in */ }
   const r = makeSharePackage(invite);
   console.log(`Made ${r.path}  (${(r.bytes / 1e6).toFixed(1)} MB, ${r.files} files)`);
-  console.log(r.seeds.length ? `Your node's address is built in: ${r.seeds.join(', ')}` : `No address built in (open Hum to the internet first, or your friend pastes your address in).`);
+  console.log(r.seeds.length ? `Your node's address is built in: ${r.seeds.join(', ')}` : `No address built in (open Groat to the internet first, or your friend pastes your address in).`);
   console.log('No keys, wallet or chain data are included. Send it to a friend however you like.');
 }

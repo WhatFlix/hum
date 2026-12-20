@@ -120,8 +120,8 @@ const ACHIEVEMENTS: { id: string; icon: string; title: string; desc: string; don
   { id: 'first_send', icon: '💸', title: 'First send', desc: 'Send a payment', done: (s) => s.sent >= 1 },
   { id: 'got_paid', icon: '📬', title: 'Got paid', desc: 'Get paid by someone else', done: (s) => s.received >= 1 },
   { id: 'generous', icon: '🎁', title: 'Generous', desc: 'Pay 5 different people', done: (s) => s.paidPeople >= 5 },
-  { id: 'hundred', icon: '💯', title: 'Hum-dred', desc: 'Hold 100 HUM', done: (s) => s.balance >= 100 * COIN },
-  { id: 'whale', icon: '🐋', title: 'Whale', desc: 'Hold 10,000 HUM', done: (s) => s.balance >= 10_000 * COIN },
+  { id: 'hundred', icon: '💯', title: 'Centurion', desc: 'Hold 100 GROAT', done: (s) => s.balance >= 100 * COIN },
+  { id: 'whale', icon: '🐋', title: 'Whale', desc: 'Hold 10,000 GROAT', done: (s) => s.balance >= 10_000 * COIN },
   { id: 'ten_k', icon: '🏔️', title: 'Summit', desc: 'Mine 10,000 blocks', done: (s) => s.blocks >= 10_000 },
 ];
 

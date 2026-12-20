@@ -9,8 +9,8 @@
 //   POST /p2p/tx            announce a new transaction
 //   GET  /p2p/reach?port=N  "can you reach me?": dials the asker's own IP back (never anywhere else)
 //
-// Every request carries x-hum-chain (requests for another chain are refused), x-hum-node
-// (random node id, to detect connecting to ourselves) and x-hum-port (the sender's P2P port,
+// Every request carries x-groat-chain (requests for another chain are refused), x-groat-node
+// (random node id, to detect connecting to ourselves) and x-groat-port (the sender's P2P port,
 // so it can be dialled back).
 //
 // Internet hardening (see netguard.ts):
@@ -258,9 +258,9 @@ export class P2P {
       method: body === undefined ? 'GET' : 'POST',
       headers: {
         'content-type': 'application/json',
-        'x-hum-chain': CHAIN_ID,
-        'x-hum-node': this.nodeId,
-        'x-hum-port': String(this.opts.port),
+        'x-groat-chain': CHAIN_ID,
+        'x-groat-node': this.nodeId,
+        'x-groat-port': String(this.opts.port),
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: 'error',
@@ -466,9 +466,9 @@ export class P2P {
       this.bans.punish(ip, 1, 'too many requests');
       return reply(res, 429, { error: 'slow down' }, true);
     }
-    if (req.headers['x-hum-node'] === this.nodeId) return reply(res, 409, { error: 'self' });
-    // Old nodes don't send x-hum-chain; anything else must match.
-    const chainHeader = req.headers['x-hum-chain'];
+    if (req.headers['x-groat-node'] === this.nodeId) return reply(res, 409, { error: 'self' });
+    // Old nodes don't send x-groat-chain; anything else must match.
+    const chainHeader = req.headers['x-groat-chain'];
     if (chainHeader !== undefined && chainHeader !== CHAIN_ID) return reply(res, 400, { error: `this node runs ${CHAIN_ID}` }, true);
 
     let body: any;
@@ -498,7 +498,7 @@ export class P2P {
         const target = ip.includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`;
         let reachable = false;
         try {
-          const r = await fetch(`http://${target}/p2p/status`, { headers: { 'x-hum-chain': CHAIN_ID }, redirect: 'error', signal: AbortSignal.timeout(5_000) });
+          const r = await fetch(`http://${target}/p2p/status`, { headers: { 'x-groat-chain': CHAIN_ID }, redirect: 'error', signal: AbortSignal.timeout(5_000) });
           reachable = (await readCapped(r, 10_000))?.chainId === CHAIN_ID;
         } catch { /* not reachable */ }
         return reply(res, 200, { ip, port, reachable });
@@ -581,7 +581,7 @@ export class P2P {
 
   /** Learns the dial-back address of whoever is talking to us (same rules as gossip). */
   private registerInbound(req: IncomingMessage, ip: string): string | undefined {
-    const port = Number(req.headers['x-hum-port']);
+    const port = Number(req.headers['x-groat-port']);
     if (!Number.isInteger(port) || port < 1 || port > 65535 || !ip) return undefined;
     const address = ip.includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`;
     const known = this.peers.get(address);

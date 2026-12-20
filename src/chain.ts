@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BLOCK_VERSION,
-  CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
+  CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, TICKER, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
   MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME,
 } from './config.ts';
 import { addressFromPublicKey, BURN_ADDRESS, isValidAddress } from './crypto.ts';
@@ -431,7 +431,7 @@ export class Chain {
     if (this.mempool.size >= MAX_MEMPOOL) return { error: 'mempool is full' };
     if (!restoring) {
       // Spam guards: free payments cost an attacker nothing, and each pending payment slows every later check.
-      if (typeof tx.fee === 'number' && tx.fee < MIN_RELAY_FEE) return { error: `fee too low (the minimum is ${MIN_RELAY_FEE / 1e8} HUM)` };
+      if (typeof tx.fee === 'number' && tx.fee < MIN_RELAY_FEE) return { error: `fee too low (the minimum is ${MIN_RELAY_FEE / 1e8} ${TICKER})` };
       let mine = 0;
       for (const p of this.mempool.values()) if (p.from === tx.from && ++mine >= MAX_PENDING_PER_SENDER) {
         return { error: `too many unconfirmed payments from this address (${MAX_PENDING_PER_SENDER}); wait for the next block` };

@@ -1,7 +1,7 @@
 {
-  "name": "hum",
-  "version": "0.6.0",
-  "description": "Hum: a personal post-quantum cryptocurrency with fair, memory-hard CPU mining, a wallet app and block explorer",
+  "name": "groat",
+  "version": "0.7.0",
+  "description": "Groat: a community cryptocurrency with post-quantum signatures, memory-hard home mining, a wallet app and block explorer",
   "type": "module",
   "private": true,
   "engines": {

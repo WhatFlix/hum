@@ -1,4 +1,4 @@
-// Hum's proof of work (Argon2d, 2 MiB, 1 pass, 1 lane) on the graphics card, through WebGPU.
+// Groat's proof of work (Argon2d, 2 MiB, 1 pass, 1 lane) on the graphics card, through WebGPU.
 //
 // One workgroup of 32 threads computes one guess. The 2 MiB of Argon2 memory for each guess lives in
 // one big GPU buffer; the 1 KiB block being mixed lives in fast workgroup memory. Each thread owns the
@@ -39,7 +39,7 @@ function blake2bRounds(): string {
   return lines.join('\n');
 }
 
-/** The mining program for a given memory size (Hum uses POW.memoryKiB; other sizes are for experiments). */
+/** The mining program for a given memory size (Groat uses POW.memoryKiB; other sizes are for experiments). */
 function shader(BLOCKS: number): string { return /* wgsl */ `
 struct Params {
   hdr: array<vec4<u32>, 5>,   // the 80-byte block header as little-endian u32 words (nonce filled in per guess)

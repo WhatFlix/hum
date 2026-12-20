@@ -1,7 +1,7 @@
-// Hum miner: memory-hard Argon2d proof of work on the graphics card (WebGPU) and/or the processor.
+// Groat miner: memory-hard Argon2d proof of work on the graphics card (WebGPU) and/or the processor.
 //
 //   npm run mine                       rewards to the node wallet's first address
-//   npm run mine -- --address hum...   pay rewards to a specific address
+//   npm run mine -- --address groat...   pay rewards to a specific address
 //   npm run mine -- --threads 4        use at most 4 processor threads (default: one per physical core)
 //   npm run mine -- --no-gpu           never touch the graphics card
 //   npm run selftest                   check the miner's hashes match the node's, and benchmark

@@ -8,7 +8,7 @@
 //   npm run autostart -- on   also start in the background whenever you log in to Windows
 //   npm run autostart -- off
 //
-// Logs: Hum Data/logs/node.log and miner.log (rotated at 5 MB). See paths.ts for where Hum Data is.
+// Logs: Groat Data/logs/node.log and miner.log (rotated at 5 MB). See paths.ts for where Groat Data is.
 // Mining power (0 = paused … 100 %) is set from the dashboard, not here.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type WriteStream } from 'node:fs';
@@ -27,7 +27,7 @@ const MAX_LOG = 5_000_000;
 
 interface State {
   supervisor: number;
-  /** The program folder this Hum runs from (absent before 0.6). */
+  /** The program folder this Groat runs from (absent before 0.6). */
   program?: string;
   started: string;
   miner: boolean;
@@ -46,6 +46,9 @@ const alive = (pid?: number) => {
 
 /** Before 0.6 the state lived in the program folder's own data folder. */
 const legacyStateFile = join(root, 'data', 'daemon.json');
+/** Groat was called Hum until 0.7: a Hum running in the background keeps its state in "Hum Data". */
+const humStateFile = join(homedir(), 'Hum Data', 'daemon.json');
+const humStartupScript = join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'Hum.vbs');
 
 function readState(file = stateFile): State | null {
   try {
@@ -85,7 +88,7 @@ async function up(withMiner: boolean) {
   const s = running();
   if (s && sameFolder(s.program)) return console.log(`${COIN_NAME} is already running in the background (supervisor pid ${s.supervisor}).`);
   if (s) {
-    // Another copy of Hum (usually the previous version, in another folder) is running: this one takes over.
+    // Another copy of Groat (usually the previous version, in another folder) is running: this one takes over.
     stopFrom(s);
     console.log(`Stopped the ${COIN_NAME} that was running from ${s.program ?? 'another folder'}; starting this one instead.`);
   }
@@ -95,13 +98,24 @@ async function up(withMiner: boolean) {
     rmSync(legacyStateFile, { force: true });
     console.log(`Stopped the older ${COIN_NAME} that was running from this folder.`);
   }
+  const hum = readState(humStateFile);
+  if (hum && fromThisBoot(hum) && alive(hum.supervisor)) {
+    stopFrom(hum); // Hum, Groat's earlier name: same ports, so only one can run
+    rmSync(humStateFile, { force: true });
+    console.log(`Stopped Hum (${COIN_NAME}'s earlier name) that was running from ${hum.program ?? 'another folder'}.`);
+  }
+  // Hum's start-at-login would bring Hum back at the next login and block the ports: Groat takes it over.
+  if (process.platform === 'win32' && existsSync(humStartupScript) && readFileSync(humStartupScript, 'utf16le').includes('daemon.ts')) {
+    rmSync(humStartupScript, { force: true });
+    autostart('on');
+  }
   for (let i = 0; i < 20 && (await nodeAnswers()); i++) await new Promise((r) => setTimeout(r, 500));
   if (await nodeAnswers()) {
     console.error(`Another ${COIN_NAME} is already running on this computer, probably an older version in another folder.`);
     console.error(`Double-click "Stop ${COIN_NAME}" in that folder (or restart the computer), then start this one again.`);
     process.exit(1);
   }
-  // Start-at-login follows whichever copy of Hum was started last, so an update doesn't bring the old one back.
+  // Start-at-login follows whichever copy of Groat was started last, so an update doesn't bring the old one back.
   if (process.platform === 'win32' && existsSync(startupScript) && !readFileSync(startupScript, 'utf16le').includes(fileURLToPath(import.meta.url))) autostart('on');
   mkdirSync(logDir, { recursive: true });
   const child = spawn(process.execPath, ['--no-warnings', fileURLToPath(import.meta.url), 'supervise', withMiner ? '--miner' : '--no-miner'], {

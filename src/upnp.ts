@@ -133,7 +133,7 @@ export class PortMapper {
     const client = await localAddressFor(gw);
     const args = (lease: number) => ({
       NewRemoteHost: '', NewExternalPort: this.port, NewProtocol: 'TCP', NewInternalPort: this.port,
-      NewInternalClient: client, NewEnabled: 1, NewPortMappingDescription: 'Hum node', NewLeaseDuration: lease,
+      NewInternalClient: client, NewEnabled: 1, NewPortMappingDescription: 'Groat node', NewLeaseDuration: lease,
     });
     try {
       await soap(gw, 'AddPortMapping', args(this.lease));

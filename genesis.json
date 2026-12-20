@@ -1,17 +1,6 @@
 {
-  "chainId": "hum-fair-1",
-  "time": 1797726259,
-  "message": "Hum genesis - quantum-safe signatures, fair memory-hard mining, 5-second blocks",
-  "allocations": [
-    {
-      "to": "hum847ae937dd3abf884922ca85a047a39bdacbb3d8fdad88a75025a682280a612d1ec5c390",
-      "amount": 1234251000000,
-      "memo": "Carried over to Hum: Mining rewards"
-    },
-    {
-      "to": "humbfbd953df2d1990a65887139dc59b761f5a4e7487a4f8bfd9992c874022a8c2e16d9a92d",
-      "amount": 1725000000,
-      "memo": "Carried over to Hum: Savings"
-    }
-  ]
+  "chainId": "groat-1",
+  "time": 1797774189,
+  "message": "Groat genesis 20 Dec 2026 - money made common: nothing pre-mined, nothing pre-sold",
+  "allocations": []
 }

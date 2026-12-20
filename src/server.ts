@@ -708,7 +708,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     if (origin && origin !== `http://${host}`) throw new HttpError(403, 'forbidden origin');
     // Other websites can't send an Origin with plain GETs (images, scripts), but browsers do say where a
     // request came from. Only opening a page directly (typing it, a bookmark, a scanned QR code) may come
-    // from elsewhere; everything else must come from Hum's own pages.
+    // from elsewhere; everything else must come from Groat's own pages.
     const site = req.headers['sec-fetch-site'];
     const opened = req.method === 'GET' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
     if ((site === 'cross-site' || site === 'same-site') && !opened) throw new HttpError(403, 'forbidden cross-site request');
@@ -750,7 +750,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     }
     // The recovery phrase and backup files never leave the PC: phones can only see the backup status.
     if (url.pathname.startsWith('/api/backup/')) {
-      if (phone) throw new HttpError(403, 'open Hum on your PC to see or change backups');
+      if (phone) throw new HttpError(403, 'open Groat on your PC to see or change backups');
       const r = await backupRoute(method, url.pathname, body);
       if (r !== undefined) return send(res, 200, r);
     }

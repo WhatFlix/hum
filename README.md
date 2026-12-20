@@ -1,52 +1,59 @@
-# Hum (HUM)
+# Groat (GROAT)
 
 A small proof-of-work cryptocurrency that friends run on their own computers: quantum-safe signatures
 (ML-DSA-65), memory-hard Argon2d mining on the graphics card or the processor, 5-second blocks, and a
 wallet app for your PC and phone.
 
-> **Hum is an experiment between friends.** It isn't for sale, it may never be worth anything, and it
+**A fair launch.** Groat's first block, on 20 December 2026, gave nobody anything: no founder coins,
+no premine, no sale. Every GROAT is mined, 0.5 per block, halving about every 3 years and 4 months, up
+to 21,000,000. Groat grew out of a test coin called Hum; Hum's balances did not carry over.
+
+> **Groat is an experiment between friends.** It isn't for sale, it may never be worth anything, and it
 > hasn't had an independent security review. Don't put anything into it you can't afford to lose.
 
-How it works, the numbers behind it and its known limits: [the Hum whitepaper](WHITEPAPER.md).
+How it works, the numbers behind it and its known limits: [the Groat whitepaper](WHITEPAPER.md).
 
 ## Download
 
-**[Download Hum.zip](https://github.com/WhatFlix/hum/releases/latest/download/Hum.zip)** (about 16 MB; Windows, Mac and Linux)
+**[Download Groat.zip](https://github.com/WhatFlix/hum/releases/latest/download/Groat.zip)** (about 16 MB; Windows, Mac and Linux)
 
 1. Install Node.js 24.7 or newer from [nodejs.org](https://nodejs.org).
-2. Unzip it, then double-click **Start Hum** (`.bat` on Windows, `.command` on Mac and Linux).
+2. Unzip it, then double-click **Start Groat** (`.bat` on Windows, `.command` on Mac and Linux).
    Your dashboard opens in the browser and your own wallet is created.
 3. **Write down your 24-word recovery phrase** when the dashboard asks. It gets your coins back on any
    computer if yours is lost.
 4. To join the network, paste the address of a friend's node in **Network → Link another PC**.
 
-**Updating:** unzip the new version anywhere and double-click **Start Hum** there. It stops the old one and
-keeps your wallet, which lives in a separate "Hum Data" folder.
+**Updating:** unzip the new version anywhere and double-click **Start Groat** there. It stops the old one and
+keeps your wallet, which lives in a separate "Groat Data" folder. **Coming from Hum:** your Hum wallet
+(same keys and recovery phrase) is copied over on the first start; Hum balances don't carry over.
 
 The download carries the graphics-card library for Windows. On Mac and Linux, run `npm install` in the
-folder to mine on the graphics card too; without it, Hum mines on the processor.
+folder to mine on the graphics card too; without it, Groat mines on the processor.
 
 ## Keeping your coins safe
 
-- **Your wallet and chain live in "Hum Data"** in your user folder (`C:\Users\<you>\Hum Data`, or
-  `~/Hum Data` on Mac and Linux), never in the program folder. Deleting, moving or replacing the program
+- **Your wallet and chain live in "Groat Data"** in your user folder (`C:\Users\<you>\Groat Data`, or
+  `~/Groat Data` on Mac and Linux), never in the program folder. Deleting, moving or replacing the program
   folder (an update, tidying Downloads) can't touch your coins. Set `HUM_DATA` or pass `--data` to use
   another folder.
 - **Recovery phrase.** Every wallet has 24 words (the standard BIP39 English word list). The dashboard asks
   you to write them down on paper and type three back. Those words rebuild your wallet on any computer:
   Wallet → Backup & restore → Restore a wallet. Anyone who sees them can take your coins.
-- **Automatic copies.** Every change to the wallet is also saved as a dated copy in `Hum Data/backups`
+- **Automatic copies.** Every change to the wallet is also saved as a dated copy in `Groat Data/backups`
   (newest 30 kept), and the chain is copied there every 3 hours. If `wallet.json` or `blocks.jsonl` goes
-  missing, Hum brings it back from those copies by itself.
+  missing, Groat brings it back from those copies by itself.
 - **Backup file.** Wallet → Backup & restore → Download backup file saves every key in one small file,
   optionally locked with a password (scrypt + AES-256-GCM). Keep it on a USB stick or another device.
 - **Older keys.** Wallets from before 0.6 also hold keys made at random, which the phrase can't rebuild.
   The dashboard marks them OLD KEY and has a button that moves their coins to your Main address.
 - **Updating.** Unzip the new version anywhere and start it: it stops the old one by itself and uses the
-  same Hum Data. Coming from 0.5 or older, the first start finds the old `data` folder (in Desktop,
-  Downloads, Documents or the program folder itself) and copies it into Hum Data, leaving the old one as it was.
+  same Groat Data.
+- **Coming from Hum.** The first start copies your Hum wallet (same keys, same recovery phrase) into
+  Groat Data, and stops Hum and its start-at-login. Your addresses now begin with `groat`. Hum's chain is
+  left where it was: Groat is a fresh chain, so Hum balances don't carry over.
 - **The chain needs a second home too.** Your phrase rebuilds keys, but balances live in the chain. If yours
-  is the only node, keep a copy of Hum Data on a USB stick, or get a friend running Hum.
+  is the only node, keep a copy of Groat Data on a USB stick, or get a friend running Groat.
 
 ## Run it from source
 
@@ -54,7 +61,7 @@ Needs Node.js 24.7 or newer (for built-in Argon2). In the project folder:
 
 ```powershell
 npm install
-npm run install-app  # optional: copy Hum to C:\Users\<you>\Hum, start it there, and keep it out of Downloads
+npm run install-app  # optional: copy Groat to C:\Users\<you>\Groat, start it there, and keep it out of Downloads
 npm start            # terminal 1: the node + web UI at http://127.0.0.1:7777
 npm run mine         # terminal 2: the miner
 ```
@@ -68,7 +75,7 @@ npm run down               # stop everything
 npm run autostart -- on    # also start in the background every time you log in to Windows (off: -- off)
 ```
 
-Logs go to `Hum Data/logs/`. **Mining power** (Pause, 25 %, 50 %, 75 %, Max) is set from the dashboard, on the PC or
+Logs go to `Groat Data/logs/`. **Mining power** (Pause, 25 %, 50 %, 75 %, Max) is set from the dashboard, on the PC or
 your phone, and the miner picks it up within a second. Lower power means fewer processor threads mine (cooler, quieter).
 
 ### Install it as an app
@@ -81,13 +88,13 @@ your phone, and the miner picks it up within a second. Lower power means fewer p
   would drain the battery and heat the phone.
 
 Other commands: `npm run selftest` (checks the miner's hashes, then benchmarks),
-`npm run mine -- --threads N`, `npm run mine -- --address hum...` (pay rewards elsewhere).
+`npm run mine -- --threads N`, `npm run mine -- --address groat...` (pay rewards elsewhere).
 
 
 
 ## @names, levels and achievements
 
-- **@names:** claim one on the **Me** tab (3-15 letters, numbers or _, plus an emoji avatar). A claim is a 1 HUM
+- **@names:** claim one on the **Me** tab (3-15 letters, numbers or _, plus an emoji avatar). A claim is a 1 GROAT
   payment to the burn address with the memo `@name 🦊`, so names live on the chain: first claim wins, every node
   agrees, and people can pay `@name` instead of a 75-character address. Claiming again changes your avatar.
   The coins are burned (nobody can spend them), so nobody can grab every name for free. See [src/social.ts](src/social.ts).
@@ -138,31 +145,36 @@ No coin is fully "AI-proof": anyone with more money can still buy more computers
 
 | Piece | Details |
 |---|---|
-| Proof of work | SHA-256 over an 80-byte header. Hash must be ≤ the target. |
+| Proof of work | Argon2d (2 MiB, 1 pass) over an 80-byte header. Hash must be ≤ the target. |
 | Block time | 5 s target, difficulty retargets every 20 blocks (max 4× per step). |
-| Supply | 2 HUM per block, halving every 5,250,000 blocks (~10 months) → 21,000,000 HUM max from mining, plus the balances carried over from v1. 1 HUM = 10⁸ units. |
-| Keys | **Post-quantum:** ML-DSA-65 signatures (NIST FIPS 204). Any other key type is rejected. Address = `hum` + full 32-byte SHA-256 of the key + 4-byte checksum (typos are rejected). A payment is ~7 KB, so blocks hold up to 500. |
-| Genesis | `genesis.json` defines the first block, including balances carried over from the v1 chain. It's part of the rules: every node needs the identical file. |
+| Supply | 0.5 GROAT per block, halving every 21,000,000 blocks (~3 years 4 months) → 21,000,000 GROAT max, all of it mined. Nothing was allocated at launch. 1 GROAT = 10⁸ units. |
+| Keys | **Post-quantum:** ML-DSA-65 signatures (NIST FIPS 204). Any other key type is rejected. Address = `groat` + full 32-byte SHA-256 of the key + 4-byte checksum (typos are rejected). A payment is ~7 KB, so blocks hold up to 500. |
+| Genesis | `genesis.json` defines the first block: chain id `groat-1`, its time and message, and an empty allocation list. It's part of the rules: every node needs the identical file. |
 | Transactions | Account model: from-key, to-address, amount, fee, nonce (stops replays), memo, signature. |
-| Miner | JS computes the SHA-256 midstate of the first 64 header bytes; a generated, fully unrolled WGSL compute shader finishes the hash for ~2²⁸ nonces per dispatch. When the 2³² nonce space runs out it rolls the timestamp. |
-| Storage | In `Hum Data`: `blocks.jsonl` (every block, re-verified on startup), `wallet.json` (keys and recovery phrase), `peers.json`, `backups/`. |
+| Miner | Argon2d on the processor (one worker per core) and, through WebGPU, on the graphics card. Every graphics-card result is re-checked on the processor before it is sent. |
+| Storage | In `Groat Data`: `blocks.jsonl` (every block, re-verified on startup), `wallet.json` (keys and recovery phrase), `peers.json`, `backups/`. |
 | Network | Nodes talk JSON over HTTP on port 7778. New blocks and transactions are relayed to every peer; peers share their peer lists; every 5 s each node checks its peers and downloads any chain with more total work. |
 | Forks | When two miners find blocks at once, the branch with the most cumulative work wins. The losing node undoes its blocks (balances restored exactly), switches over, and puts their payments back in the mempool to be mined again. |
 
+## History
 
-## Open Hum on your phone
+ClaudeCoin (SHA-256 on the graphics card, ECDSA keys) became Hum (post-quantum keys, Argon2d, 5-second
+blocks), which became Groat on 20 December 2026: same software, a new name, and a fresh chain that started
+with nothing in it. The tool used for the rename to Hum is kept in `src/rebrand.ts` for reference.
+
+## Open Groat on your phone
 
 1. On the PC dashboard, click **📱 Phone** (top bar) or **Network → Show QR code**.
 2. With the phone on the **same Wi-Fi**, point its camera at the code and tap the link. It's signed in.
 3. Add it to the home screen for an app icon: iPhone Safari **Share → Add to Home Screen**, Android Chrome **⋮ → Add to Home screen**.
 
 Each code works once and expires after 10 minutes, and codes can only be made on the PC itself.
-No camera? Open the address shown under the code and enter the phone password (in `Hum Data/phone-password.txt`).
+No camera? Open the address shown under the code and enter the phone password (in `Groat Data/phone-password.txt`).
 Deleting that file and restarting signs every phone out. The phone connection isn't encrypted, so only use it on Wi-Fi you trust.
 
 ## Connect a second PC
 
-1. Copy this folder to the other PC (with `genesis.json`), then `npm install`. Your wallet isn't in it: it's in Hum Data.
+1. Copy this folder to the other PC (without any data folders, but **with** `genesis.json`), then `npm install`.
 2. On the first PC, `npm start` prints a line like `Other PCs can connect to: 192.168.1.20:7778`.
 3. On the second PC: `npm start -- --peers 192.168.1.20:7778`, or paste that address into the
    **Network** card in the web UI. It downloads and verifies the whole chain, then stays in sync.
@@ -173,16 +185,16 @@ Allow it on **Private networks** only. Node options: `--p2p-port 0` turns networ
 `--p2p-host 127.0.0.1` keeps it on this PC only; `--port` / `--p2p-port` / `--data` let you run
 several nodes on one PC.
 
-## Share Hum with a friend
+## Share Groat with a friend
 
-Network tab → **📦 Make a Hum package for a friend** (or `npm run share`) writes **Hum-for-friends.zip** (about 1 MB) to your Desktop.
-Your friend installs Node.js 24+, unzips it and double-clicks **Start Hum** (`.bat` on Windows, `.command` on Mac/Linux); `START HERE.txt` walks them through it.
+Network tab → **📦 Make a Groat package for a friend** (or `npm run share`) writes **Groat-for-friends.zip** (about 16 MB) to your Desktop.
+Your friend installs Node.js 24+, unzips it and double-clicks **Start Groat** (`.bat` on Windows, `.command` on Mac/Linux); `START HERE.txt` walks them through it.
 
 - It holds the code and its libraries, so there's no `npm install`, plus your node's internet address in `seeds.json` when you're open to the internet.
 - It never holds keys, wallets, chain data, settings or the phone password: [src/share.ts](src/share.ts) refuses to write the zip if anything like that slips in. Each friend gets a brand-new wallet.
 - Your IPv6 address can change (e.g. when a Starlink dish restarts). Make a fresh package, or send the new address from the card, which they paste in Network → Link another PC.
 
-## Open Hum to the internet (friends anywhere)
+## Open Groat to the internet (friends anywhere)
 
 Off by default. In the dashboard: **Network → 🌍 Internet → Open to the internet**.
 
@@ -193,7 +205,7 @@ Off by default. In the dashboard: **Network → 🌍 Internet → Open to the in
 - **If your router doesn't do UPnP** (many have it switched off), the card shows how to forward
   TCP port 7778 to this PC by hand in the router's settings. Forward only that one port.
 - **If your provider uses CGNAT** (a shared public IPv4 address, e.g. **Starlink**), IPv4 port forwarding can't work.
-  Hum then uses your own **IPv6** address instead: the node listens on IPv4 and IPv6, and the card's invite shows
+  Groat then uses your own **IPv6** address instead: the node listens on IPv4 and IPv6, and the card's invite shows
   `[your IPv6]:7778`. Friends need IPv6 too. Without it, they open 7778 on their router and you connect out to them.
 - **"Home only" really is home only:** with the switch off, connections from outside your home network are refused.
 - Once a peer outside your home confirms it can reach you, the card turns green and shows an
@@ -206,7 +218,7 @@ What protects a node that strangers can reach ([src/p2p.ts](src/p2p.ts), [src/ne
 
 - Per-IP rate limits, at most 128 connections, request size caps, and half-sent requests dropped after 10 s.
 - Misbehaviour points per IP: an invalid block or a forged signature gets that IP banned for 24 hours.
-- Requests for another chain (`x-hum-chain` header) are refused straight away.
+- Requests for another chain (`x-groat-chain` header) are refused straight away.
 - Addresses learned from other nodes are only used if they're public IPs on ports ≥ 1024, so nobody can
   aim your node at your router or other devices at home. Home addresses are only shared with home peers.
 - At most 2 learned peers from the same network block, and dead peers are dropped, so one attacker can't fill every slot.
@@ -219,7 +231,7 @@ difficulty, reorgs), [src/p2p.ts](src/p2p.ts) (networking), [src/netguard.ts](sr
 
 ## Power cuts
 
-Hum is built to survive the power going off at any moment:
+Groat is built to survive the power going off at any moment:
 
 - Blocks are forced onto the disk as each one is saved. If a power cut leaves the last one half-written,
   the node keeps every good block on its next start, saves the damaged file next to it
@@ -229,24 +241,20 @@ Hum is built to survive the power going off at any moment:
   broken one. The wallet also keeps a twin, `wallet.json.bak`, used automatically if
   `wallet.json` is damaged, plus dated copies in `backups/`. If every copy is damaged, the node stops and
   changes nothing rather than start a new, empty wallet.
-- With start-at-login on, Hum starts again as soon as Windows signs in. For the PC to switch itself back on
+- With start-at-login on, Groat starts again as soon as Windows signs in. For the PC to switch itself back on
   when the power returns, turn on the motherboard's "power on after AC loss" option in its BIOS/UEFI setup.
 - Still keep your recovery phrase on paper and a backup file off the PC: copies on the same disk don't help
   if the disk itself fails.
 
 ## Things to know
 
-- **`Hum Data/wallet.json` holds your private keys and recovery phrase unencrypted** (quantum-safe doesn't help if someone copies the file). Anyone with a copy can spend the coins, so never send that folder to anyone.
+- **`Groat Data/wallet.json` holds your private keys and recovery phrase unencrypted** (quantum-safe doesn't help if someone copies the file). Anyone with a copy can spend the coins, so never send that folder to anyone.
 - The wallet/web UI port (7777) only listens on 127.0.0.1 and refuses requests from other websites, so only you
   can use the wallet. The P2P port (7778) is open to your network but only serves public chain data.
-- The internet protections above make Hum much harder to knock over, but it **hasn't had an independent security
+- The internet protections above make Groat much harder to knock over, but it **hasn't had an independent security
   review**. Don't let anyone put serious money into it until it has. A large miner can still outmine everyone
   (a "51% attack"); that's true of every proof-of-work coin until it has many miners.
 - Traffic between nodes isn't encrypted. It only carries public chain data, and every block and payment is
   signed and checked, so a snooper can't change anything, only see what's public anyway.
-- Changing anything in `src/config.ts` or `genesis.json` invalidates existing blocks. Delete `Hum Data/blocks.jsonl` and `Hum Data/backups/blocks-copy-*` to start over (keep `wallet.json`).
+- Changing anything in `src/config.ts` or `genesis.json` invalidates existing blocks. Delete `Groat Data/blocks.jsonl` and `Groat Data/backups/blocks-copy-*` to start over (keep `wallet.json`).
 - Mining keeps several processor cores busy (at low priority); use the dashboard's mining power to turn it down.
-
-## License
-
-MIT. See [LICENSE](LICENSE). Use it, change it and share it, keeping the copyright notice.

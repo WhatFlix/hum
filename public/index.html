@@ -10,7 +10,7 @@
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-<title>Hum</title>
+<title>Groat</title>
 <style>
   :root {
     --bg: #06070b; --panel: rgba(18, 20, 29, .72); --panel-solid: #12141d; --raise: rgba(255,255,255,.035);
@@ -360,7 +360,7 @@
 </head>
 <body>
 <header>
-  <div class="brand"><div class="gem"><i></i></div><span class="coin-name">Hum</span> <small class="tk">HUM</small><span class="badges"><span class="qs" title="Every payment is signed with ML-DSA-65 (NIST FIPS 204), a post-quantum signature scheme">⚛ QUANTUM-SAFE</span><span class="qs fair" title="Mined with Argon2d, 2 MiB of memory per guess: Bitcoin mining machines (ASICs) can't run it; processors and graphics cards can">⛏ MEMORY-HARD</span></span></div>
+  <div class="brand"><div class="gem"><i></i></div><span class="coin-name">Groat</span> <small class="tk">GROAT</small><span class="badges"><span class="qs" title="Every payment is signed with ML-DSA-65 (NIST FIPS 204), a post-quantum signature scheme">⚛ QUANTUM-SAFE</span><span class="qs fair" title="Mined with Argon2d, 2 MiB of memory per guess: Bitcoin mining machines (ASICs) can't run it; processors and graphics cards can">⛏ MEMORY-HARD</span></span></div>
   <nav id="nav">
     <button data-view="dash" class="on"><span class="full">Dashboard</span><span class="short">Home</span></button>
     <button data-view="wallet">Wallet</button>
@@ -368,7 +368,7 @@
     <button data-view="network">Network</button>
     <button data-view="me">Me</button>
   </nav>
-  <button class="btn ghost sm pc-only" id="phoneBtn" type="button" title="Open Hum on your phone">📱 Phone</button>
+  <button class="btn ghost sm pc-only" id="phoneBtn" type="button" title="Open Groat on your phone">📱 Phone</button>
   <button class="me-chip" id="meChip" data-nav="me" title="Your profile"><span class="av" id="chipAv">🙂</span><span class="nm" id="chipName">Me</span><span class="lv" id="chipLv"></span></button>
   <div class="pill"><span class="dot" id="dot"></span><span id="status">connecting…</span></div>
   <button class="btn ghost sm" id="installBtn" hidden>⤓ Install app</button>
@@ -416,7 +416,7 @@
       <div class="card balance c4">
         <div>
           <h2>Wallet balance <a class="r" data-nav="wallet">Open wallet →</a></h2>
-          <div class="bal-big num" id="balBig">—<small class="tk">HUM</small></div>
+          <div class="bal-big num" id="balBig">—<small class="tk">GROAT</small></div>
           <div class="chips">
             <span class="chip up" id="chipToday">+<b>0</b> today</span>
             <span class="chip"><b id="chipAddrs">0</b> addresses</span>
@@ -458,14 +458,14 @@
     <div class="grid">
       <div class="card c5">
         <h2>Your addresses <button class="btn ghost sm" id="newAddr">+ New address</button></h2>
-        <div class="bal-big num" id="wTotal">—<small class="tk">HUM</small></div>
+        <div class="bal-big num" id="wTotal">—<small class="tk">GROAT</small></div>
         <div id="wList"></div>
       </div>
       <div class="card c7">
-        <h2>Send <span class="tk">HUM</span></h2>
+        <h2>Send <span class="tk">GROAT</span></h2>
         <form id="sendForm">
           <label>From<select id="fFrom"></select></label>
-          <label>To @name or address<input id="fTo" class="mono" placeholder="@name or hum…" required autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+          <label>To @name or address<input id="fTo" class="mono" placeholder="@name or groat…" required autocomplete="off" spellcheck="false" autocapitalize="none"></label>
           <div class="hint" id="toHint"></div>
           <div class="two">
             <label>Amount<div class="field"><input id="fAmount" placeholder="0.00" required inputmode="decimal" autocomplete="off"><button class="btn ghost sm max" type="button" id="maxBtn">MAX</button></div></label>
@@ -515,8 +515,8 @@
           <div class="hint" id="cHint">3–15 letters, numbers or _</div>
           <label>Avatar</label>
           <div class="emojis" id="cEmojis"></div>
-          <button class="btn primary" id="claimBtn">Claim for 1 HUM</button>
-          <div class="msg" id="claimMsg">Names live on the blockchain, so every Hum node knows it's you. The 1 HUM is burned for good, so nobody can grab every name.</div>
+          <button class="btn primary" id="claimBtn">Claim for 1 GROAT</button>
+          <div class="msg" id="claimMsg">Names live on the blockchain, so every Groat node knows it's you. The 1 GROAT is burned for good, so nobody can grab every name.</div>
         </form>
       </div>
       <div class="card c7">
@@ -581,7 +581,7 @@
         <h2>🌍 Internet <span class="r muted" id="inetSub"></span></h2>
         <div class="grid" style="gap:18px">
           <div class="c6" style="min-width:0">
-            <p class="muted" style="font-size:13px;margin:0">Let friends anywhere join the Hum network. Only the network port (7778) opens: your wallet and phone dashboard stay on your home Wi-Fi.</p>
+            <p class="muted" style="font-size:13px;margin:0">Let friends anywhere join the Groat network. Only the network port (7778) opens: your wallet and phone dashboard stay on your home Wi-Fi.</p>
             <div class="net-state" id="inetState"><span class="ic">🏠</span><span><b>Home network only</b>Friends outside your home can't connect yet.</span></div>
             <div class="power pc-only" id="inetSwitch" role="group" aria-label="Open to the internet" style="margin-top:0">
               <button type="button" data-inet="off">Home only</button><button type="button" data-inet="on">Open to the internet</button>
@@ -591,12 +591,12 @@
           </div>
           <div class="c6" style="min-width:0">
             <h2 style="font-size:15px">Invite a friend</h2>
-            <button class="btn primary pc-only" id="shareBtn" type="button" style="width:100%">📦 Make a Hum package for a friend</button>
+            <button class="btn primary pc-only" id="shareBtn" type="button" style="width:100%">📦 Make a Groat package for a friend</button>
             <div class="msg" id="shareMsg"></div>
             <ol class="netsteps">
-              <li>Send them <b>Hum-for-friends.zip</b> (WhatsApp, Google Drive, email: it's about 1 MB).</li>
+              <li>Send them <b>Groat-for-friends.zip</b> (WhatsApp, Google Drive, email: it's about 16 MB).</li>
               <li>They install Node.js 24 or newer from nodejs.org.</li>
-              <li>They unzip it and double-click <b>Start Hum</b>. That's it.</li>
+              <li>They unzip it and double-click <b>Start Groat</b>. That's it.</li>
             </ol>
             <p class="muted" style="font-size:12px;margin:10px 0 4px">Your address is built into the package. If theirs shows 0 peers, they paste this in Network → Link another PC:</p>
             <div class="invite" id="inviteCmd">Open to the internet first to get your invite.</div>
@@ -619,7 +619,7 @@ const COIN = 1e8;
 const MONO = getComputedStyle(document.documentElement).getPropertyValue('--mono').trim();
 const SANS = getComputedStyle(document.documentElement).getPropertyValue('--sans').trim();
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
-let TK = 'HUM'; // ticker, replaced by the node's
+let TK = 'GROAT'; // ticker, replaced by the node's
 const S = { seenTx: new Set(), walletLoaded: false, stats: null, info: null, blocks: [], wallet: [], my: new Set(), peers: [], history: [], activity: [], tip: '', loaded: false, older: [] };
 
 // ---------- formatting ----------
@@ -676,7 +676,7 @@ const sound = {
     if (kind === 'send') this.tone(880, 0, 0.35, 'sine', 0.09, 220);
     if (kind === 'win') [523, 659, 784, 1047, 1319].forEach((f, i) => this.tone(f, i * 0.08, 0.5, 'triangle', 0.07));
   },
-  /** A soft two-note drone while your miner runs: Hum, literally. */
+  /** A soft two-note drone while your miner runs. */
   hum(running) {
     const want = this.humOn() && running && !document.hidden;
     if (want && !this.humNodes && this.ensure()) {
@@ -1258,7 +1258,7 @@ async function loadInternet() {
   if (n.reach?.reachable) { cls = 'good'; ic = '🌍'; head = 'Open to the internet'; sub = 'Checked by ' + esc(n.reach.checkedBy) + ': people anywhere can connect.'; }
   else if (n.openToInternet && n.ipv6?.length && (r.state === 'failed' || r.cgnat)) {
     cls = ''; ic = '🛰️'; head = 'Open over IPv6, waiting for a friend to confirm';
-    sub = 'Your provider shares its IPv4 address between customers (Starlink does this), so Hum uses your own IPv6 address instead. It turns fully green when the first friend connects.';
+    sub = 'Your provider shares its IPv4 address between customers (Starlink does this), so Groat uses your own IPv6 address instead. It turns fully green when the first friend connects.';
     help = `<ol class="netsteps"><li>Friends need IPv6 on their internet too (most home broadband has it; they can check at test-ipv6.com).</li>
       <li>Your IPv6 address can change when the Starlink dish restarts: this card always shows the current one.</li>
       <li>Friend has no IPv6? They open port 7778 on their own router and you add their address under <b>Link another PC</b>.</li></ol>`;
@@ -1354,7 +1354,7 @@ async function search(q) {
   q = q.trim().toLowerCase(); if (!q) return;
   try {
     if (/^#?\d+$/.test(q)) return await showBlock(q.replace('#', ''));
-    if (q.startsWith(S.info?.addressPrefix ?? 'hum')) return await showAddress(q);
+    if (q.startsWith(S.info?.addressPrefix ?? 'groat')) return await showAddress(q);
     if (/^[0-9a-f]{64}$/.test(q)) { try { return await showBlock(q); } catch { return await showTx(q); } }
     throw new Error('Enter a block height, block hash, tx id or address');
   } catch (e) { openModal(`<h3>Nothing found ${closeBtn}</h3><p class="muted">${esc(e.message)}</p>`); }
@@ -1434,11 +1434,11 @@ $('shareBtn').addEventListener('click', async () => {
     msg.className = 'msg ok';
     msg.innerHTML = `Saved to your Desktop: <b>${esc(r.path.split(/[\\/]/).pop())}</b> (${(r.bytes / 1e6).toFixed(1)} MB)${r.seeds.length ? ' with your address built in' : ''}. <a id="shareShow" href="#">Show in folder</a>`;
     $('shareShow').addEventListener('click', (e) => { e.preventDefault(); api('/api/share/show', {}); });
-    toast('Package ready', 'Hum-for-friends.zip is on your Desktop', '', '📦');
+    toast('Package ready', 'Groat-for-friends.zip is on your Desktop', '', '📦');
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
 });
 $('inviteCopy').addEventListener('click', async () => {
-  try { await navigator.clipboard.writeText($('inviteCopy').dataset.cmd); toast('Address copied', 'Send it to a friend with the Hum package', '', '🌍'); }
+  try { await navigator.clipboard.writeText($('inviteCopy').dataset.cmd); toast('Address copied', 'Send it to a friend with the Groat package', '', '🌍'); }
   catch { $('inetMsg').className = 'msg err'; $('inetMsg').textContent = 'Copy blocked by the browser: select the text and copy it.'; }
 });
 $('peerForm').addEventListener('submit', async (e) => {
@@ -1470,13 +1470,13 @@ if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.reg
 show(['dash', 'wallet', 'explorer', 'network', 'me'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dash');
 // ================= BACKUP & RESTORE =================
 const units = (n) => `${Math.floor(n / 1e8)}.${String(n % 1e8).padStart(8, '0')}`;
-const FEE = 10000; // 0.0001 HUM
+const FEE = 10000; // 0.0001 GROAT
 async function loadBackup() {
   const b = S.backup = await api('/api/backup');
   const old = b.oldKeys.filter((k) => k.balance > 0);
   const oldTotal = old.reduce((t, k) => t + k.balance, 0);
   $('backupBanner').hidden = !!b.phraseConfirmed;
-  if (document.body.classList.contains('on-phone')) $('bannerSub').textContent = 'Open Hum on your PC and go to Wallet → Backup & restore. It takes 2 minutes and gets every coin back if the PC is lost.';
+  if (document.body.classList.contains('on-phone')) $('bannerSub').textContent = 'Open Groat on your PC and go to Wallet → Backup & restore. It takes 2 minutes and gets every coin back if the PC is lost.';
   const row = (cls, st, html) => `<div class="bk-row ${cls}"><div class="st">${st}</div><div>${html}</div></div>`;
   $('bkRows').innerHTML = [
     b.phraseConfirmed
@@ -1488,14 +1488,14 @@ async function loadBackup() {
     row(b.walletCopies ? 'good' : 'warn', b.walletCopies ? '✓' : '!', `<b>Automatic copies:</b> ${b.walletCopies} wallet cop${b.walletCopies === 1 ? 'y' : 'ies'}${b.lastChainCopy ? `, chain copied ${ago(Date.parse(b.lastChainCopy) / 1000)}` : ', first chain copy within a few minutes'}. They're in the <b>backups</b> folder inside <span class="mono">${esc(b.dataDir)}</span>, which updates never touch.`),
     b.peers
       ? row('good', '✓', `<b>The chain is also on ${b.peers} other node${b.peers === 1 ? '' : 's'}</b>, so it can be downloaded again if this PC is lost.`)
-      : row('warn', '!', '<b>This PC holds the only copy of the Hum chain.</b> Your phrase rebuilds your keys, but balances live in the chain. Keep a copy of the data folder on a USB stick, or get a friend running Hum, so a lost PC can\'t take the chain with it.'),
+      : row('warn', '!', '<b>This PC holds the only copy of the Groat chain.</b> Your phrase rebuilds your keys, but balances live in the chain. Keep a copy of the data folder on a USB stick, or get a friend running Groat, so a lost PC can\'t take the chain with it.'),
   ].join('');
 }
 
 function showPhrase() {
   openModal(`<h3>🔐 Your recovery phrase</h3>
     <p class="muted">24 words that can rebuild your wallet on any computer. You'll write them down, then type 3 of them back to check.</p>
-    <div class="warnbox"><b>Paper, not photos.</b> Write the words on paper and keep it somewhere safe. Don't screenshot, email or save them online. <b>Anyone who sees these words can take your coins</b>, and nobody, Hum included, will ever ask you for them.</div>
+    <div class="warnbox"><b>Paper, not photos.</b> Write the words on paper and keep it somewhere safe. Don't screenshot, email or save them online. <b>Anyone who sees these words can take your coins</b>, and nobody, Groat included, will ever ask you for them.</div>
     <div style="display:flex;gap:10px"><button class="btn ghost" data-close style="flex:1">Not now</button><button class="btn primary" id="phReveal" style="flex:1">Show the words</button></div>`);
   $('phReveal').onclick = async () => {
     let r;
@@ -1524,7 +1524,7 @@ function quiz(n) {
     document.querySelectorAll('#quizForm input').forEach((el) => { answers[el.dataset.i] = el.value; });
     try {
       await api('/api/backup/confirm', { answers });
-      openModal(`<h3>✓ Backed up</h3><p class="muted">Your recovery phrase is written down. If this PC is ever lost, install Hum anywhere and choose <b>Restore a wallet</b>.</p><button class="btn primary" data-close style="width:100%">Done</button>`);
+      openModal(`<h3>✓ Backed up</h3><p class="muted">Your recovery phrase is written down. If this PC is ever lost, install Groat anywhere and choose <b>Restore a wallet</b>.</p><button class="btn primary" data-close style="width:100%">Done</button>`);
       sound.play?.('coin');
       loadBackup();
     } catch (err) { $('quizMsg').textContent = err.message; }
@@ -1567,7 +1567,7 @@ function restoreWallet() {
   let file = null;
   $('rsFile').onchange = async () => {
     try { file = JSON.parse(await $('rsFile').files[0].text()); $('rsPwRow').hidden = !file.encrypted; $('rsMsg').textContent = ''; }
-    catch { file = null; $('rsMsg').className = 'msg err'; $('rsMsg').textContent = "That file isn't a Hum backup."; }
+    catch { file = null; $('rsMsg').className = 'msg err'; $('rsMsg').textContent = "That file isn't a Groat backup."; }
   };
   $('rsGo').onclick = async () => {
     const phrase = $('rsPhrase').value.trim();
@@ -1576,7 +1576,7 @@ function restoreWallet() {
     try {
       const r = await api('/api/backup/restore', phrase ? { phrase } : { file, password: $('rsPw').value });
       await loadWallet();
-      openModal(`<h3>✓ Wallet restored</h3><p class="muted">${r.added} address${r.added === 1 ? '' : 'es'} added. Coins show up once this PC has the chain: if your balance looks low, link to a PC or friend that runs Hum (Network tab) and give it a minute to download.</p><button class="btn primary" data-close style="width:100%">Done</button>`);
+      openModal(`<h3>✓ Wallet restored</h3><p class="muted">${r.added} address${r.added === 1 ? '' : 'es'} added. Coins show up once this PC has the chain: if your balance looks low, link to a PC or friend that runs Groat (Network tab) and give it a minute to download.</p><button class="btn primary" data-close style="width:100%">Done</button>`);
     } catch (err) { $('rsMsg').className = 'msg err'; $('rsMsg').textContent = err.message; $('rsGo').disabled = false; }
   };
 }
@@ -1615,7 +1615,7 @@ async function showPairing() {
   let r;
   try { r = await api('/api/phone/pair', {}); } catch (err) { return openModal(`<h3>Can't make a code</h3><p class="muted">${esc(err.message)}</p><button class="btn ghost" data-close>Close</button>`); }
   let left = r.expiresIn;
-  openModal(`<h3 style="text-align:center">📱 Open ${esc(S.info?.coin ?? 'Hum')} on your phone</h3>
+  openModal(`<h3 style="text-align:center">📱 Open ${esc(S.info?.coin ?? 'Groat')} on your phone</h3>
     <div class="qr">${r.svg}</div>
     <ol class="steps">
       <li>Join <b>the same Wi-Fi</b> as this PC.</li>
@@ -1738,7 +1738,7 @@ async function loadProfile() {
   $('achCount').textContent = `${on} / ${p.achievements.length}`;
   $('achs').innerHTML = p.achievements.map((a) => `<div class="ach${a.unlocked ? ' on' : ''}" title="${esc(a.desc)}"><div class="i">${a.unlocked ? a.icon : '🔒'}</div><b>${esc(a.title)}</b><span>${esc(a.desc)}</span></div>`).join('');
   $('claimTitle').textContent = p.name ? 'Change your @name or avatar' : 'Claim your @name';
-  $('claimBtn').textContent = p.name ? 'Update for 1 HUM' : 'Claim for 1 HUM';
+  $('claimBtn').textContent = p.name ? 'Update for 1 GROAT' : 'Claim for 1 GROAT';
   if (firstLoad && p.name) { $('cName').value = p.name; pickAvatar(p.avatar); nameHint(); }
   celebrate(p);
 }

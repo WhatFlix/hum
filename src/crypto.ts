@@ -103,6 +103,7 @@ export const BURN_ADDRESS = addressFromHash(Buffer.alloc(32));
 // A wallet's recovery phrase is 24 words (BIP39 English list) encoding 32 random bytes. Each address's
 // ML-DSA-65 key is made from a 32-byte seed derived from those bytes, so the same phrase always rebuilds
 // the same keys:  key seed #i = HMAC-SHA256(phrase bytes, "Hum ML-DSA-65 key " + i)
+// ("Hum" was Groat's earlier name; the label is part of the key formula, so it stays.)
 // FIPS 204 defines ML-DSA key generation from a 32-byte seed; Node accepts it as a "seed-only" PKCS#8 key.
 
 const MLDSA65_OID = Buffer.from('0609608648016503040312', 'hex'); // 2.16.840.1.101.3.4.3.18

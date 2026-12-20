@@ -70,10 +70,14 @@ export class Wallet {
       // Never carry on with an empty wallet here: a new one would be saved over the damaged file.
       throw new Error(`${file} is damaged and its backup could not be read either. Nothing was changed; restore it from your recovery phrase or a backup file (see "backups" in the same folder).`);
     }
-    this.keys = value.keys.filter((k) => checkKeyPair(k) === k.address);
+    // Addresses are worked out from each key again, so keys saved under Groat's earlier name (Hum, "hum…"
+    // addresses) carry over with the same keys and new "groat…" addresses.
+    const renamed = value.keys.filter((k) => { const a = checkKeyPair(k); return a !== null && a !== k.address; }).length;
+    this.keys = value.keys.filter((k) => checkKeyPair(k) !== null).map((k) => ({ ...k, address: checkKeyPair(k)! }));
     if (this.keys.length !== value.keys.length) throw new Error(`${file} holds keys that don't check out. Nothing was changed; restore from a backup.`);
     this.phrases = (value.phrases ?? []).filter((p) => /^[0-9a-f]{64}$/.test(p)).map((p) => Buffer.from(p, 'hex'));
     this.phraseConfirmed = value.phraseConfirmed;
+    if (renamed) console.log(`Gave ${renamed} address(es) the current address prefix (same keys)`);
     if (restored) console.log(`Wallet file was damaged (probably a power cut); restored ${this.keys.length} keys from ${restored}`);
     if (!this.phrases.length) {
       // A wallet from before recovery phrases: give it one, and make its first phrase address the main
@@ -83,7 +87,7 @@ export class Wallet {
       this.keys.unshift(this.derive(0, 0, 'Main'));
       console.log('Your wallet now has a recovery phrase: open the dashboard to write it down.');
       this.save();
-    } else if (restored || !existsSync(`${file}.bak`) || cleanText(readFileSync(`${file}.bak`, 'utf8')) !== cleanText(readFileSync(file, 'utf8'))) {
+    } else if (renamed || restored || !existsSync(`${file}.bak`) || cleanText(readFileSync(`${file}.bak`, 'utf8')) !== cleanText(readFileSync(file, 'utf8'))) {
       this.save(); // refresh the backup copy
     }
   }
@@ -214,7 +218,7 @@ export class Wallet {
   /** Everything needed to rebuild this wallet. With a password it's encrypted (scrypt + AES-256-GCM). */
   exportBackup(password: string): object {
     const plain = Buffer.from(this.json());
-    const base = { hum: 'wallet-backup', version: 1, created: new Date().toISOString(), addresses: this.keys.map((k) => k.address) };
+    const base = { groat: 'wallet-backup', version: 1, created: new Date().toISOString(), addresses: this.keys.map((k) => k.address) };
     if (!password) return { ...base, encrypted: false, wallet: JSON.parse(plain.toString()) };
     const salt = randomBytes(16);
     const iv = randomBytes(12);
@@ -226,9 +230,10 @@ export class Wallet {
 
   /** Adds every key and phrase from a backup file. Never removes anything. */
   importBackup(file: any, password: string, seen: (address: string) => boolean): { added: number } {
-    if (file?.hum !== 'wallet-backup' && !Array.isArray(file?.keys)) throw new Error("that isn't a Hum wallet backup file");
+    const kind = file?.groat ?? file?.hum; // Hum was Groat's earlier name; its backups work too
+    if (kind !== 'wallet-backup' && !Array.isArray(file?.keys)) throw new Error("that isn't a Groat wallet backup file");
     let w: Partial<WalletFile>;
-    if (file.hum === 'wallet-backup' && file.encrypted) {
+    if (kind === 'wallet-backup' && file.encrypted) {
       if (!password) throw new Error('this backup is locked: enter its password');
       try {
         const key = scryptSync(String(password), Buffer.from(file.salt, 'base64'), 32, { N: 2 ** 15, r: 8, p: 1, maxmem: 64 * 1024 * 1024 });
@@ -239,7 +244,7 @@ export class Wallet {
         throw new Error('wrong password (or the file is damaged)');
       }
     } else {
-      w = file.hum === 'wallet-backup' ? file.wallet : file; // a plain backup, or a copy of wallet.json itself
+      w = kind === 'wallet-backup' ? file.wallet : file; // a plain backup, or a copy of wallet.json itself
     }
     // On a wallet that has never been used (a new install), the backup simply becomes the wallet.
     const fresh = this.keys.length <= 1 && this.keys.every((k) => k.phrase === 0 && !seen(k.address));
@@ -258,9 +263,10 @@ export class Wallet {
       phraseMap.set(i, at);
     }
     for (const k of w.keys ?? []) {
-      if (checkKeyPair(k) !== k.address || this.get(k.address)) continue;
+      const address = checkKeyPair(k); // worked out again: backups from Hum have "hum…" addresses
+      if (!address || this.get(address)) continue;
       const phrase = k.phrase === undefined ? undefined : phraseMap.get(k.phrase);
-      this.keys.push({ label: String(k.label ?? 'Restored').slice(0, 40), address: k.address, created: String(k.created ?? new Date().toISOString()), publicKey: k.publicKey, privateKey: k.privateKey, ...(phrase === undefined ? {} : { phrase, index: k.index }) });
+      this.keys.push({ label: String(k.label ?? 'Restored').slice(0, 40), address, created: String(k.created ?? new Date().toISOString()), publicKey: k.publicKey, privateKey: k.privateKey, ...(phrase === undefined ? {} : { phrase, index: k.index }) });
     }
     if (!w.keys?.length && !phraseMap.size) throw new Error('that backup file has no keys in it');
     this.save();

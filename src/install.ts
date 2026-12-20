@@ -1,10 +1,10 @@
-// Copies this Hum program into a permanent folder (default: "Hum" in your user folder), with Start and
-// Stop shortcuts, then starts it from there. Your wallet stays in "Hum Data" either way (see paths.ts).
+// Copies this Groat program into a permanent folder (default: "Groat" in your user folder), with Start and
+// Stop shortcuts, then starts it from there. Your wallet stays in "Groat Data" either way (see paths.ts).
 //
-//   npm run install-app                 install to C:\Users\<you>\Hum (or ~/Hum)
+//   npm run install-app                 install to C:\Users\<you>\Groat (or ~/Groat)
 //   npm run install-app -- <folder>     install somewhere else
 //
-// Running it again updates the installed copy: program files are replaced, nothing in Hum Data is touched.
+// Running it again updates the installed copy: program files are replaced, nothing in Groat Data is touched.
 import { execFileSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
@@ -22,8 +22,8 @@ if (target.toLowerCase() === DEFAULT_DATA_DIR.toLowerCase() || target.toLowerCas
   console.error(`Don't install into ${DEFAULT_DATA_DIR}: that folder is for your wallet.`);
   process.exit(1);
 }
-// Stop Hum first: a running miner keeps its graphics-card driver file locked, and its chain file must not be
-// copied half-written. Then hand this folder's wallet and chain over to Hum Data if they're still here
+// Stop Groat first: a running miner keeps its graphics-card driver file locked, and its chain file must not be
+// copied half-written. Then hand this folder's wallet and chain over to Groat Data if they're still here
 // (versions before 0.6). Nothing is deleted from here.
 execFileSync(process.execPath, ['--no-warnings', join(PROGRAM_DIR, 'src', 'daemon.ts'), 'down'], { stdio: 'inherit' });
 await new Promise((r) => setTimeout(r, 3000));
@@ -46,5 +46,5 @@ console.log(`Installed ${COIN_NAME} in ${target}`);
 console.log(`Your wallet and chain stay in ${DEFAULT_DATA_DIR}`);
 
 
-// Start the installed copy. It takes over from any Hum already running, and start-at-login follows it.
+// Start the installed copy. It takes over from any Groat or Hum already running, and start-at-login follows it.
 execFileSync(process.execPath, ['--no-warnings', join(target, 'src', 'daemon.ts'), 'up'], { stdio: 'inherit' });
