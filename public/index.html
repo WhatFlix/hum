@@ -524,6 +524,10 @@
           </div>
           <button class="btn primary" id="tGo" type="button" style="width:100%">Show QR code</button>
           <div class="msg" id="tMsg"></div>
+          <div style="display:flex;gap:10px;flex-wrap:wrap">
+            <button class="btn ghost" id="newCustBtn" type="button" style="flex:1">👋 New customer</button>
+            <button class="btn ghost pc-only" id="signBtn" type="button" style="flex:1">🖨️ Counter sign &amp; staff sheet</button>
+          </div>
         </div>
         <div class="till" id="till" hidden>
           <div class="due num" id="tDue"></div>
@@ -628,6 +632,7 @@
         <button class="btn primary pc-only" id="pairBtn" type="button" style="width:100%">📱 Show QR code</button>
         <button class="btn ghost pc-only" id="signoutBtn" type="button" style="width:100%;margin-top:8px">Sign out all phones</button>
         <button class="btn ghost pc-only" id="pocketBtn" type="button" style="width:100%;margin-top:8px">👛 Pocket wallet for your phone</button>
+        <button class="btn ghost pc-only" id="inviteBtn" type="button" style="width:100%;margin-top:8px">✉️ Invite a friend (printable)</button>
         <div class="muted phone-only" style="font-size:13px">✓ This phone is connected.</div>
         <h2 style="margin-top:26px">Link another PC</h2>
         <div class="muted" style="font-size:12px">Other PCs join with</div>
@@ -1719,6 +1724,28 @@ async function showPocket() {
     <button class="btn primary" data-close style="width:100%">Done</button>`);
 }
 $('pocketBtn').addEventListener('click', showPocket);
+$('inviteBtn').addEventListener('click', () => window.open('/kit/invite', '_blank'));
+
+// The till's "new customer" screen: the pocket wallet's code, big, for a customer's phone camera.
+$('newCustBtn').addEventListener('click', async () => {
+  let r;
+  try { r = await api('/api/pocket'); } catch (err) { return toast('No wallet link', err.message); }
+  if (!r.url) return openModal(`<h3>New customer</h3><p class="muted">Networking is off on this node, so phones can't reach the pocket wallet.</p><button class="btn ghost" data-close>Close</button>`);
+  openModal(`<h3 style="text-align:center;font-size:24px">👋 Get the free ${S.info?.coin ?? "Groat"} wallet</h3>
+    <div class="qr" style="width:min(340px,80vw)">${r.svg}</div>
+    <ol class="steps">
+      <li>Point your <b>phone camera</b> at the code and open the link.</li>
+      <li>Tap <b>Create a new wallet</b> and write the 24 words on paper.</li>
+      <li>Add it to your home screen. Next time, tap <b>Scan to pay</b>.</li>
+    </ol>
+    ${r.internet ? '' : '<p class="muted" style="font-size:12px;text-align:center">Works on this shop\'s Wi-Fi only: turn on <b>Open to the internet</b> (Network tab) so it works on mobile data.</p>'}
+    <button class="btn primary" data-close style="width:100%">Done</button>`);
+});
+$('signBtn').addEventListener('click', () => {
+  const title = prompt('Shop name to print on the sign (leave empty to use your @name):', '') ?? null;
+  if (title === null) return;
+  window.open('/kit/counter' + (title.trim() ? '?title=' + encodeURIComponent(title.trim()) : ''), '_blank');
+});
 
 // ---------- shop: the till and perks ----------
 const SHOP = { req: null, timer: null, shop: null, seenUses: new Set(), firstLoad: true };

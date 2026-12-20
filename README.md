@@ -216,6 +216,21 @@ The **Shop** tab turns the dashboard into a till for your main address (a PC, or
   customer pays the shop 0.00000001 with `perk use <id>`. Each costs the 0.0001 network fee. Like every payment,
   stamps and uses are public. See [src/perks.ts](src/perks.ts).
 
+## Starter kits: bring in friends and a shop
+
+Printable pages your node makes, with your own QR codes in them. Print them, or "Save as PDF" to send.
+
+- **Counter sign & staff sheet** (Shop tab → 🖨️): page 1 is the sign for the counter: *We take Groat*, the shop's
+  name, a permanent QR code to pay the shop (customers use *Scan to pay*, then type the amount), the running perks,
+  and how a new customer gets the wallet. Page 2 is a cheat sheet for staff: taking a payment (hand over only when
+  the till is green), perks (*Give …* vs *Not valid*), and new customers. It fits one A4 page with up to 5 perks.
+- **👋 New customer** (Shop tab): shows the pocket wallet's code big on screen, for a customer's phone camera. It
+  always uses your node's current address, which is why it's on screen rather than on the printed sign.
+- **Invite a friend** (Network → ✉️): a page for a friend with a phone QR code for the pocket wallet, the PC
+  download link and steps, and your node's address for *Link another PC*. For a friend on a PC, the friend package
+  (Network → Make a package) is easier still: it connects to you by itself.
+- New wallets start empty. Coins come from mining, or from a friend who sends a few to start.
+
 ## Connect a second PC
 
 1. Copy this folder to the other PC (without any data folders, but **with** `genesis.json`), then `npm install`.

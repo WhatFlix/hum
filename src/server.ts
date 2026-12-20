@@ -20,6 +20,7 @@ import { makeSharePackage } from './share.ts';
 import { execFile } from 'node:child_process';
 import { DEFAULT_DATA_DIR, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
+import { counterSign, inviteSheet } from './kit.ts';
 import { checkOffer, endMemo, isPerkMemo, offerMemo, PerkIndex } from './perks.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -95,6 +96,41 @@ function resolveRecipient(to: unknown): string {
 }
 
 const MIN_FEE = 10_000; // 0.0001
+
+const qrSvg = (text: string, dark = '#06070b') => QRCode.toString(text, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark, light: '#ffffff' } });
+
+/** Where phones open the pocket wallet. The internet (IPv6) address works at home and away. */
+async function pocketLinks() {
+  await p2p.v6Ready;
+  if (!p2p.enabled) return { enabled: false, url: null, internet: null, home: null, openToInternet: settings.openToInternet, svg: '' };
+  const v6 = settings.openToInternet ? p2p.ipv6Addresses()[0] : undefined;
+  const internet = v6 ? `http://${v6}/wallet/` : null;
+  const home = p2p.publicAddresses().map((a) => `http://${a}/wallet/`)[0] ?? null;
+  const url = internet ?? home;
+  return { enabled: true, url, internet, home, openToInternet: settings.openToInternet, svg: url ? await qrSvg(url) : '' };
+}
+
+/** Printable starter kits (kit.ts), made on the PC only. */
+async function kitPage(path: string, url: URL): Promise<string | null> {
+  const shop = wallet.main.address;
+  const name = names.nameOf(shop)?.name ?? null;
+  if (path === '/kit/counter') {
+    const title = (url.searchParams.get('title') ?? '').trim().slice(0, 40) || (name ? `@${name}` : 'Our shop');
+    return counterSign({ title, address: shop, name, payQr: await qrSvg(`groat:${shop}`, '#15131c'), perks: perks.forShop(shop, true) });
+  }
+  if (path === '/kit/invite') {
+    const p = await pocketLinks();
+    let nodeAddress: string | null = null;
+    if (p2p.enabled) {
+      if (settings.openToInternet) {
+        const ip = mapper.status.state === 'open' && !mapper.status.cgnat ? mapper.status.externalIp : p2p.publicIp;
+        nodeAddress = ip && !ip.includes(':') ? `${ip}:${p2p.port}` : (p2p.ipv6Addresses()[0] ?? null);
+      } else nodeAddress = p2p.publicAddresses()[0] ?? null;
+    }
+    return inviteSheet({ from: name, pocketUrl: p.url, pocketQr: p.url ? await qrSvg(p.url, '#15131c') : '', internet: !!p.internet, nodeAddress });
+  }
+  return null;
+}
 
 /** A payment into the shop from someone else (not a perk note, not a mining reward). */
 function isSale(tx: Tx, shop: string): boolean {
@@ -304,16 +340,7 @@ const routes: Record<string, Handler> = {
   }),
   // The pocket wallet (pocket.ts) runs on the network port. The phone should always open it from the same
   // address, because a browser keeps the wallet per address: the internet (IPv6) one works at home and away.
-  'GET /api/pocket': async () => {
-    await p2p.v6Ready;
-    if (!p2p.enabled) return { enabled: false };
-    const v6 = settings.openToInternet ? p2p.ipv6Addresses()[0] : undefined;
-    const internet = v6 ? `http://${v6}/wallet/` : null;
-    const home = p2p.publicAddresses().map((a) => `http://${a}/wallet/`)[0] ?? null;
-    const url = internet ?? home;
-    const svg = url ? await QRCode.toString(url, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#06070b', light: '#ffffff' } }) : '';
-    return { enabled: true, url, internet, home, openToInternet: settings.openToInternet, svg };
-  },
+  'GET /api/pocket': () => pocketLinks(),
   'POST /api/network/internet': async (body) => {
     if (!p2p.enabled) throw new HttpError(400, 'networking is off (node started with --p2p-port 0)');
     settings.openToInternet = body?.on === true;
@@ -857,6 +884,14 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     if (!phone && method === 'POST' && url.pathname === '/api/share/show') {
       if (lastShare) execFile(process.platform === 'win32' ? 'explorer.exe' : 'open', process.platform === 'win32' ? [`/select,${lastShare}`] : ['-R', lastShare], () => {});
       return send(res, 200, { ok: !!lastShare });
+    }
+    if (!phone && method === 'GET' && url.pathname.startsWith('/kit/')) {
+      const html = await kitPage(url.pathname, url);
+      if (html) {
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(html);
+        return;
+      }
     }
     const handler = routes[`${method} ${url.pathname}`];
     const result = await (handler ? handler(body, url) : dynamicRoute(method, url.pathname, url));
