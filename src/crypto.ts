@@ -4,7 +4,7 @@
 // stay secure against quantum computers, which would break the elliptic-curve (ECDSA)
 // signatures that Bitcoin and our v1 chain used. Hashing (addresses, transaction ids,
 // proof of work) uses SHA-256, which quantum computers only weaken to ~128-bit security.
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify, type KeyObject } from 'node:crypto';
+import { createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify, type KeyObject } from 'node:crypto';
 import { ADDRESS_PREFIX } from './config.ts';
 
 export const SIGNATURE_SCHEME = 'ML-DSA-65';
@@ -97,3 +97,44 @@ export function isValidAddress(a: unknown): a is string {
 
 /** The genesis block's first transaction pays this unspendable address (nobody has its key). */
 export const BURN_ADDRESS = addressFromHash(Buffer.alloc(32));
+
+// ---- recovery phrase keys -------------------------------------------------------------------
+//
+// A wallet's recovery phrase is 24 words (BIP39 English list) encoding 32 random bytes. Each address's
+// ML-DSA-65 key is made from a 32-byte seed derived from those bytes, so the same phrase always rebuilds
+// the same keys:  key seed #i = HMAC-SHA256(phrase bytes, "Hum ML-DSA-65 key " + i)
+// FIPS 204 defines ML-DSA key generation from a 32-byte seed; Node accepts it as a "seed-only" PKCS#8 key.
+
+const MLDSA65_OID = Buffer.from('0609608648016503040312', 'hex'); // 2.16.840.1.101.3.4.3.18
+
+export function keyPairFromSeed(seed: Buffer): KeyPair {
+  if (seed.length !== 32) throw new Error('key seed must be 32 bytes');
+  const alg = Buffer.concat([Buffer.from([0x30, MLDSA65_OID.length]), MLDSA65_OID]);
+  const inner = Buffer.concat([Buffer.from([0x80, 0x20]), seed]);
+  const body = Buffer.concat([Buffer.from('020100', 'hex'), alg, Buffer.from([0x04, inner.length]), inner]);
+  const der = Buffer.concat([Buffer.from([0x30, body.length]), body]);
+  const key = createPrivateKey({ key: der, format: 'der', type: 'pkcs8' });
+  if (key.asymmetricKeyType !== KEY_TYPE) throw new Error('could not make an ML-DSA-65 key');
+  return {
+    publicKey: createPublicKey(key).export({ type: 'spki', format: 'der' }).toString('base64'),
+    privateKey: key.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+  };
+}
+
+export function derivedKeyPair(phraseBytes: Buffer, index: number): KeyPair {
+  return keyPairFromSeed(createHmac('sha256', phraseBytes).update(`Hum ML-DSA-65 key ${index}`).digest());
+}
+
+/** Checks that a stored key pair is a real ML-DSA-65 pair whose halves match; returns its address. */
+export function checkKeyPair(kp: unknown): string | null {
+  const k = kp as KeyPair;
+  if (!k || typeof k.privateKey !== 'string' || !isPublicKey(k.publicKey)) return null;
+  try {
+    const priv = createPrivateKey({ key: Buffer.from(k.privateKey, 'base64'), format: 'der', type: 'pkcs8' });
+    if (priv.asymmetricKeyType !== KEY_TYPE) return null;
+    const pub = createPublicKey(priv).export({ type: 'spki', format: 'der' }).toString('base64');
+    return pub === k.publicKey ? addressFromPublicKey(pub) : null;
+  } catch {
+    return null;
+  }
+}

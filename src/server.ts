@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
-import { readJsonSafe, writeFileAtomic } from './safefile.ts';
+import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { copyDurable, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -18,12 +18,13 @@ import { cleanIp, isLoopback } from './netguard.ts';
 import { PortMapper } from './upnp.ts';
 import { makeSharePackage } from './share.ts';
 import { execFile } from 'node:child_process';
+import { DEFAULT_DATA_DIR, prepareDataDir } from './paths.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({
   options: {
     port: { type: 'string', default: String(DEFAULT_PORT) },
-    data: { type: 'string', default: join(root, 'data') },
+    data: { type: 'string', default: DEFAULT_DATA_DIR },
     'p2p-port': { type: 'string', default: String(DEFAULT_P2P_PORT) }, // 0 = no networking
     'p2p-host': { type: 'string', default: '::' }, // all addresses, IPv4 and IPv6
     peers: { type: 'string', default: '' }, // comma-separated host:port list to connect to
@@ -32,9 +33,50 @@ const { values: args } = parseArgs({
 });
 const port = Number(args.port);
 
+prepareDataDir(args.data!);
+const backupDir = join(args.data!, 'backups');
+const COPY_NAMES = ['blocks-copy-1.jsonl', 'blocks-copy-2.jsonl'];
+restoreChainIfMissing();
 console.log(`Loading ${COIN_NAME} chain from ${args.data} ...`);
 const chain = new Chain(args.data!);
 const wallet = new Wallet(join(args.data!, 'wallet.json'));
+const seen = (address: string) => chain.accounts.has(address);
+if (wallet.rescan(seen)) console.log('Found coins on more of your recovery-phrase addresses');
+setInterval(() => wallet.rescan(seen), 10 * 60_000).unref();
+
+// ---- automatic chain copies ------------------------------------------------------------
+// If nobody else runs a node, this PC's blocks.jsonl is the only copy of everyone's balances. Two copies
+// are kept in backups/, refreshed in turn every 3 hours, and used if blocks.jsonl ever goes missing.
+
+
+function chainCopies(): string[] {
+  return COPY_NAMES.map((f) => join(backupDir, f)).filter((f) => existsSync(f))
+    .sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs);
+}
+
+function restoreChainIfMissing() {
+  const live = join(args.data!, 'blocks.jsonl');
+  if (existsSync(live) && statSync(live).size > 0) return;
+  const copy = chainCopies()[0];
+  if (!copy) return;
+  copyDurable(copy, live);
+  console.log(`blocks.jsonl was missing: restored the chain from ${copy}`);
+}
+
+function copyChain() {
+  try {
+    const live = join(args.data!, 'blocks.jsonl');
+    if (!existsSync(live)) return;
+    const copies = COPY_NAMES.map((f) => join(backupDir, f));
+    const age = (f: string) => (existsSync(f) ? statSync(f).mtimeMs : 0);
+    if (Date.now() - Math.max(age(copies[0]), age(copies[1])) < 3 * 3600_000) return;
+    copyDurable(live, age(copies[0]) <= age(copies[1]) ? copies[0] : copies[1]);
+  } catch (e) {
+    console.error(`Could not copy the chain to backups: ${(e as Error).message}`);
+  }
+}
+setTimeout(copyChain, 60_000).unref();
+setInterval(copyChain, 15 * 60_000).unref();
 const names = new NameIndex(chain);
 let profileCache: { key: string; value: unknown } | null = null;
 
@@ -57,7 +99,6 @@ function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number,
   p2p.broadcastTx(tx);
   return r.txid;
 }
-if (wallet.keys.length === 0) wallet.create('Mining rewards');
 console.log(`Chain height ${chain.height}, tip ${chain.tip.hash.slice(0, 16)}...`);
 
 // Seed nodes: well-known nodes a new node dials first (seeds.json next to package.json).
@@ -209,6 +250,7 @@ const routes: Record<string, Handler> = {
       proofOfWork: `${POW.algorithm} · ${POW.memoryKiB / 1024} MiB per guess`,
       addressPrefix: ADDRESS_PREFIX,
       miningPower: settings.miningPower,
+      rewardAddress: wallet.main.address,
       miningDevice: settings.miningDevice,
       peers: p2p.list().filter((p) => p.connected).length,
       p2pEnabled: p2p.enabled,
@@ -284,7 +326,22 @@ const routes: Record<string, Handler> = {
 
   // Built-in wallet
   'GET /api/wallet': () =>
-    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
+    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, recoverable: k.phrase !== undefined, main: k === wallet.main })),
+
+  // Backup status is safe for phones too; the phrase and backup files are PC-only (see handle()).
+  'GET /api/backup': () => {
+    const walletCopies = existsSync(backupDir) ? readdirSync(backupDir).filter((f) => /^wallet-.*\.json$/.test(f)).sort() : [];
+    const copies = chainCopies();
+    return {
+      phraseConfirmed: wallet.phraseConfirmed ?? null,
+      oldKeys: wallet.keys.filter((k) => k.phrase === undefined).map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
+      mainAddress: wallet.main.address,
+      dataDir: args.data,
+      walletCopies: walletCopies.length,
+      lastChainCopy: copies[0] ? new Date(statSync(copies[0]).mtimeMs).toISOString() : null,
+      peers: p2p.list().filter((p: any) => p.connected).length,
+    };
+  },
   'GET /api/wallet/stats': () => {
     const day = chain.minedSince(new Set(wallet.keys.map((k) => k.address)), Math.floor(Date.now() / 1000) - 86_400);
     return { mined24h: day.blocks, earned24h: day.earned };
@@ -370,6 +427,32 @@ function dynamicRoute(method: string, path: string, url: URL): unknown {
   if ((m = /^\/api\/address\/(\w+)$/.exec(path))) {
     if (!isValidAddress(m[1])) throw new HttpError(400, 'invalid address');
     return addressView(m[1], url.searchParams.get('skipRewards') === '1');
+  }
+  return undefined;
+}
+
+async function backupRoute(method: string, path: string, body: any): Promise<unknown> {
+  if (method !== 'POST') return undefined;
+  const fail = (e: unknown): never => { throw new HttpError(400, (e as Error).message); };
+  switch (path) {
+    case '/api/backup/phrase':
+      return { words: wallet.phraseWords(), confirmed: !!wallet.phraseConfirmed };
+    case '/api/backup/confirm':
+      if (!wallet.confirmPhrase(body?.answers)) throw new HttpError(400, "those words don't match: check them against what you wrote down");
+      return { confirmed: wallet.phraseConfirmed };
+    case '/api/backup/file':
+      return wallet.exportBackup(typeof body?.password === 'string' ? body.password : '');
+    case '/api/backup/restore': {
+      let r: { added: number; replaced?: boolean } | undefined;
+      try {
+        r = body?.phrase !== undefined ? wallet.restorePhrase(body.phrase, seen) : wallet.importBackup(body?.file, String(body?.password ?? ''), seen);
+      } catch (e) { fail(e); }
+      console.log(`Wallet restored: ${r!.added} address(es) added`);
+      return { ...r, mainAddress: wallet.main.address };
+    }
+    case '/api/backup/folder':
+      execFile(process.platform === 'win32' ? 'explorer.exe' : 'open', [args.data!], () => {});
+      return { ok: true };
   }
   return undefined;
 }
@@ -665,6 +748,12 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
       saveSessions();
       return send(res, 200, { signedOut: n });
     }
+    // The recovery phrase and backup files never leave the PC: phones can only see the backup status.
+    if (url.pathname.startsWith('/api/backup/')) {
+      if (phone) throw new HttpError(403, 'open Hum on your PC to see or change backups');
+      const r = await backupRoute(method, url.pathname, body);
+      if (r !== undefined) return send(res, 200, r);
+    }
     // Pairing codes are only ever made on the PC itself.
     if (!phone && method === 'POST' && url.pathname === '/api/phone/pair') return send(res, 200, await pairLink());
     // So is the friend package (it's written to this PC's Desktop).
@@ -686,7 +775,8 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
 
 createServer((req, res) => handle(req, res, false)).listen(port, '127.0.0.1', () => {
   console.log(`\n${COIN_NAME} node running:  http://127.0.0.1:${port}`);
-  console.log(`Mining rewards go to:   ${wallet.keys[0].address}`);
+  console.log(`Mining rewards go to:   ${wallet.main.address}`);
+  console.log(`Your wallet and chain:  ${args.data}`);
   if (p2p.enabled) console.log(`Other PCs can connect to: ${p2p.publicAddresses().join(', ') || `this PC's IP, port ${args['p2p-port']}`}`);
   console.log(`Start the miner in another terminal:  npm run mine\n`);
 });

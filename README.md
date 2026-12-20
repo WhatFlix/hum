@@ -16,10 +16,37 @@ How it works, the numbers behind it and its known limits: [the Hum whitepaper](W
 1. Install Node.js 24.7 or newer from [nodejs.org](https://nodejs.org).
 2. Unzip it, then double-click **Start Hum** (`.bat` on Windows, `.command` on Mac and Linux).
    Your dashboard opens in the browser and your own wallet is created.
-3. To join the network, paste the address of a friend's node in **Network → Link another PC**.
+3. **Write down your 24-word recovery phrase** when the dashboard asks. It gets your coins back on any
+   computer if yours is lost.
+4. To join the network, paste the address of a friend's node in **Network → Link another PC**.
+
+**Updating:** unzip the new version anywhere and double-click **Start Hum** there. It stops the old one and
+keeps your wallet, which lives in a separate "Hum Data" folder.
 
 The download carries the graphics-card library for Windows. On Mac and Linux, run `npm install` in the
 folder to mine on the graphics card too; without it, Hum mines on the processor.
+
+## Keeping your coins safe
+
+- **Your wallet and chain live in "Hum Data"** in your user folder (`C:\Users\<you>\Hum Data`, or
+  `~/Hum Data` on Mac and Linux), never in the program folder. Deleting, moving or replacing the program
+  folder (an update, tidying Downloads) can't touch your coins. Set `HUM_DATA` or pass `--data` to use
+  another folder.
+- **Recovery phrase.** Every wallet has 24 words (the standard BIP39 English word list). The dashboard asks
+  you to write them down on paper and type three back. Those words rebuild your wallet on any computer:
+  Wallet → Backup & restore → Restore a wallet. Anyone who sees them can take your coins.
+- **Automatic copies.** Every change to the wallet is also saved as a dated copy in `Hum Data/backups`
+  (newest 30 kept), and the chain is copied there every 3 hours. If `wallet.json` or `blocks.jsonl` goes
+  missing, Hum brings it back from those copies by itself.
+- **Backup file.** Wallet → Backup & restore → Download backup file saves every key in one small file,
+  optionally locked with a password (scrypt + AES-256-GCM). Keep it on a USB stick or another device.
+- **Older keys.** Wallets from before 0.6 also hold keys made at random, which the phrase can't rebuild.
+  The dashboard marks them OLD KEY and has a button that moves their coins to your Main address.
+- **Updating.** Unzip the new version anywhere and start it: it stops the old one by itself and uses the
+  same Hum Data. Coming from 0.5 or older, the first start finds the old `data` folder (in Desktop,
+  Downloads, Documents or the program folder itself) and copies it into Hum Data, leaving the old one as it was.
+- **The chain needs a second home too.** Your phrase rebuilds keys, but balances live in the chain. If yours
+  is the only node, keep a copy of Hum Data on a USB stick, or get a friend running Hum.
 
 ## Run it from source
 
@@ -27,6 +54,7 @@ Needs Node.js 24.7 or newer (for built-in Argon2). In the project folder:
 
 ```powershell
 npm install
+npm run install-app  # optional: copy Hum to C:\Users\<you>\Hum, start it there, and keep it out of Downloads
 npm start            # terminal 1: the node + web UI at http://127.0.0.1:7777
 npm run mine         # terminal 2: the miner
 ```
@@ -40,7 +68,7 @@ npm run down               # stop everything
 npm run autostart -- on    # also start in the background every time you log in to Windows (off: -- off)
 ```
 
-Logs go to `data/logs/`. **Mining power** (Pause, 25 %, 50 %, 75 %, Max) is set from the dashboard, on the PC or
+Logs go to `Hum Data/logs/`. **Mining power** (Pause, 25 %, 50 %, 75 %, Max) is set from the dashboard, on the PC or
 your phone, and the miner picks it up within a second. Lower power means fewer processor threads mine (cooler, quieter).
 
 ### Install it as an app
@@ -117,7 +145,7 @@ No coin is fully "AI-proof": anyone with more money can still buy more computers
 | Genesis | `genesis.json` defines the first block, including balances carried over from the v1 chain. It's part of the rules: every node needs the identical file. |
 | Transactions | Account model: from-key, to-address, amount, fee, nonce (stops replays), memo, signature. |
 | Miner | JS computes the SHA-256 midstate of the first 64 header bytes; a generated, fully unrolled WGSL compute shader finishes the hash for ~2²⁸ nonces per dispatch. When the 2³² nonce space runs out it rolls the timestamp. |
-| Storage | `data/blocks.jsonl` (every block, re-verified on startup), `data/wallet.json` (keys), `data/peers.json`. |
+| Storage | In `Hum Data`: `blocks.jsonl` (every block, re-verified on startup), `wallet.json` (keys and recovery phrase), `peers.json`, `backups/`. |
 | Network | Nodes talk JSON over HTTP on port 7778. New blocks and transactions are relayed to every peer; peers share their peer lists; every 5 s each node checks its peers and downloads any chain with more total work. |
 | Forks | When two miners find blocks at once, the branch with the most cumulative work wins. The losing node undoes its blocks (balances restored exactly), switches over, and puts their payments back in the mempool to be mined again. |
 
@@ -129,12 +157,12 @@ No coin is fully "AI-proof": anyone with more money can still buy more computers
 3. Add it to the home screen for an app icon: iPhone Safari **Share → Add to Home Screen**, Android Chrome **⋮ → Add to Home screen**.
 
 Each code works once and expires after 10 minutes, and codes can only be made on the PC itself.
-No camera? Open the address shown under the code and enter the phone password (in `data/phone-password.txt`).
+No camera? Open the address shown under the code and enter the phone password (in `Hum Data/phone-password.txt`).
 Deleting that file and restarting signs every phone out. The phone connection isn't encrypted, so only use it on Wi-Fi you trust.
 
 ## Connect a second PC
 
-1. Copy this folder to the other PC (without `data/`, but **with** `genesis.json`), then `npm install`.
+1. Copy this folder to the other PC (with `genesis.json`), then `npm install`. Your wallet isn't in it: it's in Hum Data.
 2. On the first PC, `npm start` prints a line like `Other PCs can connect to: 192.168.1.20:7778`.
 3. On the second PC: `npm start -- --peers 192.168.1.20:7778`, or paste that address into the
    **Network** card in the web UI. It downloads and verifies the whole chain, then stays in sync.
@@ -198,17 +226,17 @@ Hum is built to survive the power going off at any moment:
   (`blocks.jsonl.damaged-...`) and downloads or mines the rest again.
 - The wallet, settings, peers and phone password are saved in one step (a new copy is written and forced
   onto the disk before it replaces the old one), so a power cut leaves the old or the new version, never a
-  broken one. The wallet also keeps a backup copy, `data/wallet.json.bak`, used automatically if
-  `wallet.json` is damaged. If both are damaged, the node stops and changes nothing rather than start a
-  new, empty wallet.
+  broken one. The wallet also keeps a twin, `wallet.json.bak`, used automatically if
+  `wallet.json` is damaged, plus dated copies in `backups/`. If every copy is damaged, the node stops and
+  changes nothing rather than start a new, empty wallet.
 - With start-at-login on, Hum starts again as soon as Windows signs in. For the PC to switch itself back on
   when the power returns, turn on the motherboard's "power on after AC loss" option in its BIOS/UEFI setup.
-- Still copy `data/wallet.json` to a USB stick now and then: a backup on the same disk doesn't help if the
-  disk itself fails.
+- Still keep your recovery phrase on paper and a backup file off the PC: copies on the same disk don't help
+  if the disk itself fails.
 
 ## Things to know
 
-- **`data/wallet.json` holds your private keys unencrypted** (quantum-safe doesn't help if someone copies the file). Back it up; anyone with a copy can spend the coins.
+- **`Hum Data/wallet.json` holds your private keys and recovery phrase unencrypted** (quantum-safe doesn't help if someone copies the file). Anyone with a copy can spend the coins, so never send that folder to anyone.
 - The wallet/web UI port (7777) only listens on 127.0.0.1 and refuses requests from other websites, so only you
   can use the wallet. The P2P port (7778) is open to your network but only serves public chain data.
 - The internet protections above make Hum much harder to knock over, but it **hasn't had an independent security
@@ -216,7 +244,7 @@ Hum is built to survive the power going off at any moment:
   (a "51% attack"); that's true of every proof-of-work coin until it has many miners.
 - Traffic between nodes isn't encrypted. It only carries public chain data, and every block and payment is
   signed and checked, so a snooper can't change anything, only see what's public anyway.
-- Changing anything in `src/config.ts` or `genesis.json` invalidates existing blocks. Delete `data/blocks.jsonl` to start over (keep `wallet.json`).
+- Changing anything in `src/config.ts` or `genesis.json` invalidates existing blocks. Delete `Hum Data/blocks.jsonl` and `Hum Data/backups/blocks-copy-*` to start over (keep `wallet.json`).
 - Mining keeps several processor cores busy (at low priority); use the dashboard's mining power to turn it down.
 
 ## License

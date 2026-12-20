@@ -76,7 +76,7 @@ function isReadable(file: string): boolean {
   }
 }
 
-function copyDurable(from: string, to: string) {
+export function copyDurable(from: string, to: string) {
   const tmp = `${to}.tmp`;
   copyFileSync(from, tmp);
   const fd = openSync(tmp, 'r+');

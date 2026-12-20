@@ -37,7 +37,7 @@ const crlf = (s: string) => s.replace(/\r?\n/g, '\r\n');
 const lf = (s: string) => s.replace(/\r\n/g, '\n');
 const NODE_OK = `node -e "const [a,b]=process.versions.node.split('.').map(Number);process.exit(a>24||(a===24&&b>=7)?0:1)"`;
 
-function starters(): Entry[] {
+export function starters(): Entry[] {
   const bat = crlf(`@echo off
 title ${COIN_NAME}
 cd /d "%~dp0"
@@ -71,7 +71,7 @@ start "" https://nodejs.org
 pause
 exit /b
 :failed
-echo Something went wrong starting ${COIN_NAME}. The details are in the data\\logs folder.
+echo ${COIN_NAME} did not start. The details are in the "logs" folder inside "${COIN_NAME} Data" in your user folder.
 pause
 `);
   const stopBat = crlf(`@echo off
@@ -129,9 +129,21 @@ LINUX
 JOINING THE NETWORK
 ${join}
 
+YOUR COINS ARE SAFE IN "${COIN_NAME.toUpperCase()} DATA"
+  - Your wallet and your copy of the chain live in a folder called "${COIN_NAME} Data" in your user
+    folder (Windows: C:\Users\<you>\${COIN_NAME} Data). Deleting or replacing THIS program folder never
+    touches it. Never send anyone that folder: it holds your keys.
+  - The first time you open the dashboard, it asks you to write down a 24-word recovery phrase.
+    DO IT: on paper, not a photo. Those words get every coin back on any computer if yours dies.
+    Anyone who sees them can take your coins, and nobody will ever need to ask you for them.
+  - Wallet tab -> Backup & restore also lets you download a backup file (you can lock it with a
+    password) and restore a wallet from your phrase or a file.
+
+UPDATING TO A NEW VERSION
+  Unzip the new version anywhere and double-click "Start ${COIN_NAME}" in the new folder. It stops the
+  old one by itself and uses the same wallet. When it's running, you can delete the old folder.
+
 GOOD TO KNOW
-  - Your own wallet is made the first time you start ${COIN_NAME}, in the "data" folder.
-    It holds your keys: never send anyone your data folder, and back it up.
   - On Windows, Hum mines on your graphics card if it has one (about 60x faster than the processor on
     our test PC). On Mac and Linux it mines on the processor; to use the graphics card there, open a
     terminal in this folder and run: npm install

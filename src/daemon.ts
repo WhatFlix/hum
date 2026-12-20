@@ -8,7 +8,7 @@
 //   npm run autostart -- on   also start in the background whenever you log in to Windows
 //   npm run autostart -- off
 //
-// Logs: data/logs/node.log and data/logs/miner.log (rotated at 5 MB).
+// Logs: Hum Data/logs/node.log and miner.log (rotated at 5 MB). See paths.ts for where Hum Data is.
 // Mining power (0 = paused … 100 %) is set from the dashboard, not here.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type WriteStream } from 'node:fs';
@@ -17,15 +17,18 @@ import { homedir, uptime } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COIN_NAME, DEFAULT_PORT } from './config.ts';
+import { DEFAULT_DATA_DIR } from './paths.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const dataDir = join(root, 'data');
+const dataDir = DEFAULT_DATA_DIR;
 const logDir = join(dataDir, 'logs');
 const stateFile = join(dataDir, 'daemon.json');
 const MAX_LOG = 5_000_000;
 
 interface State {
   supervisor: number;
+  /** The program folder this Hum runs from (absent before 0.6). */
+  program?: string;
   started: string;
   miner: boolean;
   pids: Record<string, number>;
@@ -41,9 +44,12 @@ const alive = (pid?: number) => {
   }
 };
 
-function readState(): State | null {
+/** Before 0.6 the state lived in the program folder's own data folder. */
+const legacyStateFile = join(root, 'data', 'daemon.json');
+
+function readState(file = stateFile): State | null {
   try {
-    return JSON.parse(readFileSync(stateFile, 'utf8').replace(/\u0000+/g, ''));
+    return JSON.parse(readFileSync(file, 'utf8').replace(/\u0000+/g, ''));
   } catch {
     return null;
   }
@@ -59,28 +65,65 @@ const running = () => {
 
 // ---- commands --------------------------------------------------------------------
 
-function up(withMiner: boolean) {
+const sameFolder = (a?: string) => !!a && a.toLowerCase() === root.toLowerCase();
+
+/** Stops the background processes listed in a state file. */
+function stopFrom(s: State) {
+  // Supervisor first, so it can't restart what we stop next.
+  for (const pid of [s.supervisor, ...Object.values(s.pids)]) if (alive(pid)) process.kill(pid);
+}
+
+async function nodeAnswers(): Promise<boolean> {
+  try {
+    return (await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/info`, { signal: AbortSignal.timeout(1500) })).ok;
+  } catch {
+    return false;
+  }
+}
+
+async function up(withMiner: boolean) {
   const s = running();
-  if (s) return console.log(`${COIN_NAME} is already running in the background (supervisor pid ${s.supervisor}).`);
+  if (s && sameFolder(s.program)) return console.log(`${COIN_NAME} is already running in the background (supervisor pid ${s.supervisor}).`);
+  if (s) {
+    // Another copy of Hum (usually the previous version, in another folder) is running: this one takes over.
+    stopFrom(s);
+    console.log(`Stopped the ${COIN_NAME} that was running from ${s.program ?? 'another folder'}; starting this one instead.`);
+  }
+  const old = readState(legacyStateFile);
+  if (old && fromThisBoot(old) && alive(old.supervisor)) {
+    stopFrom(old); // this same folder, started by a version before 0.6
+    rmSync(legacyStateFile, { force: true });
+    console.log(`Stopped the older ${COIN_NAME} that was running from this folder.`);
+  }
+  for (let i = 0; i < 20 && (await nodeAnswers()); i++) await new Promise((r) => setTimeout(r, 500));
+  if (await nodeAnswers()) {
+    console.error(`Another ${COIN_NAME} is already running on this computer, probably an older version in another folder.`);
+    console.error(`Double-click "Stop ${COIN_NAME}" in that folder (or restart the computer), then start this one again.`);
+    process.exit(1);
+  }
+  // Start-at-login follows whichever copy of Hum was started last, so an update doesn't bring the old one back.
+  if (process.platform === 'win32' && existsSync(startupScript) && !readFileSync(startupScript, 'utf16le').includes(fileURLToPath(import.meta.url))) autostart('on');
   mkdirSync(logDir, { recursive: true });
   const child = spawn(process.execPath, ['--no-warnings', fileURLToPath(import.meta.url), 'supervise', withMiner ? '--miner' : '--no-miner'], {
     cwd: root, detached: true, stdio: 'ignore', windowsHide: true,
   });
   child.unref();
   console.log(`${COIN_NAME} started in the background${withMiner ? ' (node + miner)' : ' (node only)'}.`);
-  console.log(`Dashboard: http://127.0.0.1:${DEFAULT_PORT}    Stop: npm run down    Logs: data/logs/`);
+  console.log(`Dashboard: http://127.0.0.1:${DEFAULT_PORT}    Stop: npm run down`);
+  console.log(`Your wallet, chain and logs: ${dataDir}`);
 }
 
 function down() {
-  const s = readState();
-  if (!s || !fromThisBoot(s)) {
-    rmSync(stateFile, { force: true });
-    return console.log(`${COIN_NAME} is not running in the background.`);
+  let stopped = false;
+  for (const file of [stateFile, legacyStateFile]) {
+    const s = readState(file);
+    if (s && fromThisBoot(s)) {
+      stopFrom(s);
+      stopped = true;
+    }
+    rmSync(file, { force: true });
   }
-  // Supervisor first, so it can't restart what we stop next.
-  for (const pid of [s.supervisor, ...Object.values(s.pids)]) if (alive(pid)) process.kill(pid);
-  rmSync(stateFile, { force: true });
-  console.log(`${COIN_NAME} stopped.`);
+  console.log(stopped ? `${COIN_NAME} stopped.` : `${COIN_NAME} is not running in the background.`);
 }
 
 async function status() {
@@ -120,7 +163,7 @@ function autostart(mode: string | undefined) {
 // ---- supervisor (the hidden background process) -------------------------------------
 
 function supervise(withMiner: boolean) {
-  const state: State = { supervisor: process.pid, started: new Date().toISOString(), miner: withMiner, pids: {} };
+  const state: State = { supervisor: process.pid, program: root, started: new Date().toISOString(), miner: withMiner, pids: {} };
   const save = () => writeFileAtomic(stateFile, JSON.stringify(state, null, 2));
   save();
 
@@ -168,7 +211,7 @@ function supervise(withMiner: boolean) {
 
 const [cmd, arg] = process.argv.slice(2);
 switch (cmd) {
-  case 'up': up(arg !== '--no-miner'); break;
+  case 'up': await up(arg !== '--no-miner'); break;
   case 'down': down(); break;
   case 'status': await status(); break;
   case 'autostart': autostart(arg); break;

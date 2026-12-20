@@ -1,6 +1,6 @@
 # Hum: A Small Peer-to-Peer Cash System for Home Computers
 
-*Hum contributors · December 2026 · version 1.1*
+*Hum contributors · December 2026 · version 1.2*
 
 ## Abstract
 
@@ -100,9 +100,11 @@ Nodes talk to each other over HTTP with JSON messages, by default on port 7778. 
 
 Anyone can claim a name like `@nova` by paying at least 1 HUM to a burn address that nobody holds a key for, with the name in the memo. The first valid claim in the chain wins, and the burned coins are gone forever, which makes hoarding names expensive. Names are 3 to 15 characters from `a–z`, `0–9` and `_`. Wallets then let people pay `@nova` instead of a 75-character address.
 
-## 9. Surviving power cuts
+## 9. Surviving power cuts and lost computers
 
 Hum is built to be run on home computers whose power may go off at any moment. Each block is forced onto the disk as it is saved. If the last block was only half written, the node keeps every good block before it on its next start, sets the damaged file aside, and fetches or mines the rest again. Wallets, settings and peer lists are saved by writing a new file and swapping it in, so a cut leaves either the old version or the new one, and wallets keep a backup copy that is used automatically.
+
+**Keeping keys.** Each wallet has a 24-word recovery phrase (BIP39 English list) encoding 32 random bytes. Address number *i* uses the ML-DSA-65 key generated from the 32-byte seed HMAC-SHA256(phrase bytes, "Hum ML-DSA-65 key " + *i*), so the words alone rebuild every key on any computer: restoring makes addresses in order and keeps those the chain has seen, until 20 in a row are unused. Wallets and the chain live in a data folder apart from the program (`Hum Data` in the user's folder), so updating or deleting the program can't take them; every wallet change is also kept as a dated copy, and the chain is copied every few hours.
 
 ## 10. Known limits
 
@@ -114,8 +116,9 @@ We would rather list these than have someone discover them the hard way.
 4. **Large payments.** Post-quantum signatures make each payment about 7 KB, so the chain grows quickly and throughput is capped near 100 payments per second.
 5. **Long splits.** A node checks at most 5,000 blocks of a competing branch per round. If the network splits for more than about 7 hours, the two halves may not rejoin without help.
 6. **No coinbase maturity.** Freshly mined coins can be spent at once. If their block is later replaced, payments that spent them disappear too.
-7. **Wallet keys are not encrypted** on disk. Anyone who copies the `data` folder can spend its coins.
-8. **No value.** Hum is not sold, listed or backed by anything. Nothing here is financial advice.
+7. **The chain is only as safe as its copies.** The recovery phrase rebuilds keys, not balances: those live in the chain. While few people run nodes, losing every copy of the chain would lose everyone's coins.
+8. **Wallet keys are not encrypted** on disk. Anyone who copies the `data` folder can spend its coins.
+9. **No value.** Hum is not sold, listed or backed by anything. Nothing here is financial advice.
 
 ## 11. Conclusion
 

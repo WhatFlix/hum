@@ -217,6 +217,12 @@ async function main() {
         console.log(power ? `Mining power ${power}%: ${device() || 'nothing'}` : 'Paused from the dashboard');
         dispatch();
       }
+      // Follow the wallet's main address (it changes when a wallet is restored from its recovery phrase).
+      if (!args.address && info.rewardAddress && info.rewardAddress !== address) {
+        address = info.rewardAddress;
+        console.log(`Rewards now go to ${address}`);
+        job = null;
+      }
       if (!job || info.tipHash !== job.prevHash || Date.now() - jobFetched > 5_000) {
         const fresh = await api(`/api/mining/template?address=${address}`);
         if (fresh.height !== job?.height) console.log(`Working on block #${fresh.height}  (reward ${fresh.reward / 1e8} ${TICKER}, ${fresh.txCount} tx)`);

@@ -1,0 +1,50 @@
+// Copies this Hum program into a permanent folder (default: "Hum" in your user folder), with Start and
+// Stop shortcuts, then starts it from there. Your wallet stays in "Hum Data" either way (see paths.ts).
+//
+//   npm run install-app                 install to C:\Users\<you>\Hum (or ~/Hum)
+//   npm run install-app -- <folder>     install somewhere else
+//
+// Running it again updates the installed copy: program files are replaced, nothing in Hum Data is touched.
+import { execFileSync } from 'node:child_process';
+import { chmodSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { COIN_NAME } from './config.ts';
+import { DEFAULT_DATA_DIR, PROGRAM_DIR, prepareDataDir } from './paths.ts';
+import { starters } from './share.ts';
+
+const target = resolve(process.argv[2] ?? join(homedir(), COIN_NAME));
+if (target.toLowerCase() === PROGRAM_DIR.toLowerCase()) {
+  console.log(`${COIN_NAME} is already running from ${target}.`);
+  process.exit(0);
+}
+if (target.toLowerCase() === DEFAULT_DATA_DIR.toLowerCase() || target.toLowerCase().startsWith(DEFAULT_DATA_DIR.toLowerCase() + '\\')) {
+  console.error(`Don't install into ${DEFAULT_DATA_DIR}: that folder is for your wallet.`);
+  process.exit(1);
+}
+// Stop Hum first: a running miner keeps its graphics-card driver file locked, and its chain file must not be
+// copied half-written. Then hand this folder's wallet and chain over to Hum Data if they're still here
+// (versions before 0.6). Nothing is deleted from here.
+execFileSync(process.execPath, ['--no-warnings', join(PROGRAM_DIR, 'src', 'daemon.ts'), 'down'], { stdio: 'inherit' });
+await new Promise((r) => setTimeout(r, 3000));
+prepareDataDir(DEFAULT_DATA_DIR);
+mkdirSync(target, { recursive: true });
+
+// Program files only: never data folders, logs or old snapshots.
+for (const dir of ['src', 'public', 'node_modules']) {
+  rmSync(join(target, dir), { recursive: true, force: true });
+  cpSync(join(PROGRAM_DIR, dir), join(target, dir), { recursive: true });
+}
+for (const f of ['package.json', 'package-lock.json', 'genesis.json', 'seeds.json', 'README.md', 'WHITEPAPER.md', 'LICENSE']) {
+  if (existsSync(join(PROGRAM_DIR, f))) cpSync(join(PROGRAM_DIR, f), join(target, f));
+}
+for (const s of starters()) {
+  writeFileSync(join(target, s.name), s.data);
+  if (s.exec) try { chmodSync(join(target, s.name), 0o755); } catch { /* Windows */ }
+}
+console.log(`Installed ${COIN_NAME} in ${target}`);
+console.log(`Your wallet and chain stay in ${DEFAULT_DATA_DIR}`);
+
+
+// Start the installed copy. It takes over from any Hum already running, and start-at-login follows it.
+execFileSync(process.execPath, ['--no-warnings', join(target, 'src', 'daemon.ts'), 'up'], { stdio: 'inherit' });
