@@ -10,6 +10,10 @@ did not carry over.
 
 How it works, the numbers behind it and its known limits: [the Groat whitepaper](WHITEPAPER.md).
 
+**Get it:** on Windows, download **Groat-Windows.zip** from the [latest release](https://github.com/WhatFlix/hum/releases/latest),
+unzip it and double-click **Start Groat**. Nothing else to install: Node.js comes built in. On Mac and Linux, install
+[Node.js](https://nodejs.org) 24.7 or newer, download **Groat.zip** and double-click **Start Groat.command**.
+
 ## Keeping your coins safe
 
 - **Your wallet and chain live in "Groat Data"** in your user folder (`C:\Users\<you>\Groat Data`, or
@@ -282,8 +286,13 @@ several nodes on one PC.
 
 ## Share Groat with a friend
 
-Network tab → **📦 Make a Groat package for a friend** (or `npm run share`) writes **Groat-for-friends.zip** (about 16 MB) to your Desktop.
-Your friend installs Node.js 24+, unzips it and double-clicks **Start Groat** (`.bat` on Windows, `.command` on Mac/Linux); `START HERE.txt` walks them through it.
+Network tab → **📦 Make a Groat package for a friend** (or `npm run share`) writes **Groat-for-friends.zip** to your Desktop.
+Your friend unzips it and double-clicks **Start Groat** (`.bat` on Windows, `.command` on Mac/Linux); `START HERE.txt` walks them through it.
+
+- **Made on Windows, it needs no installing** (about 54 MB): it carries an exact copy of the Node.js you run, the
+  official signed build, with its licence in `runtime/LICENSE.txt`. The Start and Stop scripts use it, and fall back
+  to an installed Node.js if the `runtime` folder is missing. Mac and Linux friends install Node.js 24.7+ first.
+  The licence lives in `licenses/node.txt`; without it, or off Windows, the package leaves Node out (about 18 MB).
 
 - It holds the code and its libraries, so there's no `npm install`, plus your node's internet address in `seeds.json` when you're open to the internet.
 - It never holds keys, wallets, chain data, settings or the phone password: [src/share.ts](src/share.ts) refuses to write the zip if anything like that slips in. Each friend gets a brand-new wallet.

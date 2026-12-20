@@ -8,11 +8,14 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { homedir } from 'node:os';
 import { dirname, join, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { crc32, deflateRawSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { crc32, deflateRaw } from 'node:zlib';
+
+const deflateRawAsync = promisify(deflateRaw);
 import { COIN_NAME, DEFAULT_PORT } from './config.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const INCLUDE_DIRS = ['src', 'public', 'node_modules'];
+const INCLUDE_DIRS = ['src', 'public', 'node_modules', 'licenses'];
 /** The graphics-card library ships a 20-40 MB build per system; packages carry the Windows one only. */
 const OTHER_GPU_BUILDS = /^node_modules\/webgpu\/dist\/(?!win32-x64\/)/;
 /** Libraries' own editor and CI folders (hash-wasm ships a .vscode/settings.json): not needed to run anything. */
@@ -44,11 +47,15 @@ export function starters(): Entry[] {
 title ${COIN_NAME}
 cd /d "%~dp0"
 if not exist "src\\daemon.ts" goto notunzipped
+set "NODE=node"
+if exist "runtime\\node.exe" set "NODE=%~dp0runtime\\node.exe"
+if exist "runtime\\node.exe" goto haveNode
 where node >nul 2>nul
 if errorlevel 1 goto nonode
-${NODE_OK}
+:haveNode
+${NODE_OK.replace(/^node /, '"%NODE%" ')}
 if errorlevel 1 goto oldnode
-node --no-warnings src\\daemon.ts up
+"%NODE%" --no-warnings src\\daemon.ts up
 if errorlevel 1 goto failed
 echo.
 echo Opening your ${COIN_NAME} dashboard...
@@ -78,7 +85,9 @@ pause
 `);
   const stopBat = crlf(`@echo off
 cd /d "%~dp0"
-node --no-warnings src\\daemon.ts down
+set "NODE=node"
+if exist "runtime\\node.exe" set "NODE=%~dp0runtime\\node.exe"
+"%NODE%" --no-warnings src\\daemon.ts down
 timeout /t 3 >nul
 `);
   const sh = lf(`#!/bin/sh
@@ -104,7 +113,7 @@ node --no-warnings src/daemon.ts down
   ];
 }
 
-function guide(seeds: string[]): string {
+function guide(seeds: string[], bundledNode = false): string {
   const join = seeds.length
     ? `Your node connects to the network by itself (the address of the friend who sent you this is built in).
 If the dashboard still shows 0 peers after a minute, ask them for their current address and paste it
@@ -114,15 +123,18 @@ Network tab -> Link another PC.`;
   return `${COIN_NAME.toUpperCase()}: a quantum-safe coin you mine on your own computer
 ========================================================
 
-WINDOWS
+WINDOWS${bundledNode ? `
+  Nothing to install: Node.js comes built in (the "runtime" folder).
+  1. Right-click this zip -> "Extract All". Keep the folder somewhere like Documents.
+  2. Open the folder` : `
   1. Install Node.js (version 24 or newer) from https://nodejs.org
   2. Right-click this zip -> "Extract All". Keep the folder somewhere like Documents.
-  3. Open the folder and double-click "Start ${COIN_NAME}". Your dashboard opens in the browser.
+  3. Open the folder`} and double-click "Start ${COIN_NAME}". Your dashboard opens in the browser.
      If Windows asks whether to allow "Node.js" on networks, choose Private networks only.
      If Windows says it protected your PC: click "More info" -> "Run anyway".
 
 MAC
-  Same steps, but double-click "Start ${COIN_NAME}.command". The first time, macOS may block it:
+  ${bundledNode ? 'Install Node.js (version 24 or newer) from https://nodejs.org, then unzip and' : 'Same steps, but'} double-click "Start ${COIN_NAME}.command". The first time, macOS may block it:
   right-click it -> Open -> Open.
 
 LINUX
@@ -166,16 +178,18 @@ export function publicReadme(md: string): string {
 }
 
 /** Minimal zip writer (deflate), so this needs no extra tools. Entries go in one top-level folder. */
-function zip(entries: Entry[], folder: string): Buffer {
+async function zip(entries: Entry[], folder: string): Promise<Buffer> {
+  // Compress on zlib's worker threads, so a running node keeps serving while a package is built.
+  const packs = await Promise.all(entries.map((e) => deflateRawAsync(e.data, { level: 9 })));
   const parts: Buffer[] = [];
   const central: Buffer[] = [];
   let offset = 0;
   const d = new Date();
   const time = (d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1);
   const date = ((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate();
-  for (const e of entries) {
+  for (const [i, e] of entries.entries()) {
     const name = Buffer.from(`${folder}/${e.name}`);
-    const packed = deflateRawSync(e.data, { level: 9 });
+    const packed = packs[i];
     const crc = crc32(e.data);
     const local = Buffer.alloc(30);
     local.writeUInt32LE(0x04034b50, 0); local.writeUInt16LE(20, 4); local.writeUInt16LE(0x0800, 6); local.writeUInt16LE(8, 8);
@@ -208,9 +222,28 @@ export function desktopDir(): string {
   return existsSync(d) ? d : homedir();
 }
 
-/** Builds the zip. `invite`: internet addresses of your node to build in as seeds. */
-export function makeSharePackage(invite: string[], outDir = desktopDir()) {
+/** Node's licence (with its third-party notices), shipped beside a bundled node.exe. */
+const NODE_LICENSE = join(root, 'licenses', 'node.txt');
+
+/** The official Node.js runtime running this, to bundle into Windows packages, or null if it can't be. */
+export function bundledRuntime(): Entry[] | null {
+  if (process.platform !== 'win32' || !/(^|[\\/])node\.exe$/i.test(process.execPath) || !existsSync(NODE_LICENSE)) return null;
+  const note = `This is the official Node.js runtime (${process.version}, by the OpenJS Foundation), so ${COIN_NAME} runs
+without installing anything. "Start ${COIN_NAME}" uses it automatically. It is free software under the
+licence in LICENSE.txt; the original comes from https://nodejs.org.
+`;
+  return [
+    { name: 'runtime/node.exe', data: readFileSync(process.execPath) },
+    { name: 'runtime/LICENSE.txt', data: readFileSync(NODE_LICENSE) },
+    { name: 'runtime/README.txt', data: Buffer.from(crlf(note)) },
+  ];
+}
+
+/** Builds the zip. `invite`: internet addresses of your node to build in as seeds. `runtime`: bundle Node (Windows). */
+export async function makeSharePackage(invite: string[], outDir = desktopDir(), opts: { runtime?: boolean } = {}) {
   const entries: Entry[] = [];
+  const runtime = opts.runtime === false ? null : bundledRuntime();
+  if (runtime) entries.push(...runtime);
   for (const d of INCLUDE_DIRS) {
     if (!existsSync(join(root, d))) continue;
     for (const p of walk(join(root, d))) {
@@ -227,14 +260,14 @@ export function makeSharePackage(invite: string[], outDir = desktopDir()) {
   try { seeds = JSON.parse(readFileSync(join(root, 'seeds.json'), 'utf8')); } catch { /* none */ }
   seeds = [...new Set([...invite, ...seeds.filter((s) => typeof s === 'string')])];
   entries.push({ name: 'seeds.json', data: Buffer.from(JSON.stringify(seeds, null, 2) + '\n') });
-  entries.push({ name: 'START HERE.txt', data: Buffer.from(crlf(guide(invite))) });
+  entries.push({ name: 'START HERE.txt', data: Buffer.from(crlf(guide(invite, !!runtime))) });
   entries.push(...starters());
 
   // Last line of defence: refuse to write anything that looks like keys or private data.
   const leaked = entries.filter((e) => SECRET.test(e.name));
   if (leaked.length) throw new Error(`refusing to share private files: ${leaked.map((e) => e.name).join(', ')}`);
 
-  const data = zip(entries, COIN_NAME);
+  const data = await zip(entries, COIN_NAME);
   const path = join(outDir, `${COIN_NAME}-for-friends.zip`);
   writeFileSync(path, data);
   return { path, bytes: data.length, files: entries.length, seeds: invite };
@@ -250,7 +283,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
       invite = v4 ? [v4] : (n.ipv6 ?? []).slice(0, 1);
     }
   } catch { /* node not running: no address built in */ }
-  const r = makeSharePackage(invite);
+  const r = await makeSharePackage(invite);
   console.log(`Made ${r.path}  (${(r.bytes / 1e6).toFixed(1)} MB, ${r.files} files)`);
   console.log(r.seeds.length ? `Your node's address is built in: ${r.seeds.join(', ')}` : `No address built in (open Groat to the internet first, or your friend pastes your address in).`);
   console.log('No keys, wallet or chain data are included. Send it to a friend however you like.');

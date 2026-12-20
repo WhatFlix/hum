@@ -647,7 +647,7 @@ async function shareForFriend() {
     const v4 = ip && !ip.includes(':') ? `${ip}:${p2p.port}` : '';
     invite = v4 ? [v4] : p2p.ipv6Addresses().slice(0, 1);
   }
-  const r = makeSharePackage(invite);
+  const r = await makeSharePackage(invite);
   lastShare = r.path;
   console.log(`Friend package written to ${r.path}`);
   return r;
