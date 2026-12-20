@@ -1223,7 +1223,7 @@ async function loadInternet() {
   else if (n.openToInternet && n.ipv6?.length && (r.state === 'failed' || r.cgnat)) {
     cls = ''; ic = '🛰️'; head = 'Open over IPv6, waiting for a friend to confirm';
     sub = 'Your provider shares its IPv4 address between customers (Starlink does this), so Hum uses your own IPv6 address instead. It turns fully green when the first friend connects.';
-    help = `<ol class="netsteps"><li>Friends need IPv6 on their internet too (most UK home broadband has it; they can check at test-ipv6.com).</li>
+    help = `<ol class="netsteps"><li>Friends need IPv6 on their internet too (most home broadband has it; they can check at test-ipv6.com).</li>
       <li>Your IPv6 address can change when the Starlink dish restarts: this card always shows the current one.</li>
       <li>Friend has no IPv6? They open port 7778 on their own router and you add their address under <b>Link another PC</b>.</li></ol>`;
   }

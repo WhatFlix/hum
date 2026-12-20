@@ -1,0 +1,127 @@
+# Hum: A Small Peer-to-Peer Cash System for Home Computers
+
+*Hum contributors · December 2026 · version 1*
+
+## Abstract
+
+Hum is a peer-to-peer electronic cash system that a group of friends can run on their own computers, with no company, server or sale in the middle. Payments are signed with ML-DSA-65, a post-quantum signature scheme, so a future quantum computer cannot forge them. Blocks are found by proof of work with Argon2d, a memory-hard hash that needs 2 MiB of memory per guess, and arrive about every five seconds. Nodes follow the chain with the most accumulated work, as in Bitcoin. Hum adds no new cryptography: it combines published, standardised parts in a small, readable code base. This paper describes the rules, the numbers chosen and why, and the limits we know about.
+
+## 1. Introduction
+
+Bitcoin showed that strangers can agree on a shared ledger without trusting each other, using proof of work and the longest-chain rule. Two things have changed since 2009:
+
+1. **Quantum computers have become a planning assumption.** Bitcoin's signatures (ECDSA and Schnorr on secp256k1) can be broken by a large enough quantum computer running Shor's algorithm. In 2024 NIST standardised replacements, among them ML-DSA (FIPS 204).
+2. **Mining has left the home.** Bitcoin is now mined almost entirely by specialised chips in industrial farms, so an ordinary computer can no longer take part.
+
+Hum is an experiment in starting from where things are now: post-quantum signatures from the first block, and mining that ordinary computers can join. It is meant for small groups who already know each other. It is not an investment and is not for sale.
+
+## 2. Accounts and payments
+
+Hum uses an **account model**, as Ethereum does, rather than Bitcoin's unspent outputs. Each address has a balance and a nonce.
+
+- **Keys.** A wallet key pair is ML-DSA-65 (FIPS 204). Public keys are 1,952 bytes and signatures 3,309 bytes.
+- **Addresses.** An address is `hum` followed by the hex of SHA-256(public key) and a 4-byte checksum: 75 characters. The checksum catches typing mistakes. Coins can be sent to an address before its public key has ever appeared on the chain.
+- **Payments.** A payment names the sender's public key, the recipient address, the amount and fee in base units (1 HUM = 100,000,000 units), the sender's nonce, and an optional memo of up to 80 characters. The signature covers all of these plus the chain id, so a payment cannot be replayed on another Hum chain.
+- **Replay protection.** A payment is valid only if its nonce equals the number of payments the sender has already made. The same signed payment can therefore be included at most once.
+- **Transaction id.** The id is SHA-256 of the signed fields, not of the signature, so nobody can change a payment's id by tweaking its signature.
+
+A payment is about 7 KB, roughly 30 times the size of a Bitcoin payment. That is the price of post-quantum signatures, and it is the main reason blocks are capped at 500 payments.
+
+## 3. Blocks
+
+A block is an 80-byte header followed by its payments. The header has the same shape as Bitcoin's:
+
+| Field | Bytes | Meaning |
+|---|---|---|
+| version | 4 | 2 for Argon2d proof of work |
+| prevHash | 32 | id of the previous block |
+| merkleRoot | 32 | Merkle root of the payment ids |
+| time | 4 | seconds since 1970 |
+| bits | 4 | compact form of the target |
+| nonce | 4 | the value miners vary |
+
+Two hashes are taken of the header, for two different jobs:
+
+- **The block id** is SHA-256(header). It is cheap and is used to link blocks together.
+- **The proof of work** is Argon2d(header), described in section 4. It must be at or below the target.
+
+The first payment of every block is the **coinbase**, which pays the block reward plus all fees to the miner. A block holds 1 to 500 payments.
+
+## 4. Proof of work
+
+Each guess computes Argon2d (RFC 9106) over the 80-byte header with 2 MiB of memory, one pass, one lane, a 32-byte output and a fixed salt. Argon2d reads its memory in an order that depends on the data, so a guess cannot be computed without actually holding the 2 MiB. Checking a block costs one hash, about 3.5 ms on one processor core.
+
+We first hoped this would make graphics cards no faster than processors. **Measurement showed otherwise.** On a Ryzen 5 1600 processor and a Radeon RX 7600 graphics card:
+
+| Memory per guess | Processor (6 cores) | Graphics card | Card's lead |
+|---|---|---|---|
+| 2 MiB (Hum) | 763 guesses/s | 46,942 guesses/s | 61× |
+| 16 MiB | 76 | 5,435 | 72× |
+| 64 MiB | 17 | 493 | 29× |
+| 256 MiB | 3.9 | 37 | 9× |
+
+A graphics card has hundreds of times the memory bandwidth of a processor's cache, and Argon2 is limited by memory bandwidth. Raising the memory narrows the lead only slowly, and every node then pays the cost again to check each block: at 256 MiB, checking one block takes three quarters of a second. So Hum keeps 2 MiB and is honest about the result: **mining is open to any computer, but a gaming graphics card mines about 60 times faster than a processor**, and anyone with many cards could dominate it. Hum ships a graphics-card miner (WebGPU) so that ordinary gaming PCs can take part. Every result from the card is checked again on the processor before it is sent.
+
+The proven fix for this is RandomX, Monero's proof of work, which runs a random program on each guess and makes processors competitive. Moving to it is the most likely change to Hum's rules.
+
+## 5. Difficulty and time
+
+- **Target spacing:** 5 seconds per block.
+- **Retarget:** every 20 blocks, the target is scaled by how long the last 19 intervals actually took compared with the 95 seconds expected, limited to a factor of 4 either way.
+- **Easiest target:** about 256 guesses per block.
+- **Timestamps:** a block's time must be later than the median of the previous 11 blocks, and no more than 2 minutes ahead of the checking node's clock.
+
+Five-second blocks make payments feel instant, but they also mean two miners often find a block at nearly the same moment. Section 7 describes how those forks resolve. Wait for several blocks before treating a large payment as final.
+
+## 6. Supply
+
+| | |
+|---|---|
+| Block reward | 2 HUM |
+| Halving | every 5,250,000 blocks (about 10 months) |
+| Maximum supply | 21,000,000 HUM |
+| Fees | go to the miner of the block |
+
+2 HUM × 5,250,000 blocks gives 10.5 million HUM in the first period, and the halvings add up to 21 million in total.
+
+**Genesis allocation.** Hum's rules changed several times while it was being built (new signatures, new block time, new proof of work), and each change started a new chain. Coins mined on the earlier chains were carried into the genesis block of the current chain: **12,359.76 HUM across 2 addresses**, about 0.06% of the maximum supply. They are visible to everyone in `genesis.json` and in block 0. There was no other premine and no sale.
+
+## 7. Network and agreement
+
+Nodes talk to each other over HTTP with JSON messages, by default on port 7778. They exchange known peers, new payments and new blocks, and a new node downloads the whole chain from its peers and checks every block itself.
+
+- **Most-work rule.** Each block's work is the expected number of guesses its target requires. A node follows the chain whose blocks add up to the most work. When a heavier branch appears, the node undoes blocks back to the fork, applies the new branch, and puts the losing branch's payments back into its queue.
+- **Protection.** Nodes limit how fast each peer may send, cap message sizes, cut off slow connections, and ban for 24 hours any peer that sends blocks without valid work or with forged signatures. A node will only connect to public addresses that peers suggest, never to the private addresses of the home network it is in, and keeps at most 2 peers per network block.
+- **Home use.** Many home connections (Starlink among them) share one IPv4 address between customers, so nodes cannot be reached over IPv4. Hum listens on IPv6 as well, which reaches such homes directly.
+- **Wallet separation.** The wallet and its keys are reachable only from the computer itself. A phone on the same home network can use the dashboard after entering a password or scanning a pairing code.
+
+## 8. Names
+
+Anyone can claim a name like `@nova` by paying at least 1 HUM to a burn address that nobody holds a key for, with the name in the memo. The first valid claim in the chain wins, and the burned coins are gone forever, which makes hoarding names expensive. Names are 3 to 15 characters from `a–z`, `0–9` and `_`. Wallets then let people pay `@nova` instead of a 75-character address.
+
+## 9. Surviving power cuts
+
+Hum is built to be run on home computers whose power may go off at any moment. Each block is forced onto the disk as it is saved. If the last block was only half written, the node keeps every good block before it on its next start, sets the damaged file aside, and fetches or mines the rest again. Wallets, settings and peer lists are saved by writing a new file and swapping it in, so a cut leaves either the old version or the new one, and wallets keep a backup copy that is used automatically.
+
+## 10. Known limits
+
+We would rather list these than have someone discover them the hard way.
+
+1. **No independent security review.** Hum is a small project and its code has been checked only by its authors. Do not store anything valuable in it.
+2. **Concentrated mining.** As section 4 shows, graphics cards dominate. Anyone with more mining power than everyone else together can rewrite recent history (a "51% attack"). Small proof-of-work networks are the easiest to attack in this way.
+3. **Fast blocks, more forks.** Five-second blocks mean recent payments can be reversed by an ordinary fork. A payment several dozen blocks deep is much safer.
+4. **Large payments.** Post-quantum signatures make each payment about 7 KB, so the chain grows quickly and throughput is capped near 100 payments per second.
+5. **Wallet keys are not encrypted** on disk. Anyone who copies the `data` folder can spend its coins.
+6. **No value.** Hum is not sold, listed or backed by anything. Nothing here is financial advice.
+
+## 11. Conclusion
+
+Hum is Bitcoin's design with today's parts swapped in: post-quantum signatures, a memory-hard proof of work, fast blocks, and a node small enough to read in an evening and run in the background of a home PC. Its value, if any, is as something to learn from and to share between people who already trust each other enough to run each other's software.
+
+## References
+
+1. S. Nakamoto, *Bitcoin: A Peer-to-Peer Electronic Cash System*, 2008.
+2. NIST, *FIPS 204: Module-Lattice-Based Digital Signature Standard (ML-DSA)*, 2024.
+3. A. Biryukov, D. Dinu, D. Khovratovich, S. Josefsson, *RFC 9106: Argon2 Memory-Hard Function for Password Hashing and Proof-of-Work Applications*, 2021.
+4. tevador et al., *RandomX*, the proof of work used by Monero since 2019.
+5. P. Shor, *Polynomial-Time Algorithms for Prime Factorization and Discrete Logarithms on a Quantum Computer*, 1994.

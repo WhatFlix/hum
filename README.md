@@ -7,6 +7,8 @@ wallet app for your PC and phone.
 > **Hum is an experiment between friends.** It isn't for sale, it may never be worth anything, and it
 > hasn't had an independent security review. Don't put anything into it you can't afford to lose.
 
+How it works, the numbers behind it and its known limits: [the Hum whitepaper](WHITEPAPER.md).
+
 ## Download
 
 **[Download Hum.zip](https://github.com/WhatFlix/hum/releases/latest/download/Hum.zip)** (about 16 MB; Windows, Mac and Linux)
