@@ -98,6 +98,7 @@
   .reactor .rate small { font-size: .38em; letter-spacing: 0; margin-left: 6px; -webkit-text-fill-color: var(--accent2); }
   .reactor .dev { color: var(--muted); font-size: 13px; }
   [hidden] { display: none !important; }
+  #devSwitch { margin-top: 8px; display: flex; width: fit-content; }
   .power { display: inline-flex; gap: 2px; margin-top: 14px; padding: 3px; border-radius: 11px; background: rgba(0,0,0,.35); border: 1px solid var(--line2); }
   .power button { border: 0; background: none; color: var(--muted); font-size: 12px; font-weight: 650; padding: 6px 10px; border-radius: 8px; cursor: pointer; }
   .power button:hover { color: var(--text); }
@@ -341,7 +342,7 @@
 </head>
 <body>
 <header>
-  <div class="brand"><div class="gem"><i></i></div><span class="coin-name">Hum</span> <small class="tk">HUM</small><span class="badges"><span class="qs" title="Every payment is signed with ML-DSA-65 (NIST FIPS 204), a post-quantum signature scheme">⚛ QUANTUM-SAFE</span><span class="qs fair" title="Mined with Argon2d, 2 MiB of memory per guess: everyday processors mine at full speed, while GPU farms, AI chips and ASICs lose most of their edge">⛏ FAIR MINING</span></span></div>
+  <div class="brand"><div class="gem"><i></i></div><span class="coin-name">Hum</span> <small class="tk">HUM</small><span class="badges"><span class="qs" title="Every payment is signed with ML-DSA-65 (NIST FIPS 204), a post-quantum signature scheme">⚛ QUANTUM-SAFE</span><span class="qs fair" title="Mined with Argon2d, 2 MiB of memory per guess: Bitcoin mining machines (ASICs) can't run it; processors and graphics cards can">⛏ MEMORY-HARD</span></span></div>
   <nav id="nav">
     <button data-view="dash" class="on"><span class="full">Dashboard</span><span class="short">Home</span></button>
     <button data-view="wallet">Wallet</button>
@@ -371,6 +372,9 @@
           <div class="dev" id="dev">&nbsp;</div>
           <div class="power" id="power" role="group" aria-label="Mining power">
             <button data-power="0">Pause</button><button data-power="25">25%</button><button data-power="50">50%</button><button data-power="75">75%</button><button data-power="100">Max</button>
+          </div>
+          <div class="power" id="devSwitch" role="group" aria-label="What mines" hidden>
+            <button data-mdev="cpu">Processor</button><button data-mdev="gpu">Graphics card</button><button data-mdev="both">Both</button>
           </div>
         </div>
         <div class="meta">
@@ -1080,6 +1084,8 @@ function renderStats() {
   sound.hum(reactor.rate > 0);
   document.querySelectorAll('#power button').forEach((b) => b.classList.toggle('on', Number(b.dataset.power) === i.miningPower));
   $('power').hidden = !i.miners.length;
+  $('devSwitch').hidden = !i.miners.some((m) => m.gpu);
+  document.querySelectorAll('#devSwitch button').forEach((b) => b.classList.toggle('on', b.dataset.mdev === (i.miningDevice || 'gpu')));
   const [v, u] = rateParts(minerRate);
   $('rate').innerHTML = !i.miners.length ? 'Idle' : paused ? 'Paused' : `${v}<small>${u}</small>`;
   $('dev').textContent = i.miners.length ? i.miners.map((m) => m.device).join(' + ') : 'No miner running — start one with  npm run mine';
@@ -1321,9 +1327,14 @@ async function search(q) {
 // ================= EVENTS =================
 document.addEventListener('click', async (e) => {
   if (e.target === $('modal')) return $('modal').classList.remove('on');
-  const el = e.target.closest('[data-go],[data-block],[data-tx],[data-copy],[data-close],[data-unpeer],[data-nav],[data-power]');
+  const el = e.target.closest('[data-go],[data-block],[data-tx],[data-copy],[data-close],[data-unpeer],[data-nav],[data-power],[data-mdev]');
   if (!el) return;
   const d = el.dataset;
+  if (d.mdev) {
+    await api('/api/settings', { miningDevice: d.mdev });
+    S.info = await api('/api/info');
+    return renderStats();
+  }
   if (d.power !== undefined) {
     await api('/api/settings', { miningPower: Number(d.power) });
     S.info = await api('/api/info');

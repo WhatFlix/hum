@@ -81,6 +81,7 @@ p2p.start();
 const settingsFile = join(args.data!, 'settings.json');
 const settings = {
   miningPower: 100, // % of the time the miner works: 0 = paused
+  miningDevice: 'gpu' as 'cpu' | 'gpu' | 'both', // what mines: the processor, the graphics card (if there is one), or both
   openToInternet: false, // ask the router (UPnP) to forward the P2P port so internet peers can connect
 };
 try {
@@ -200,6 +201,7 @@ const routes: Record<string, Handler> = {
       proofOfWork: `${POW.algorithm} · ${POW.memoryKiB / 1024} MiB per guess`,
       addressPrefix: ADDRESS_PREFIX,
       miningPower: settings.miningPower,
+      miningDevice: settings.miningDevice,
       peers: p2p.list().filter((p) => p.connected).length,
       p2pEnabled: p2p.enabled,
       p2pAddresses: p2p.publicAddresses(),
@@ -213,6 +215,11 @@ const routes: Record<string, Handler> = {
       if (![0, 25, 50, 75, 100].includes(p)) throw new HttpError(400, 'mining power must be 0, 25, 50, 75 or 100');
       settings.miningPower = p;
       console.log(p ? `Mining power set to ${p}%` : 'Mining paused');
+    }
+    if (body?.miningDevice !== undefined) {
+      if (!['cpu', 'gpu', 'both'].includes(body.miningDevice)) throw new HttpError(400, 'mining device must be cpu, gpu or both');
+      settings.miningDevice = body.miningDevice;
+      console.log(`Mining with: ${{ cpu: 'processor', gpu: 'graphics card', both: 'processor + graphics card' }[settings.miningDevice]}`);
     }
     writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
     return settings;
@@ -330,7 +337,7 @@ const routes: Record<string, Handler> = {
     const id = String(body?.id ?? '').slice(0, 64);
     const hashrate = Number(body?.hashrate);
     if (!id || !Number.isFinite(hashrate)) throw new HttpError(400, 'bad report');
-    chain.reportMiner(id, { device: String(body?.device ?? '').slice(0, 80), hashrate, address: String(body?.address ?? '') });
+    chain.reportMiner(id, { device: String(body?.device ?? '').slice(0, 80), hashrate, address: String(body?.address ?? ''), ...(body?.gpu ? { gpu: String(body.gpu).slice(0, 80) } : {}) });
     return { ok: true };
   },
 };

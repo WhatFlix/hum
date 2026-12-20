@@ -1,18 +1,22 @@
-// Hum miner: memory-hard Argon2d proof of work on the processor, one worker per CPU thread.
+// Hum miner: memory-hard Argon2d proof of work on the graphics card (WebGPU) and/or the processor.
 //
 //   npm run mine                       rewards to the node wallet's first address
 //   npm run mine -- --address hum...   pay rewards to a specific address
-//   npm run mine -- --threads 4        use at most 4 threads (default: one per physical core)
+//   npm run mine -- --threads 4        use at most 4 processor threads (default: one per physical core)
+//   npm run mine -- --no-gpu           never touch the graphics card
 //   npm run selftest                   check the miner's hashes match the node's, and benchmark
+//   npm run selftest -- --gpu          the same for the graphics card
 //
-// Mining power (Pause / 25 / 50 / 75 / Max) from the dashboard sets how many threads work, and is
-// picked up within a second. The miner runs at low priority, so anything you do on the PC comes first.
+// The dashboard picks what mines (processor, graphics card or both) and the mining power
+// (Pause / 25 / 50 / 75 / Max): fewer processor threads, or graphics-card rests between batches.
+// Every graphics-card result is re-checked on the processor before it is sent to the node.
 import { randomBytes } from 'node:crypto';
 import { availableParallelism, constants, cpus, setPriority } from 'node:os';
 import { parseArgs } from 'node:util';
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads';
 import { DEFAULT_PORT, POW, TICKER } from './config.ts';
 import { powHashBytes } from './block.ts';
+import { GpuMiner } from './gpu.ts';
 
 // ---- worker: hashes nonces start, start+stride, ... until told to stop ---------------------
 
@@ -62,6 +66,8 @@ async function main() {
       address: { type: 'string' },
       threads: { type: 'string' },
       selftest: { type: 'boolean', default: false },
+      gpu: { type: 'boolean', default: false },
+      'no-gpu': { type: 'boolean', default: false },
     },
   });
   const api = async (path: string, body?: unknown): Promise<any> => {
@@ -96,6 +102,7 @@ async function main() {
     w.on('error', (e) => { console.error('worker error:', e.message); process.exit(1); });
   }
 
+  if (args.selftest && args.gpu) return gpuSelfTest();
   if (args.selftest) return selfTest(workers, maxThreads, cpuName, () => hashes);
 
   let address = args.address;
@@ -106,14 +113,27 @@ async function main() {
     address = wallet[0].address as string;
   }
   const minerId = randomBytes(6).toString('hex');
-  console.log(`Mining ${POW.algorithm} (${POW.memoryKiB / 1024} MiB per guess) on ${cpuName}, up to ${maxThreads} threads`);
+  console.log(`Mining ${POW.algorithm} (${POW.memoryKiB / 1024} MiB per guess). Processor: ${cpuName}, up to ${maxThreads} threads`);
   console.log(`Rewards to ${address}\n`);
 
   let job: any = null;
   let jobFetched = 0;
   let power = -1;
-  let active = 0; // threads currently working
+  let mode = '';   // what the dashboard says should mine: 'cpu' | 'gpu' | 'both'
+  let active = 0;  // processor threads currently working
+  let useGpu = false;
+  let gpu: GpuMiner | null = null;
+  let gpuHashes = 0;
+  let gpuBad = 0;
   let windowStart = performance.now();
+
+  /** Works out who mines from the power level, the device setting and whether the graphics card is ready. */
+  const plan = () => {
+    const wantsGpu = mode === 'gpu' || mode === 'both';
+    useGpu = !!gpu && power > 0 && wantsGpu;
+    const cpuOn = power > 0 && (mode === 'cpu' || mode === 'both' || !useGpu);
+    active = cpuOn ? Math.max(1, Math.round((maxThreads * power) / 100)) : 0;
+  };
 
   /** Sends the current job to the first `active` workers and stops the rest. */
   const dispatch = () => {
@@ -121,15 +141,63 @@ async function main() {
       ? { type: 'work', job: job.id, header: job.header, target: job.target, start: i, stride: active } satisfies WorkMsg
       : { type: 'stop' } satisfies StopMsg));
   };
-  const device = () => `${cpuName} · ${active} thread${active === 1 ? '' : 's'}`;
+  const device = () => [
+    active ? `${cpuName} · ${active} thread${active === 1 ? '' : 's'}` : '',
+    useGpu && gpu ? gpu.name : '',
+  ].filter(Boolean).join(' + ');
+
+  // The graphics card needs its program compiled first (from a few seconds to about a minute); the
+  // processor mines meanwhile.
+  if (!args['no-gpu']) {
+    console.log('Preparing the graphics card...');
+    GpuMiner.open().then(({ gpu: g, error }) => {
+      if (!g) return console.log(`Graphics card not used: ${error}`);
+      gpu = g;
+      console.log(`Graphics card ready: ${g.name} (${g.lanes} guesses at a time)`);
+      plan();
+      dispatch();
+      gpuLoop();
+    });
+  }
+
+  /** Keeps the graphics card busy with the current job; rests between batches below Max power. */
+  const gpuLoop = async () => {
+    let jobId = '';
+    let nonce = 0;
+    for (;;) {
+      if (!gpu || !useGpu || !job) { await new Promise((r) => setTimeout(r, 200)); continue; }
+      const j = job;
+      if (j.id !== jobId) { jobId = j.id; nonce = 0x80000000; } // the processor counts up from 0, the card from 2^31
+      const header = Buffer.from(j.header, 'hex');
+      const target = Buffer.from(j.target, 'hex');
+      let r;
+      try {
+        r = await gpu.run(header, nonce, gpu.lanes, target);
+      } catch (e: any) {
+        console.log(`Graphics card stopped working (${e?.message ?? e}); mining on the processor only`);
+        gpu = null; plan(); dispatch();
+        return;
+      }
+      nonce += gpu.lanes;
+      gpuHashes += gpu.lanes;
+      for (const n of r.nonces) {
+        header.writeUInt32BE(n >>> 0, 76);
+        if (powHashBytes(header).compare(target) <= 0) found.push({ job: j.id, nonce: n >>> 0 });
+        else if (++gpuBad <= 3) console.log(`Graphics card result for nonce ${n} failed the processor's check; ignored`);
+      }
+      if (nonce >= 2 ** 32 - gpu.lanes) { while (job === j) await new Promise((res) => setTimeout(res, 100)); }
+      if (power > 0 && power < 100) await new Promise((res) => setTimeout(res, (r.ms * (100 - power)) / power));
+    }
+  };
 
   for (;;) {
     try {
       const info = await api('/api/info');
-      if (info.miningPower !== power) {
+      if (info.miningPower !== power || (info.miningDevice ?? 'gpu') !== mode) {
         power = info.miningPower ?? 100;
-        active = power === 0 ? 0 : Math.max(1, Math.round((maxThreads * power) / 100));
-        console.log(power ? `Mining power ${power}%: ${active} of ${maxThreads} threads` : 'Paused from the dashboard');
+        mode = info.miningDevice ?? 'gpu';
+        plan();
+        console.log(power ? `Mining power ${power}%: ${device() || 'nothing'}` : 'Paused from the dashboard');
         dispatch();
       }
       if (!job || info.tipHash !== job.prevHash || Date.now() - jobFetched > 5_000) {
@@ -164,11 +232,13 @@ async function main() {
 
     const elapsed = (performance.now() - windowStart) / 1000;
     if (elapsed >= 5) {
-      const rate = hashes / elapsed;
+      const rate = (hashes + gpuHashes) / elapsed;
       hashes = 0;
+      gpuHashes = 0;
       windowStart = performance.now();
-      if (active) console.log(`  ${fmtRate(rate)}`);
-      api('/api/mining/report', { id: minerId, device: active ? device() : `${cpuName} · paused`, hashrate: active ? rate : 0, address }).catch(() => {});
+      const working = active > 0 || useGpu;
+      if (working) console.log(`  ${fmtRate(rate)}`);
+      api('/api/mining/report', { id: minerId, device: working ? device() : `${gpu?.name ?? cpuName} · paused`, hashrate: working ? rate : 0, address, gpu: gpu?.name }).catch(() => {});
     }
     await new Promise((r) => setTimeout(r, 250));
   }
@@ -196,6 +266,33 @@ async function selfTest(workers: Worker[], threads: number, cpuName: string, rea
   if (bad || hits.length === 0) throw new Error('miner hashes do not match');
   console.log('   ok');
   console.log(`2) Speed: ${fmtRate(guesses / 3)} on ${cpuName} with ${threads} threads (${POW.algorithm}, ${POW.memoryKiB / 1024} MiB per guess)`);
+  process.exit(0);
+}
+
+async function gpuSelfTest() {
+  console.log('Preparing the graphics card...');
+  const t0 = performance.now();
+  const { gpu, error } = await GpuMiner.open();
+  if (!gpu) throw new Error(`no graphics card mining: ${error}`);
+  console.log(`   ${gpu.name}, ${gpu.lanes} guesses at a time, ready in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+  console.log('1) Graphics-card hashes vs the node\'s check...');
+  const header = randomBytes(80);
+  const target = Buffer.from('03ff' + 'f'.repeat(60), 'hex'); // about 1 in 64 guesses qualifies
+  const r = await gpu.run(header, 7, gpu.lanes, target, true);
+  let wrong = 0, expected = 0;
+  for (let i = 0; i < gpu.lanes; i++) {
+    header.writeUInt32BE(7 + i, 76);
+    const cpu = powHashBytes(header);
+    if (!cpu.equals(r.tags!.subarray(i * 32, i * 32 + 32))) wrong++;
+    if (cpu.compare(target) <= 0) expected++;
+  }
+  console.log(`   ${gpu.lanes - wrong} of ${gpu.lanes} hashes identical, ${Math.min(expected, 15)} qualifying found by both`);
+  if (wrong || r.nonces.length !== Math.min(expected, 15)) throw new Error('graphics-card hashes do not match');
+  console.log('   ok');
+  let n = 0;
+  const s = performance.now();
+  while (performance.now() - s < 5000) { await gpu.run(header, n, gpu.lanes, target); n += gpu.lanes; }
+  console.log(`2) Speed: ${fmtRate(n / ((performance.now() - s) / 1000))} on ${gpu.name} (${POW.algorithm}, ${POW.memoryKiB / 1024} MiB per guess)`);
   process.exit(0);
 }
 

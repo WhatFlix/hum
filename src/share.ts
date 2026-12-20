@@ -13,9 +13,12 @@ import { COIN_NAME, DEFAULT_PORT } from './config.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const INCLUDE_DIRS = ['src', 'public', 'node_modules'];
+/** The graphics-card library ships a 20-40 MB build per system; packages carry the Windows one only. */
+const OTHER_GPU_BUILDS = /^node_modules\/webgpu\/dist\/(?!win32-x64\/)/;
+
 /** One-off tools for this PC's own past upgrades: nobody else needs them. */
 export const OWNER_ONLY = new Set(['src/upgrade.ts']);
-const INCLUDE_FILES = ['package.json', 'package-lock.json', 'genesis.json', 'README.md'];
+const INCLUDE_FILES = ['package.json', 'package-lock.json', 'genesis.json', 'README.md', 'LICENSE'];
 /** Never shipped, wherever they turn up. */
 const SECRET = /^(data[^/]*|logs|upgrade-snapshot)\/|wallet\.json$|phone-password\.txt$|settings\.json$|peers\.json$|daemon\.json$|rebrand\.json$|\.jsonl$|\.env$/i;
 
@@ -129,7 +132,10 @@ ${join}
 GOOD TO KNOW
   - Your own wallet is made the first time you start ${COIN_NAME}, in the "data" folder.
     It holds your keys: never send anyone your data folder, and back it up.
-  - Mining uses your processor. Turn it down or pause it on the dashboard (Mining power).
+  - On Windows, Hum mines on your graphics card if it has one (about 60x faster than the processor on
+    our test PC). On Mac and Linux it mines on the processor; to use the graphics card there, open a
+    terminal in this folder and run: npm install
+    Choose processor / graphics card / both and the mining power (pause to max) on the dashboard.
   - Stop ${COIN_NAME} with "Stop ${COIN_NAME}". It keeps your coins; start it again any time.
   - ${COIN_NAME} is an experiment between friends. Its coins aren't for sale and may never be worth money.
 `;
@@ -195,7 +201,7 @@ export function makeSharePackage(invite: string[], outDir = desktopDir()) {
     if (!existsSync(join(root, d))) continue;
     for (const p of walk(join(root, d))) {
       const name = relative(root, p).split(sep).join('/');
-      if (!OWNER_ONLY.has(name)) entries.push({ name, data: readFileSync(p) });
+      if (!OWNER_ONLY.has(name) && !OTHER_GPU_BUILDS.test(name)) entries.push({ name, data: readFileSync(p) });
     }
   }
   for (const f of INCLUDE_FILES) {

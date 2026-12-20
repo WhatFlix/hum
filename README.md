@@ -1,19 +1,23 @@
 # Hum (HUM)
 
 A small proof-of-work cryptocurrency that friends run on their own computers: quantum-safe signatures
-(ML-DSA-65), fair memory-hard CPU mining (Argon2d), 5-second blocks, and a wallet app for your PC and phone.
+(ML-DSA-65), memory-hard Argon2d mining on the graphics card or the processor, 5-second blocks, and a
+wallet app for your PC and phone.
 
 > **Hum is an experiment between friends.** It isn't for sale, it may never be worth anything, and it
 > hasn't had an independent security review. Don't put anything into it you can't afford to lose.
 
 ## Download
 
-**[Download Hum.zip](https://github.com/WhatFlix/hum/releases/latest/download/Hum.zip)** (about 1 MB; Windows, Mac and Linux)
+**[Download Hum.zip](https://github.com/WhatFlix/hum/releases/latest/download/Hum.zip)** (about 16 MB; Windows, Mac and Linux)
 
 1. Install Node.js 24.7 or newer from [nodejs.org](https://nodejs.org).
 2. Unzip it, then double-click **Start Hum** (`.bat` on Windows, `.command` on Mac and Linux).
    Your dashboard opens in the browser and your own wallet is created.
 3. To join the network, paste the address of a friend's node in **Network → Link another PC**.
+
+The download carries the graphics-card library for Windows. On Mac and Linux, run `npm install` in the
+folder to mine on the graphics card too; without it, Hum mines on the processor.
 
 ## Run it from source
 
@@ -62,25 +66,41 @@ Other commands: `npm run selftest` (checks the miner's hashes, then benchmarks),
 - **Style:** five colour themes and optional sounds, including a soft "mining hum", on the Me tab. These are saved
   per device.
 
-## Fair mining (memory-hard proof of work)
+## Mining (memory-hard proof of work)
 
-Hum is mined on the **processor**, not the graphics card. Each guess runs **Argon2d** (the memory-hard
-password hash) over the block header with **2 MiB** of memory, read in a random, data-dependent order.
-2 MiB fits in an ordinary CPU's cache, so everyday PCs and laptops mine at full speed, while the chips
-that dominate other coins lose most of their edge:
+Each guess runs **Argon2d** (the memory-hard password hash) over the block header with **2 MiB** of memory,
+read in a random, data-dependent order. The miner can run it on the **graphics card** (through WebGPU),
+on the **processor**, or both; pick on the dashboard under the mining power levels.
 
-- **SHA-256 ASICs** (Bitcoin mining machines) can't run it at all.
-- **GPUs and AI accelerators** can, but their many small cores fight over memory, so their usual
-  1000x advantage shrinks to roughly what their extra memory bandwidth buys.
+Measured on one PC:
 
-No coin is fully "AI-proof": anyone with more money can still buy more computers. What memory-hard mining
-does is make hashing power cost about the same per dollar for everyone, instead of rewarding specialized farms.
+| Device | Guesses per second |
+|---|---|
+| AMD Ryzen 5 1600 (6 cores) | about 650-860 |
+| AMD Radeon RX 7600 (gaming graphics card) | about 40,000-50,000 |
 
-- Mining speed is limited by cache and memory, not core count: the miner uses one thread per physical
-  core by default (`npm run mine -- --threads N` to change it). **Mining power** on the dashboard sets
-  how many of those threads work. The miner runs at low priority, so the PC stays responsive.
-- Difficulty 1 = 256 guesses. On a Ryzen 5 1600 the miner does about 550-650 guesses/s.
-- `npm run selftest` checks the miner's hashes against the node's and measures your speed.
+What that means for fairness, honestly:
+
+- **Bitcoin mining machines** (SHA-256 ASICs) can't run Argon2d at all.
+- **Graphics cards can, and fast.** 2 MiB per guess is too little memory to slow them down: a mid-range
+  gaming card is about 60 times faster than a 6-core processor. Someone mining on a processor alone will
+  win very few blocks against anyone with a graphics card, and AI-chip farms would have the same edge.
+- Narrowing that gap would need far more memory per guess (Monero's RandomX uses over 2 GiB), which is a
+  change to the chain's rules and a fresh chain.
+
+No coin is fully "AI-proof": anyone with more money can still buy more computers.
+
+- **Graphics card:** one batch is 1,024 guesses (2 GiB of graphics memory). The first start compiles the
+  mining program for the card, which takes from a few seconds to about a minute; the processor mines
+  meanwhile. Every result from the card is re-checked on the processor before it goes to the node.
+  `npm run mine -- --no-gpu` never touches the card.
+- **Processor:** speed is limited by cache and memory, not core count, so the miner uses one thread per
+  physical core by default (`npm run mine -- --threads N` to change it).
+- **Mining power** on the dashboard sets how many processor threads work, and makes the graphics card rest
+  between batches (50% = busy half the time). The miner runs at low priority, so the PC stays responsive.
+- Difficulty 1 = 256 guesses.
+- `npm run selftest` checks the processor's hashes against the node's and measures your speed;
+  `npm run selftest -- --gpu` does the same for the graphics card (every hash must be identical).
 - The node checks every block's Argon2d proof when it arrives (about 2 ms each). Blocks it already
   accepted are not re-hashed when it restarts, so start-up stays quick.
 

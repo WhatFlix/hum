@@ -94,6 +94,7 @@ interface MinerReport {
   device: string;
   hashrate: number;
   address: string;
+  gpu?: string; // name of a graphics card this miner can use, if any
   updated: number;
 }
 
