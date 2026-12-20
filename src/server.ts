@@ -19,6 +19,7 @@ import { PortMapper } from './upnp.ts';
 import { makeSharePackage } from './share.ts';
 import { execFile } from 'node:child_process';
 import { DEFAULT_DATA_DIR, prepareDataDir } from './paths.ts';
+import { Pocket } from './pocket.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({
@@ -111,7 +112,9 @@ function loadSeeds(): string[] {
     return [];
   }
 }
+const pocket = new Pocket(chain, names);
 const p2p = new P2P(chain, {
+  pages: pocket,
   host: args['p2p-host']!,
   port: Number(args['p2p-port']),
   dataDir: args.data!,
@@ -285,6 +288,18 @@ const routes: Record<string, Handler> = {
     reach: p2p.reach,
     bans: p2p.bans.list().length,
   }),
+  // The pocket wallet (pocket.ts) runs on the network port. The phone should always open it from the same
+  // address, because a browser keeps the wallet per address: the internet (IPv6) one works at home and away.
+  'GET /api/pocket': async () => {
+    await p2p.v6Ready;
+    if (!p2p.enabled) return { enabled: false };
+    const v6 = settings.openToInternet ? p2p.ipv6Addresses()[0] : undefined;
+    const internet = v6 ? `http://${v6}/wallet/` : null;
+    const home = p2p.publicAddresses().map((a) => `http://${a}/wallet/`)[0] ?? null;
+    const url = internet ?? home;
+    const svg = url ? await QRCode.toString(url, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#06070b', light: '#ffffff' } }) : '';
+    return { enabled: true, url, internet, home, openToInternet: settings.openToInternet, svg };
+  },
   'POST /api/network/internet': async (body) => {
     if (!p2p.enabled) throw new HttpError(400, 'networking is off (node started with --p2p-port 0)');
     settings.openToInternet = body?.on === true;

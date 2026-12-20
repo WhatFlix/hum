@@ -1,0 +1,210 @@
+// The pocket wallet: a wallet for phones whose keys are made and kept on the phone itself.
+//
+// Any Groat node serves it on its network port (7778), next to the public chain data it already shares:
+//   http://<node address>:7778/wallet
+// The page signs payments in the phone's browser (ML-DSA-65, the same keys and recovery phrase as the PC
+// wallet) and sends them to the node like any other payment. The node never sees a key or a phrase, so
+// this needs no password: everything it answers here is public chain data anyone could download anyway.
+//
+// Routes (GET only; payments go through the existing POST /p2p/tx):
+//   /wallet                      the app (public/pocket/)
+//   /wallet/lib/...              the crypto libraries it runs on, from node_modules
+//   /wallet/api/info             coin name, chain id, height, fee rules
+//   /wallet/api/account?a=...    balance, next nonce, recent payments of one address
+//   /wallet/api/name?n=...       the address behind an @name
+//   /wallet/api/qr?d=...         a QR code (SVG) for a payment request or address
+
+import { readFileSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { dirname, join, posix } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import QRCode from 'qrcode';
+import type { Chain } from './chain.ts';
+import { ADDRESS_PREFIX, CHAIN_ID, COIN, COIN_NAME, MAX_MEMO_LENGTH, MIN_RELAY_FEE, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { addressFromPublicKey, isValidAddress } from './crypto.ts';
+import type { NameIndex } from './social.ts';
+import { COINBASE, txId, type Tx } from './tx.ts';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const appDir = join(root, 'public', 'pocket');
+const modules = join(root, 'node_modules');
+
+/** The library entry points the app imports; everything they import is found by following the imports. */
+const LIB_ENTRIES = [
+  '@noble/post-quantum/ml-dsa.js',
+  '@noble/hashes/hmac.js',
+  '@noble/hashes/sha2.js',
+  '@noble/hashes/scrypt.js',
+  '@noble/ciphers/aes.js',
+  '@scure/bip39/index.js',
+  '@scure/bip39/wordlists/english.js',
+];
+
+/**
+ * Loads the libraries once, rewriting their package imports ("@noble/hashes/sha3.js") to paths this
+ * server answers, so the browser needs no import map (an inline script the security policy would block).
+ */
+function loadLibs(): Map<string, Buffer> {
+  const out = new Map<string, Buffer>();
+  const IMPORT = /((?:^|[;\n}])\s*(?:import|export)\s[^'";]*?from\s*|(?:^|\n)\s*import\s*)(['"])([^'"]+)\2/g;
+  const visit = (rel: string) => {
+    if (out.has(rel)) return;
+    if (!/^[@\w][\w@./-]*\.js$/.test(rel) || rel.includes('..')) throw new Error(`unexpected library path ${rel}`);
+    out.set(rel, Buffer.alloc(0)); // mark before recursing (cycles)
+    const src = readFileSync(join(modules, rel), 'utf8').replace(IMPORT, (_m, head: string, q: string, spec: string) => {
+      const target = spec.startsWith('.') ? posix.join(posix.dirname(rel), spec) : spec;
+      visit(target);
+      return `${head}${q}/wallet/lib/${target}${q}`;
+    });
+    out.set(rel, Buffer.from(src.replace(/\n\/\/# sourceMappingURL=\S+\s*$/, '\n')));
+  };
+  for (const e of LIB_ENTRIES) visit(e);
+  out.set('jsqr/dist/jsQR.js', readFileSync(join(modules, 'jsqr', 'dist', 'jsQR.js'))); // classic script: sets window.jsQR
+  return out;
+}
+
+const TYPES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.png': 'image/png',
+  '.webmanifest': 'application/manifest+json',
+};
+
+/**
+ * Strict policy: only this node's own scripts and styles run, and the page only talks back to this node.
+ * Memos and @names come from strangers; even if one slipped past escaping, it couldn't run or phone home.
+ */
+const SECURITY_HEADERS = {
+  'content-security-policy':
+    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'x-frame-options': 'DENY',
+};
+
+export class Pocket {
+  private libs: Map<string, Buffer> | null = null;
+  private readonly chain: Chain;
+  private readonly names: NameIndex;
+
+  constructor(chain: Chain, names: NameIndex) {
+    this.chain = chain;
+    this.names = names;
+  }
+
+  /** Handles /wallet requests. Returns false for anything else. */
+  handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
+    const p = url.pathname;
+    if (p !== '/wallet' && !p.startsWith('/wallet/')) return false;
+    if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'GET only' }), true;
+    try {
+      if (p === '/wallet') return redirect(res, '/wallet/'), true;
+      if (p.startsWith('/wallet/api/')) return send(res, 200, this.api(p.slice('/wallet/api/'.length), url)), true;
+      if (p.startsWith('/wallet/lib/')) {
+        this.libs ??= loadLibs();
+        const file = this.libs.get(p.slice('/wallet/lib/'.length));
+        if (!file) return send(res, 404, { error: 'not found' }), true;
+        return sendFile(res, file, TYPES['.js'], 'public, max-age=3600'), true;
+      }
+      const name = p === '/wallet/' ? 'index.html' : p.slice('/wallet/'.length);
+      if (!/^[a-z0-9-]+\.(html|js|css|webmanifest|png)$/.test(name)) return send(res, 404, { error: 'not found' }), true;
+      let body: Buffer;
+      try { body = readFileSync(join(appDir, name)); } catch { return send(res, 404, { error: 'not found' }), true; }
+      return sendFile(res, body, TYPES[name.slice(name.lastIndexOf('.'))], 'no-cache'), true;
+    } catch (e: any) {
+      if (e instanceof ApiError) return send(res, e.status, { error: e.message }), true;
+      throw e;
+    }
+  }
+
+  private api(route: string, url: URL): unknown {
+    const chain = this.chain;
+    switch (route) {
+      case 'info':
+        return {
+          coin: COIN_NAME, ticker: TICKER, unit: COIN, chainId: CHAIN_ID, addressPrefix: ADDRESS_PREFIX,
+          height: chain.height, tipTime: chain.tip.header.time, blockTime: TARGET_BLOCK_TIME,
+          minFee: MIN_RELAY_FEE, maxMemo: MAX_MEMO_LENGTH,
+        };
+      case 'account': {
+        const a = url.searchParams.get('a') ?? '';
+        if (!isValidAddress(a)) throw new ApiError(400, 'not a valid address');
+        const acct = chain.accounts.get(a) ?? { balance: 0, nonce: 0 };
+        const locs = chain.addressIndex.get(a) ?? [];
+        const history = [];
+        for (let i = locs.length - 1; i >= 0 && history.length < 50; i--) {
+          const { height, index } = locs[i];
+          history.push(this.view(chain.blocks[height].txs[index], height));
+        }
+        const pending = [...chain.mempool.values()]
+          .filter((tx) => tx.to === a || addressFromPublicKey(tx.from) === a)
+          .map((tx) => this.view(tx));
+        return { address: a, name: this.names.nameOf(a)?.name ?? null, balance: acct.balance, nonce: chain.pendingNonce(a), height: chain.height, pending, history };
+      }
+      case 'name': {
+        const n = (url.searchParams.get('n') ?? '').replace(/^@/, '').toLowerCase();
+        const e = this.names.lookup(n);
+        if (!e) throw new ApiError(404, `nobody has claimed @${n.slice(0, 15)}`);
+        return { name: e.name, address: e.address, avatar: e.avatar };
+      }
+      case 'qr': {
+        const d = url.searchParams.get('d') ?? '';
+        // Only things this app shows: an address, or a payment request for one.
+        if (d.length > 300 || !new RegExp(`^(groat:)?${ADDRESS_PREFIX}[0-9a-f]{72}(\\?[\\w=&%.~+-]*)?$`).test(d)) throw new ApiError(400, 'not a payment request');
+        return { svg: qrSvg(d) };
+      }
+      default:
+        throw new ApiError(404, 'not found');
+    }
+  }
+
+  private view(tx: Tx, height?: number) {
+    const from = tx.from === COINBASE ? COINBASE : addressFromPublicKey(tx.from);
+    const block = height === undefined ? undefined : this.chain.blocks[height];
+    return {
+      txid: txId(tx), height: height ?? null, time: block?.header.time ?? null,
+      from, fromName: from === COINBASE ? null : this.names.nameOf(from)?.name ?? null,
+      to: tx.to, toName: this.names.nameOf(tx.to)?.name ?? null,
+      amount: tx.amount, fee: tx.fee, memo: tx.memo,
+    };
+  }
+}
+
+class ApiError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const qrCache = new Map<string, string>();
+function qrSvg(text: string): string {
+  let svg = qrCache.get(text);
+  if (!svg) {
+    const qr = QRCode.create(text, { errorCorrectionLevel: 'M' });
+    const n = qr.modules.size;
+    let path = '';
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (qr.modules.get(y, x)) path += `M${x + 4} ${y + 4}h1v1h-1z`;
+    svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${n + 8} ${n + 8}" shape-rendering="crispEdges"><rect width="100%" height="100%" fill="#fff"/><path d="${path}" fill="#000"/></svg>`;
+    if (qrCache.size > 200) qrCache.clear();
+    qrCache.set(text, svg);
+  }
+  return svg;
+}
+
+function send(res: ServerResponse, status: number, body: unknown) {
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store', ...SECURITY_HEADERS });
+  res.end(JSON.stringify(body));
+}
+
+function sendFile(res: ServerResponse, body: Buffer, type: string, cache: string) {
+  res.writeHead(200, { 'content-type': type, 'cache-control': cache, ...SECURITY_HEADERS });
+  res.end(body);
+}
+
+function redirect(res: ServerResponse, to: string) {
+  res.writeHead(301, { location: to, ...SECURITY_HEADERS });
+  res.end();
+}

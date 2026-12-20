@@ -1,6 +1,6 @@
 {
   "name": "groat",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "description": "Groat: a community cryptocurrency with post-quantum signatures, memory-hard home mining, a wallet app and block explorer",
   "type": "module",
   "private": true,
@@ -20,7 +20,10 @@
     "install-app": "node --no-warnings src/install.ts"
   },
   "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/post-quantum": "^0.8.0",
     "@scure/bip39": "^2.5.0",
+    "jsqr": "^1.4.0",
     "qrcode": "^1.5.4",
     "webgpu": "^0.6.2"
   },

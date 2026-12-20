@@ -1,0 +1,673 @@
+// Groat Pocket: a phone wallet whose keys never leave the phone.
+//
+// The recovery phrase's 32 bytes are kept in this browser's storage, encrypted with the PIN
+// (scrypt N=2^15 + AES-256-GCM). They are decrypted only for a moment, to sign a payment or show the
+// words, and never sent anywhere. Keys are made exactly like the PC wallet's (see src/crypto.ts), so the
+// same 24 words work in both. The node this page came from only sees public data and signed payments.
+
+import { ml_dsa65 } from '/wallet/lib/@noble/post-quantum/ml-dsa.js';
+import { hmac } from '/wallet/lib/@noble/hashes/hmac.js';
+import { sha256 } from '/wallet/lib/@noble/hashes/sha2.js';
+import { scryptAsync } from '/wallet/lib/@noble/hashes/scrypt.js';
+import { gcm } from '/wallet/lib/@noble/ciphers/aes.js';
+import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from '/wallet/lib/@scure/bip39/index.js';
+import { wordlist } from '/wallet/lib/@scure/bip39/wordlists/english.js';
+
+const STORE = 'groat.pocket.v1';
+const FEE = 10_000; // 0.0001, the same fee the PC dashboard uses
+const SPKI_PREFIX = hexToBytes('308207b2300b0609608648016503040312038207a100'); // DER header of an ML-DSA-65 public key
+const KDF = { N: 2 ** 15, r: 8, p: 1, dkLen: 32 };
+const enc = new TextEncoder();
+
+let info = null; // the node's /wallet/api/info
+let acct = null; // the latest /wallet/api/account for our address
+let online = true;
+let seenTx = null; // txids already shown, to spot new incoming payments
+let pollTimer = 0;
+
+// ---- small helpers ----------------------------------------------------------------------------
+
+const $ = (id) => document.getElementById(id);
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs ?? {})) {
+    if (v === undefined || v === null || v === false) continue;
+    if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k === 'class') el.className = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
+  return el;
+}
+function show(...nodes) {
+  const v = $('view');
+  v.replaceChildren(...nodes.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false));
+  window.scrollTo(0, 0);
+}
+function toast(msg, ms = 2600) {
+  const t = $('toast');
+  t.textContent = msg;
+  t.classList.remove('hidden');
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => t.classList.add('hidden'), ms);
+}
+function hexToBytes(hex) {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) out[i] = parseInt(hex.substr(i * 2, 2), 16);
+  return out;
+}
+const toHex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+function toB64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) s += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+const fromB64 = (s) => Uint8Array.from(atob(s), (c) => c.charCodeAt(0));
+const randomBytes = (n) => crypto.getRandomValues(new Uint8Array(n));
+const concat = (...a) => { const out = new Uint8Array(a.reduce((t, x) => t + x.length, 0)); let o = 0; for (const x of a) { out.set(x, o); o += x.length; } return out; };
+const wipe = (b) => b?.fill?.(0);
+
+/** Base units -> "1,234.5" (no float rounding). */
+function fmt(units) {
+  const neg = units < 0;
+  let u = BigInt(Math.abs(units));
+  const whole = (u / 100_000_000n).toLocaleString('en-GB');
+  const frac = String(u % 100_000_000n).padStart(8, '0').replace(/0+$/, '');
+  return (neg ? '-' : '') + whole + (frac ? '.' + frac : '');
+}
+/** "1.5" -> 150000000 base units, or null. */
+function parseAmount(s) {
+  s = String(s ?? '').trim().replace(/,/g, '');
+  if (!/^\d+(\.\d{1,8})?$/.test(s)) return null;
+  const [i, f = ''] = s.split('.');
+  const u = BigInt(i) * 100_000_000n + BigInt((f + '00000000').slice(0, 8));
+  return u > 0n && u <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(u) : null;
+}
+const short = (a) => (a.length > 20 ? `${a.slice(0, info?.addressPrefix.length + 6)}…${a.slice(-4)}` : a);
+const tk = () => info?.ticker ?? 'GROAT';
+
+function ago(t) {
+  if (!t) return 'waiting…';
+  const s = Math.max(0, Date.now() / 1000 - t);
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  return new Date(t * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
+}
+
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // Pages served over plain http can't use the clipboard API: fall back to a hidden field.
+    const ta = h('textarea', { class: 'hidden-copy', readonly: true });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    try { document.execCommand('copy'); } finally { ta.remove(); }
+  }
+  toast('Copied');
+}
+
+// ---- keys and addresses (identical to the PC wallet) ---------------------------------------------
+
+function keyFromEntropy(entropy, index = 0) {
+  const seed = hmac(sha256, entropy, enc.encode(`Hum ML-DSA-65 key ${index}`)); // "Hum": Groat's earlier name, part of the formula
+  const { publicKey, secretKey } = ml_dsa65.keygen(seed);
+  wipe(seed);
+  return { spki: concat(SPKI_PREFIX, publicKey), secretKey };
+}
+function addressOf(spki) {
+  const hash = sha256(spki);
+  return info.addressPrefix + toHex(hash) + toHex(sha256(hash).subarray(0, 4));
+}
+function isAddress(a) {
+  const p = info.addressPrefix;
+  if (typeof a !== 'string' || !new RegExp(`^${p}[0-9a-f]{72}$`).test(a)) return false;
+  const raw = hexToBytes(a.slice(p.length));
+  return toHex(sha256(raw.subarray(0, 32)).subarray(0, 4)) === toHex(raw.subarray(32));
+}
+
+// ---- the encrypted store --------------------------------------------------------------------------
+
+function loadStore() {
+  try { return JSON.parse(localStorage.getItem(STORE) ?? 'null'); } catch { return null; }
+}
+async function saveWallet(entropy, pin) {
+  const salt = randomBytes(16), iv = randomBytes(12);
+  const key = await scryptAsync(enc.encode(pin), salt, KDF);
+  const ct = gcm(key, iv).encrypt(entropy);
+  wipe(key);
+  const address = addressOf(keyFromEntropy(entropy).spki);
+  const store = { v: 1, address, kdf: { ...KDF, salt: toB64(salt) }, iv: toB64(iv), ct: toB64(ct), created: new Date().toISOString() };
+  localStorage.setItem(STORE, JSON.stringify(store));
+  if (JSON.parse(localStorage.getItem(STORE)).ct !== store.ct) throw new Error('this browser did not save the wallet');
+  navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear it when space runs low
+  return store;
+}
+/** Decrypts the phrase bytes with the PIN; throws "wrong PIN". The caller must wipe() the result. */
+async function unlock(pin) {
+  const s = loadStore();
+  const key = await scryptAsync(enc.encode(pin), fromB64(s.kdf.salt), { N: s.kdf.N, r: s.kdf.r, p: s.kdf.p, dkLen: 32 });
+  try {
+    return gcm(key, fromB64(s.iv)).decrypt(fromB64(s.ct));
+  } catch {
+    throw new Error('wrong PIN');
+  } finally {
+    wipe(key);
+  }
+}
+
+// ---- talking to the node ----------------------------------------------------------------------------
+
+async function get(path) {
+  const r = await fetch(path, { cache: 'no-store' });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(body.error ?? `the node answered ${r.status}`);
+  return body;
+}
+function setOnline(ok) {
+  online = ok;
+  const b = $('netBanner');
+  b.textContent = ok ? '' : "Can't reach the node right now. Your coins and keys are safe; it will update when it's back.";
+  b.classList.toggle('hidden', ok);
+}
+async function refresh() {
+  const s = loadStore();
+  if (!s) return;
+  try {
+    const a = await get(`/wallet/api/account?a=${s.address}`);
+    setOnline(true);
+    const ids = [...a.pending, ...a.history].map((t) => t.txid);
+    if (seenTx) {
+      const fresh = [...a.pending, ...a.history].filter((t) => !seenTx.has(t.txid) && t.to === s.address && t.from !== s.address);
+      for (const t of fresh) toast(`Received ${fmt(t.amount)} ${tk()}${t.fromName ? ` from @${t.fromName}` : ''}`, 4000);
+    }
+    seenTx = new Set(ids);
+    acct = a;
+    if (screen === 'home') renderHome();
+  } catch {
+    setOnline(false);
+  }
+}
+function startPolling() {
+  clearInterval(pollTimer);
+  pollTimer = setInterval(() => { if (!document.hidden) refresh(); }, 5000);
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+
+// ---- screens -------------------------------------------------------------------------------------------
+
+let screen = '';
+const back = (to = home) => h('button', { class: 'back', type: 'button', onclick: () => to() }, '← Back');
+
+function welcome() {
+  screen = 'welcome';
+  $('menuBtn').classList.add('hidden');
+  show(
+    h('div', { class: 'hero-ico' }, '👛'),
+    h('h1', { class: 'center' }, `A ${info.coin} wallet in your pocket`),
+    h('p', { class: 'center muted' }, 'Your keys are made on this phone and never leave it. Pay and get paid anywhere your node can be reached.'),
+    h('div', { class: 'stack' },
+      h('button', { class: 'btn primary', type: 'button', onclick: createStart }, 'Create a new wallet'),
+      h('button', { class: 'btn', type: 'button', onclick: restoreStart }, 'I have 24 words'),
+    ),
+    h('div', { class: 'warnbox' }, h('b', {}, 'Pocket money only. '), 'This page reaches your node over plain http, so keep larger amounts in the PC wallet.'),
+  );
+}
+
+// Create: show 24 words -> check 3 of them -> choose a PIN.
+function createStart() {
+  const entropy = randomBytes(32);
+  const words = entropyToMnemonic(entropy, wordlist).split(' ');
+  screen = 'create';
+  show(
+    back(welcome),
+    h('h1', {}, 'Your recovery phrase'),
+    h('p', { class: 'muted' }, 'These 24 words are your wallet. If this phone is lost, broken or wiped, they bring every coin back.'),
+    h('div', { class: 'words' }, words.map((w) => h('span', {}, w))),
+    h('div', { class: 'warnbox' }, h('b', {}, 'Write them on paper. '), "Don't screenshot, email or save them online. Anyone who sees them can take your coins."),
+    h('button', { class: 'btn primary', type: 'button', onclick: () => quiz(entropy, words) }, "I've written them down"),
+  );
+}
+
+function quiz(entropy, words) {
+  const picks = [];
+  while (picks.length < 3) { const i = crypto.getRandomValues(new Uint32Array(1))[0] % 24; if (!picks.includes(i)) picks.push(i); }
+  picks.sort((a, b) => a - b);
+  const inputs = picks.map((i) => h('input', { autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', inputmode: 'text' }));
+  const err = h('div', { class: 'err' });
+  show(
+    back(() => createStart()),
+    h('h1', {}, 'Check your words'),
+    h('p', { class: 'muted' }, 'Type these words from your paper, so we know the phrase is safe.'),
+    picks.map((i, k) => h('label', {}, `Word ${i + 1}`, inputs[k])),
+    err,
+    h('button', { class: 'btn primary', type: 'button', onclick: () => {
+      const ok = picks.every((i, k) => inputs[k].value.trim().toLowerCase() === words[i]);
+      if (!ok) return (err.textContent = "That doesn't match. Check your paper (or go back to see the words again).");
+      choosePin(entropy);
+    } }, 'Check'),
+  );
+  inputs[0].focus();
+}
+
+function restoreStart() {
+  screen = 'restore';
+  const ta = h('textarea', { autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', placeholder: 'word1 word2 word3 …' });
+  const err = h('div', { class: 'err' });
+  show(
+    back(welcome),
+    h('h1', {}, 'Restore a wallet'),
+    h('p', { class: 'muted' }, 'Type your 24 words in order, separated by spaces. A phrase from the PC wallet works too: it gives the same Main address.'),
+    ta, err,
+    h('button', { class: 'btn primary', type: 'button', onclick: () => {
+      const phrase = ta.value.trim().toLowerCase().split(/\s+/).join(' ');
+      if (phrase.split(' ').length !== 24) return (err.textContent = `That's ${phrase ? phrase.split(' ').length : 0} words; a phrase has 24.`);
+      if (!validateMnemonic(phrase, wordlist)) return (err.textContent = "Those words don't form a valid phrase. Check each word and the order.");
+      choosePin(mnemonicToEntropy(phrase, wordlist));
+    } }, 'Restore'),
+  );
+}
+
+function choosePin(entropy) {
+  screen = 'pin';
+  const a = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '12' });
+  const b = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '12' });
+  const err = h('div', { class: 'err' });
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    if (!/^\d{6,12}$/.test(a.value)) return (err.textContent = 'Use 6 to 12 digits.');
+    if (/^(\d)\1+$/.test(a.value) || '0123456789012'.includes(a.value) || '9876543210987'.includes(a.value)) return (err.textContent = 'Too easy to guess. Pick another PIN.');
+    if (a.value !== b.value) return (err.textContent = "The two PINs don't match.");
+    go.disabled = true;
+    go.replaceChildren(h('span', { class: 'spin' }), ' Locking your wallet…');
+    try {
+      await saveWallet(entropy, a.value);
+      wipe(entropy);
+      seenTx = null;
+      toast('Wallet ready');
+      home();
+      refresh();
+      startPolling();
+    } catch (e) {
+      go.disabled = false;
+      go.textContent = 'Save';
+      err.textContent = `Couldn't save: ${e.message}. Private browsing can block saving.`;
+    }
+  } }, 'Save');
+  show(
+    h('h1', {}, 'Choose a PIN'),
+    h('p', { class: 'muted' }, 'You enter it to pay or to see your words. It locks the wallet on this phone; your 24 words still work without it.'),
+    h('label', {}, 'PIN (6 to 12 digits)', a),
+    h('label', {}, 'Same PIN again', b),
+    err, go,
+  );
+  a.focus();
+}
+
+function home() {
+  screen = 'home';
+  $('menuBtn').classList.remove('hidden');
+  renderHome();
+}
+
+function renderHome() {
+  const s = loadStore();
+  const a = acct && acct.address === s.address ? acct : null;
+  const pendingIn = a ? a.pending.filter((t) => t.to === s.address && t.from !== s.address).reduce((t, x) => t + x.amount, 0) : 0;
+  const list = a ? [...a.pending, ...a.history] : [];
+  show(
+    h('div', { class: 'card balance' },
+      h('div', { class: 'muted small' }, a?.name ? `@${a.name}` : 'Balance'),
+      h('div', { class: 'amt' }, a ? fmt(a.balance) : '—', h('span', { class: 'tk' }, tk())),
+      pendingIn ? h('div', { class: 'pending-note' }, `+${fmt(pendingIn)} arriving in a few seconds`) : null,
+      h('div', { class: 'who mono' }, short(s.address)),
+    ),
+    h('div', { class: 'actions' },
+      h('button', { class: 'btn tile', type: 'button', onclick: () => receive() }, h('b', {}, '⬇'), 'Receive'),
+      h('button', { class: 'btn tile', type: 'button', onclick: () => send() }, h('b', {}, '⬆'), 'Send'),
+      h('button', { class: 'btn tile primary', type: 'button', onclick: scan }, h('b', {}, '⌗'), 'Scan to pay'),
+    ),
+    h('div', { class: 'card' },
+      h('h2', {}, 'Activity'),
+      !a ? h('p', { class: 'muted' }, online ? 'Loading…' : 'Waiting for the node.')
+        : list.length === 0 ? h('p', { class: 'muted' }, 'Nothing yet. Tap Receive to get paid.')
+        : list.slice(0, 30).map((t) => txRow(t, s.address)),
+    ),
+  );
+}
+
+function txRow(t, me) {
+  const incoming = t.to === me && t.from !== me;
+  const self = t.to === me && t.from === me;
+  const other = incoming ? t.from : t.to;
+  const otherName = incoming ? t.fromName : t.toName;
+  const who = t.from === 'coinbase' ? 'Mining reward' : self ? 'To yourself' : otherName ? `@${otherName}` : short(other);
+  const amount = incoming ? t.amount : -(t.amount + t.fee);
+  return h('div', { class: 'tx' },
+    h('div', { class: 'dot' }, incoming ? '↓' : '↑'),
+    h('div', { class: 'mid' }, h('div', { class: 'who' }, who), h('div', { class: 'memo' }, t.memo || (t.height === null ? 'Confirming…' : ''))),
+    h('div', { class: `val ${incoming ? 'in' : 'out'}` }, `${amount > 0 ? '+' : ''}${fmt(amount)}`, h('small', {}, ago(t.time))),
+  );
+}
+
+// Receive: the address as a QR code, optionally as a payment request with an amount and a note.
+function receive() {
+  screen = 'receive';
+  const s = loadStore();
+  const img = h('img', { class: 'qr', alt: 'QR code for your address' });
+  const amt = h('input', { inputmode: 'decimal', placeholder: 'Optional', autocomplete: 'off' });
+  const memo = h('input', { maxlength: String(info.maxMemo), placeholder: 'Optional, e.g. Coffee', autocomplete: 'off' });
+  const note = h('p', { class: 'center muted small' });
+  let current = '';
+  const draw = async () => {
+    const units = parseAmount(amt.value);
+    const q = new URLSearchParams();
+    if (units) q.set('amount', fmt(units).replace(/,/g, ''));
+    if (memo.value.trim()) q.set('memo', memo.value.trim());
+    const text = `groat:${s.address}${q.toString() ? '?' + q : ''}`;
+    current = text;
+    note.textContent = units ? `Asking for ${fmt(units)} ${tk()}${memo.value.trim() ? ` for "${memo.value.trim()}"` : ''}` : 'Anyone can scan this to pay you.';
+    try {
+      const { svg } = await get(`/wallet/api/qr?d=${encodeURIComponent(text)}`);
+      if (current === text) img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    } catch { /* offline: the address below still works */ }
+  };
+  let t = 0;
+  const later = () => { clearTimeout(t); t = setTimeout(draw, 300); };
+  amt.addEventListener('input', later);
+  memo.addEventListener('input', later);
+  show(
+    back(),
+    h('h1', {}, 'Receive'),
+    h('div', { class: 'card' },
+      img, note,
+      h('div', { class: 'addr-box mono' }, s.address),
+      h('button', { class: 'btn', type: 'button', onclick: () => copyText(s.address) }, 'Copy address'),
+    ),
+    h('div', { class: 'card' },
+      h('h2', {}, 'Ask for an amount'),
+      h('label', {}, `Amount (${tk()})`, amt),
+      h('label', {}, 'Note', memo),
+    ),
+  );
+  draw();
+}
+
+/** Reads "groat:<address>?amount=..&memo=..", a bare address or an @name. */
+function parseRequest(text) {
+  text = String(text ?? '').trim();
+  const m = text.match(/^(?:groat:)?([a-z]+[0-9a-f]{72})(?:\?(.*))?$/i);
+  if (m && isAddress(m[1].toLowerCase())) {
+    const q = new URLSearchParams(m[2] ?? '');
+    const units = parseAmount(q.get('amount'));
+    return { to: m[1].toLowerCase(), amount: units ? fmt(units).replace(/,/g, '') : '', memo: (q.get('memo') ?? '').slice(0, info.maxMemo) };
+  }
+  if (/^@?[a-z0-9_]{3,15}$/i.test(text)) return { to: text.startsWith('@') ? text : `@${text}`, amount: '', memo: '' };
+  return null;
+}
+
+// Scan to pay: a photo of the QR code (works on plain http, where live camera access is blocked).
+function scan() {
+  const f = $('scanFile');
+  f.value = '';
+  f.click();
+}
+$('scanFile').addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  toast('Reading the code…', 8000);
+  try {
+    const text = await readQr(file);
+    const req = parseRequest(text);
+    if (!req) return toast(text ? "That QR code isn't a Groat payment request." : 'No QR code found. Try again, closer and in focus.', 4000);
+    $('toast').classList.add('hidden');
+    send(req);
+  } catch {
+    toast("Couldn't read that picture.", 4000);
+  }
+});
+async function readQr(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const img = await new Promise((ok, bad) => { const i = new Image(); i.onload = () => ok(i); i.onerror = bad; i.src = url; });
+    for (const max of [1000, 1600, 600]) {
+      const k = Math.min(1, max / Math.max(img.naturalWidth, img.naturalHeight));
+      const w = Math.round(img.naturalWidth * k), hgt = Math.round(img.naturalHeight * k);
+      const c = h('canvas', { width: String(w), height: String(hgt) });
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(img, 0, 0, w, hgt);
+      const found = window.jsQR?.(ctx.getImageData(0, 0, w, hgt).data, w, hgt, { inversionAttempts: 'attemptBoth' });
+      if (found?.data) return found.data;
+    }
+    return '';
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+// Send: who, how much, note -> check -> confirm with PIN -> sign here -> hand to the node.
+function send(prefill = {}) {
+  screen = 'send';
+  const s = loadStore();
+  const to = h('input', { value: prefill.to ?? '', placeholder: '@name or groat…', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' });
+  const amt = h('input', { value: prefill.amount ?? '', inputmode: 'decimal', placeholder: '0.00', autocomplete: 'off' });
+  const memo = h('input', { value: prefill.memo ?? '', maxlength: String(info.maxMemo), placeholder: 'Optional', autocomplete: 'off' });
+  const err = h('div', { class: 'err' });
+  const bal = acct?.address === s.address ? acct.balance : null;
+  const maxBtn = h('button', { class: 'btn', type: 'button', onclick: () => { if (bal !== null && bal > FEE) amt.value = fmt(bal - FEE).replace(/,/g, ''); } }, 'Max');
+  const next = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    err.textContent = '';
+    const units = parseAmount(amt.value);
+    if (!units) return (err.textContent = 'Enter an amount, like 2.5');
+    let dest = to.value.trim(), name = null;
+    if (!dest) return (err.textContent = 'Who are you paying?');
+    if (/^@?[a-z0-9_]{3,15}$/i.test(dest) && !dest.toLowerCase().startsWith(info.addressPrefix)) {
+      try { const r = await get(`/wallet/api/name?n=${encodeURIComponent(dest.replace(/^@/, '').toLowerCase())}`); name = r.name; dest = r.address; }
+      catch (e) { return (err.textContent = e.message); }
+    } else {
+      dest = dest.toLowerCase().replace(/^groat:/, '').split('?')[0];
+      if (!isAddress(dest)) return (err.textContent = "That address isn't right: check for a typo (the last characters are a checksum).");
+    }
+    if (dest === s.address) return (err.textContent = "That's your own address.");
+    if (bal !== null && units + FEE > bal) return (err.textContent = `Not enough: you have ${fmt(bal)} ${tk()} and this needs ${fmt(units + FEE)} with the fee.`);
+    confirmPay({ to: dest, name, amount: units, memo: memo.value.trim().slice(0, info.maxMemo) });
+  } }, 'Next');
+  show(
+    back(),
+    h('h1', {}, 'Send'),
+    h('div', { class: 'card' },
+      h('label', {}, 'To', to),
+      h('label', {}, `Amount (${tk()})`, h('div', { class: 'row2' }, amt, maxBtn)),
+      h('label', {}, 'Note', memo),
+      h('p', { class: 'small muted' }, bal !== null ? `You have ${fmt(bal)} ${tk()}. Network fee ${fmt(FEE)}.` : `Network fee ${fmt(FEE)} ${tk()}.`),
+      err, next,
+    ),
+  );
+  (prefill.to ? amt : to).focus();
+}
+
+function confirmPay(p) {
+  screen = 'confirm';
+  const pin = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12' });
+  const err = h('div', { class: 'err' });
+  const pay = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    if (!pin.value) return (err.textContent = 'Enter your PIN to pay.');
+    pay.disabled = true;
+    pay.replaceChildren(h('span', { class: 'spin' }), ' Signing…');
+    err.textContent = '';
+    try {
+      const txid = await signAndSend(p, pin.value);
+      pin.value = '';
+      done(p, txid);
+    } catch (e) {
+      pay.disabled = false;
+      pay.textContent = `Pay ${fmt(p.amount)} ${tk()}`;
+      err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : `Not sent: ${e.message}`;
+      if (e.message === 'wrong PIN') { pin.value = ''; pin.focus(); }
+    }
+  } }, `Pay ${fmt(p.amount)} ${tk()}`);
+  show(
+    back(() => send({ to: p.name ? `@${p.name}` : p.to, amount: fmt(p.amount).replace(/,/g, ''), memo: p.memo })),
+    h('h1', {}, 'Check and pay'),
+    h('div', { class: 'big-total' }, `${fmt(p.amount)} ${tk()}`),
+    h('div', { class: 'card' },
+      h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'To'), h('span', {}, p.name ? `@${p.name}` : '', p.name ? h('br') : null, h('span', { class: 'mono' }, short(p.to)))),
+      p.memo ? h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Note'), h('span', {}, p.memo)) : null,
+      h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Network fee'), h('span', {}, `${fmt(FEE)} ${tk()}`)),
+      h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Total'), h('span', {}, h('b', {}, `${fmt(p.amount + FEE)} ${tk()}`))),
+    ),
+    h('p', { class: 'small muted' }, 'Payments are final: nobody can reverse them. Check the name or the last characters of the address.'),
+    h('label', {}, 'PIN', pin),
+    err, pay,
+  );
+  pin.focus();
+}
+
+async function signAndSend(p, pin) {
+  const entropy = await unlock(pin);
+  let key;
+  try {
+    key = keyFromEntropy(entropy);
+  } finally {
+    wipe(entropy);
+  }
+  try {
+    const s = loadStore();
+    if (addressOf(key.spki) !== s.address) throw new Error("this wallet's keys don't match its address");
+    const a = await get(`/wallet/api/account?a=${s.address}`); // fresh nonce, counting payments still waiting
+    if (a.balance < p.amount + FEE) throw new Error(`not enough ${tk()}: you have ${fmt(a.balance)}`);
+    const tx = { from: toB64(key.spki), to: p.to, amount: p.amount, fee: FEE, nonce: a.nonce, memo: p.memo };
+    const payload = enc.encode(JSON.stringify([info.chainId, tx.from, tx.to, tx.amount, tx.fee, tx.nonce, tx.memo]));
+    tx.sig = toB64(ml_dsa65.sign(payload, key.secretKey));
+    const r = await fetch('/p2p/tx', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tx }) });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(body.error ?? `the node answered ${r.status}`);
+    return toHex(sha256(payload));
+  } finally {
+    wipe(key.secretKey);
+  }
+}
+
+function done(p, txid) {
+  screen = 'done';
+  show(
+    h('div', { class: 'hero-ico' }, '✅'),
+    h('h1', { class: 'center' }, `Sent ${fmt(p.amount)} ${tk()}`),
+    h('p', { class: 'center muted' }, `to ${p.name ? '@' + p.name : short(p.to)}. It confirms in about ${info.blockTime} seconds.`),
+    h('p', { class: 'center mono small muted' }, `Payment ${txid.slice(0, 16)}…`),
+    h('button', { class: 'btn primary', type: 'button', onclick: home }, 'Done'),
+  );
+  setTimeout(refresh, 1500);
+}
+
+// Settings: phrase, PIN, where this wallet lives, removing it.
+function settings() {
+  screen = 'settings';
+  const s = loadStore();
+  show(
+    back(),
+    h('h1', {}, 'Settings'),
+    h('div', { class: 'card' },
+      h('h2', {}, 'Your address'),
+      h('div', { class: 'addr-box mono' }, s.address),
+      h('button', { class: 'btn', type: 'button', onclick: () => copyText(s.address) }, 'Copy address'),
+    ),
+    h('div', { class: 'card stack' },
+      h('h2', {}, 'Security'),
+      h('button', { class: 'btn', type: 'button', onclick: () => askPin('Show recovery phrase', showWords) }, 'Show my 24 words'),
+      h('button', { class: 'btn', type: 'button', onclick: () => askPin('Change PIN', (entropy) => choosePin(entropy)) }, 'Change PIN'),
+    ),
+    h('div', { class: 'card' },
+      h('h2', {}, 'Where this wallet lives'),
+      h('p', { class: 'muted small' }, 'It is saved in this browser, for this address only:'),
+      h('div', { class: 'addr-box mono' }, location.host),
+      h('p', { class: 'muted small' }, "Open the wallet from the same address every time. If your node's address changes, or you clear this browser's data, restore with your 24 words."),
+      h('p', { class: 'muted small' }, /iPhone|iPad/.test(navigator.userAgent)
+        ? 'On iPhone, tap Share → Add to Home Screen. Safari can clear data of sites you haven\'t opened for a week; the Home Screen app keeps it.'
+        : 'Tip: add it to your home screen from the browser menu, so it opens like an app.'),
+    ),
+    h('div', { class: 'card' },
+      h('h2', {}, 'Node'),
+      h('p', { class: 'muted small' }, `${info.coin} chain ${info.chainId}, block #${(acct?.height ?? info.height).toLocaleString('en-GB')}. ${online ? 'Connected.' : 'Not reachable right now.'}`),
+    ),
+    h('button', { class: 'btn danger', type: 'button', onclick: removeWallet }, 'Remove wallet from this phone'),
+  );
+}
+
+function askPin(title, then) {
+  screen = 'askpin';
+  const pin = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12' });
+  const err = h('div', { class: 'err' });
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    go.disabled = true;
+    go.replaceChildren(h('span', { class: 'spin' }), ' Checking…');
+    try {
+      const entropy = await unlock(pin.value);
+      then(entropy);
+    } catch (e) {
+      go.disabled = false;
+      go.textContent = 'Continue';
+      err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : e.message;
+      pin.value = '';
+    }
+  } }, 'Continue');
+  show(back(settings), h('h1', {}, title), h('label', {}, 'PIN', pin), err, go);
+  pin.focus();
+}
+
+function showWords(entropy) {
+  const words = entropyToMnemonic(entropy, wordlist).split(' ');
+  wipe(entropy);
+  screen = 'words';
+  show(
+    h('h1', {}, 'Your 24 words'),
+    h('div', { class: 'warnbox' }, 'Make sure nobody is looking. Anyone who sees these words can take your coins.'),
+    h('div', { class: 'words' }, words.map((w) => h('span', {}, w))),
+    h('button', { class: 'btn primary', type: 'button', onclick: settings }, 'Hide them'),
+  );
+}
+
+function removeWallet() {
+  screen = 'remove';
+  const conf = h('input', { autocomplete: 'off', autocapitalize: 'characters', placeholder: 'REMOVE' });
+  const err = h('div', { class: 'err' });
+  show(
+    back(settings),
+    h('h1', {}, 'Remove this wallet?'),
+    h('div', { class: 'warnbox' }, h('b', {}, 'Only your 24 words can bring it back. '), `Any ${tk()} on it stays on the chain, but without the words nobody can ever spend it.`),
+    h('label', {}, 'Type REMOVE to confirm', conf),
+    err,
+    h('button', { class: 'btn danger', type: 'button', onclick: () => {
+      if (conf.value.trim().toUpperCase() !== 'REMOVE') return (err.textContent = 'Type REMOVE to confirm.');
+      localStorage.removeItem(STORE);
+      acct = null; seenTx = null;
+      toast('Removed from this phone');
+      welcome();
+    } }, 'Remove'),
+  );
+}
+
+// ---- start ------------------------------------------------------------------------------------------
+
+$('menuBtn').addEventListener('click', () => (screen === 'settings' ? home() : settings()));
+
+async function start() {
+  try {
+    info = await get('/wallet/api/info');
+  } catch {
+    $('loading').textContent = "Can't reach the node. Check that it's running and open to the internet, then reload.";
+    return;
+  }
+  $('coinName').textContent = info.coin;
+  document.title = `${info.coin} Pocket`;
+  try { localStorage.setItem('groat.probe', '1'); localStorage.removeItem('groat.probe'); }
+  catch { return show(h('p', { class: 'center' }, "This browser won't let the wallet save anything (private browsing?). Open it in a normal tab.")); }
+  const s = loadStore();
+  if (!s) return welcome();
+  home();
+  await refresh();
+  startPolling();
+}
+start();

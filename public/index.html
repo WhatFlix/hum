@@ -564,6 +564,7 @@
         <p class="muted" style="font-size:13px;margin:0 0 12px">Phone on the same Wi-Fi? Scan a code with its camera and you're in. No typing.</p>
         <button class="btn primary pc-only" id="pairBtn" type="button" style="width:100%">📱 Show QR code</button>
         <button class="btn ghost pc-only" id="signoutBtn" type="button" style="width:100%;margin-top:8px">Sign out all phones</button>
+        <button class="btn ghost pc-only" id="pocketBtn" type="button" style="width:100%;margin-top:8px">👛 Pocket wallet for your phone</button>
         <div class="muted phone-only" style="font-size:13px">✓ This phone is connected.</div>
         <h2 style="margin-top:26px">Link another PC</h2>
         <div class="muted" style="font-size:12px">Other PCs join with</div>
@@ -1635,6 +1636,26 @@ async function showPairing() {
   }, 1000);
 }
 $('pairBtn').addEventListener('click', showPairing);
+async function showPocket() {
+  let r;
+  try { r = await api('/api/pocket'); } catch (err) { return openModal(`<h3>Pocket wallet</h3><p class="muted">${esc(err.message)}</p><button class="btn ghost" data-close>Close</button>`); }
+  if (!r.url) return openModal(`<h3>Pocket wallet</h3><p class="muted">Networking is off on this node, so phones can't reach the pocket wallet.</p><button class="btn ghost" data-close>Close</button>`);
+  openModal(`<h3 style="text-align:center">👛 Pocket wallet</h3>
+    <p class="muted" style="font-size:13px;text-align:center;margin-top:-4px">A wallet that lives on your phone: its keys are made there and never leave it. Pay and get paid with QR codes, anywhere.</p>
+    <div class="qr">${r.svg}</div>
+    <ol class="steps">
+      <li>Scan this with your phone's camera and open the link.</li>
+      <li>Create a wallet and <b>write down its 24 words</b>.</li>
+      <li>Add it to your home screen, and always open it from there: the phone keeps the wallet for this address.</li>
+    </ol>
+    <p class="muted" style="font-size:12px;text-align:center">${r.internet
+      ? 'Works away from home if your mobile network has IPv6 (test it with Wi-Fi off). Your node must stay on.'
+      : 'Home Wi-Fi only: turn on <b>Open to the internet</b> (Network tab) first if you want it to work away from home.'}<br>
+      <span class="mono">${esc(r.url)}</span></p>
+    <p class="muted" style="font-size:12px;text-align:center">Pocket money only: the page travels over plain http, so keep larger amounts here on the PC.</p>
+    <button class="btn primary" data-close style="width:100%">Done</button>`);
+}
+$('pocketBtn').addEventListener('click', showPocket);
 $('signoutBtn').addEventListener('click', async () => {
   try { const r = await api('/api/phone/signout', {}); toast(r.signedOut ? `Signed out ${r.signedOut} phone session${r.signedOut === 1 ? '' : 's'}. Phones need a new QR code or the password.` : 'No phones were signed in.'); }
   catch (err) { toast(err.message); }

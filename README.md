@@ -172,6 +172,31 @@ Each code works once and expires after 10 minutes, and codes can only be made on
 No camera? Open the address shown under the code and enter the phone password (in `Groat Data/phone-password.txt`).
 Deleting that file and restarting signs every phone out. The phone connection isn't encrypted, so only use it on Wi-Fi you trust.
 
+## Pocket wallet (keys on your phone)
+
+The phone dashboard above is a remote for the PC's wallet. The **pocket wallet** is a separate wallet that
+lives on the phone: its keys are made in the phone's browser and never leave it.
+
+1. On the PC dashboard: **Network → 👛 Pocket wallet for your phone**, and scan the code.
+2. Create a wallet, write down its **24 words**, check three of them, and choose a 6-12 digit PIN.
+3. Add it to the home screen, and always open it from there.
+
+- **Pay and get paid:** Receive shows a QR code (optionally asking for an amount and a note);
+  **Scan to pay** reads a photo of someone's code and fills in the payment. You confirm with your PIN.
+- **Away from home:** with **Open to the internet** on, the code points at your node's IPv6 address, so the
+  wallet works on mobile data if your network has IPv6. Your node must be running.
+- **Same keys as the PC wallet.** Keys come from the 24 words exactly as on the PC, so a phrase works in both.
+  Keep the pocket wallet's own phrase separate, though, as you would a purse and a bank account.
+- **How it's kept:** the phrase's 32 bytes are encrypted with your PIN (scrypt + AES-256-GCM) in the browser's
+  storage for that one address. Opening the wallet from another address, clearing the browser, or iPhone Safari
+  clearing a site you haven't opened for a week loses it from the phone: your 24 words bring it back.
+- **Pocket money only.** The page reaches your node over plain http, so someone who can tamper with the
+  connection could change the page. The node sends a strict security policy (only its own scripts run, and
+  the page only talks to the node), but keep larger amounts in the PC wallet.
+- The node serves the wallet at `http://<node>:7778/wallet/` with read-only public data (`/wallet/api/...`);
+  signed payments go through the normal `POST /p2p/tx`. See [src/pocket.ts](src/pocket.ts) and
+  [public/pocket/app.js](public/pocket/app.js).
+
 ## Connect a second PC
 
 1. Copy this folder to the other PC (without any data folders, but **with** `genesis.json`), then `npm install`.

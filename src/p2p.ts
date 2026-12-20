@@ -52,6 +52,8 @@ interface Options {
   port: number;
   dataDir: string;
   seeds: string[];
+  /** Extra public pages on this port (the pocket wallet, see pocket.ts). Returns true if it answered. */
+  pages?: { handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean };
 }
 
 const PEER_RE = /^(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
@@ -466,6 +468,7 @@ export class P2P {
       this.bans.punish(ip, 1, 'too many requests');
       return reply(res, 429, { error: 'slow down' }, true);
     }
+    if (this.opts.pages?.handle(req, res, url)) return;
     if (req.headers['x-groat-node'] === this.nodeId) return reply(res, 409, { error: 'self' });
     // Old nodes don't send x-groat-chain; anything else must match.
     const chainHeader = req.headers['x-groat-chain'];
