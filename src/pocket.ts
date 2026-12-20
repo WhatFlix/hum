@@ -26,6 +26,7 @@ import { addressFromPublicKey, isValidAddress } from './crypto.ts';
 import { senderKey } from './netguard.ts';
 import type { NameIndex } from './social.ts';
 import type { Perk, PerkIndex } from './perks.ts';
+import type { Pool } from './pool.ts';
 import { COINBASE, txId, type Tx } from './tx.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -101,7 +102,11 @@ export class Pocket {
   /** Set by the server: tells peers about a block a phone found. */
   onBlockFound: () => void = () => {};
   /** The current work per phone address, reused until the tip changes. */
-  private work = new Map<string, { tip: string; created: number; t: MiningTemplate }>();
+  private work = new Map<string, { tip: string; created: number; t: MiningTemplate; pool: boolean; target: string }>();
+  /** Pool jobs handed out: template id -> the phone it was for and the share target it was given. */
+  private shareJobs = new Map<string, { address: string; target: string }>();
+  /** Set by the server when this node runs a phone pool (see pool.ts). */
+  pool: Pool | null = null;
   /** When we last logged that a phone is mining without the fast engine (once per 10 min per address). */
   private slowLogged = new Map<string, number>();
   /** The last thread report logged per phone address. */
@@ -213,18 +218,26 @@ export class Pocket {
           console.log(`Phone ...${a.slice(-6)} mining: ${threads} (${Math.round(rate)} H/s)`);
         }
         const tip = chain.tip.hash;
+        const pool = this.pool?.enabled ? this.pool : null;
         let w = this.work.get(a);
-        if (!w || w.tip !== tip || Date.now() - w.created > 60_000) {
-          const t = chain.createTemplate(a, true);
+        if (!w || w.tip !== tip || Date.now() - w.created > 60_000 || w.pool !== !!pool) {
+          // In the pool, blocks pay the pool and the phone is given an easier "share" target of its own.
+          const t = chain.createTemplate(pool ? this.poolAddress() : a, true);
           if ('error' in t) throw new ApiError(400, t.error);
-          w = { tip, created: Date.now(), t };
+          const target = pool ? pool.shareTarget(a, rate, t.bits) : t.target;
+          w = { tip, created: Date.now(), t, pool: !!pool, target };
+          if (pool) {
+            this.shareJobs.set(t.id, { address: a, target });
+            if (this.shareJobs.size > 2000) this.shareJobs.delete(this.shareJobs.keys().next().value!);
+          }
           this.work.set(a, w);
           if (this.work.size > 1000) this.work.delete(this.work.keys().next().value!);
         }
         const name = this.names.nameOf(a)?.name ?? null;
         const miners = chain.activeMiners();
         const total = miners.reduce((s, m) => s + m.hashrate, 0);
-        return { id: w.t.id, height: w.t.height, header: w.t.header, target: w.t.target, reward: w.t.reward, tip, name, networkRate: total, miners: miners.length };
+        return { id: w.t.id, height: w.t.height, header: w.t.header, target: w.target, blockTarget: w.t.target, reward: w.t.reward, tip, name, networkRate: total, miners: miners.length,
+          pool: pool && w.pool ? pool.member(a) : null };
       }
       case 'name': {
         const n = (url.searchParams.get('n') ?? '').replace(/^@/, '').toLowerCase();
@@ -251,6 +264,8 @@ export class Pocket {
     req.on('end', () => {
       let j: any;
       try { j = JSON.parse(body); } catch { return send(res, 400, { error: 'bad request' }); }
+      const job = typeof j?.id === 'string' ? this.shareJobs.get(j.id) : undefined;
+      if (job && this.pool?.enabled) return void this.poolShare(job, j, res);
       const r = this.chain.submitWork(j?.id, j?.time, j?.nonce);
       if ('error' in r) return send(res, 400, { error: r.error });
       console.log(`Block #${r.height} accepted from a phone  ${r.hash.slice(0, 24)}...`);
@@ -258,6 +273,23 @@ export class Pocket {
       send(res, 200, r);
     });
   }
+
+  /** A pool share from a phone: checked and credited; if it's also a whole block, the block is added. */
+  private async poolShare(job: { address: string; target: string }, j: any, res: ServerResponse) {
+    const header = this.chain.workHeader(j.id, j.time, j.nonce);
+    if (!header) return send(res, 400, { error: 'unknown or expired template' });
+    const r = await this.pool!.share(job.address, header, job.target);
+    if (typeof r === 'object') return send(res, 400, r);
+    if (r === 'share') return send(res, 200, { share: true });
+    const b = this.chain.submitWork(j.id, j.time, j.nonce);
+    if ('error' in b) return send(res, 200, { share: true, blockError: b.error });
+    console.log(`Block #${b.height} accepted from a phone (pool)  ${b.hash.slice(0, 24)}...`);
+    this.onBlockFound();
+    send(res, 200, { share: true, ...b });
+  }
+
+  /** Set by the server: the address pool blocks pay. */
+  poolAddress: () => string = () => '';
 
   private perkView(p: Perk, have: number) {
     const shop = this.names.nameOf(p.shop);

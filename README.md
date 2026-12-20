@@ -211,6 +211,24 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
   signed payments go through the normal `POST /p2p/tx`. See [src/pocket.ts](src/pocket.ts) and
   [public/pocket/app.js](public/pocket/app.js).
 
+## Phone pool: phones earn from every block
+
+Alone, a phone finds a block every few hours at best. Switch on **Network → 🤝 Phone pool → Share with phones**
+and phones mining through your node earn a fair part of every block the pool mines, your PC's blocks included:
+
+- Phones send *shares*: near misses, easier than a block, that prove their work. Your node checks each one (one
+  hash), and tunes each phone's share difficulty so it sends one about every 20 seconds.
+- Your PC's own miners count by the speed they report. Miners paying a different address don't count.
+- Every pool block is split by everyone's work in the 10 minutes before it. A split only counts after 12
+  confirmations, so a block lost in a fork pays nobody.
+- A phone is paid in an ordinary payment from your mining address once it's owed 0.05 GROAT (minus a 0.0001 fee),
+  one payout at a time. A payout that drops out of the network is paid again; one that turns up late isn't paid twice.
+- Your own part stays at your mining address. The pool's records are in `Groat Data/pool.json`, saved safely
+  against power cuts.
+
+It's off until you switch it on, because it pays phones from your wallet. Phones see the pool on their mining card:
+their part of the work, what's waiting, and what's been paid.
+
 ## Shop: take payments and run perks
 
 The **Shop** tab turns the dashboard into a till for your main address (a PC, or a tablet signed in as a phone).

@@ -674,6 +674,26 @@
           </div>
         </div>
       </div>
+      <div class="card c12" id="poolCard">
+        <h2>🤝 Phone pool <span class="r muted" id="poolSub"></span></h2>
+        <div class="grid" style="gap:18px">
+          <div class="c5" style="min-width:0">
+            <p class="muted" style="font-size:13px;margin:0">Alone, a phone finds a block every few hours at best. In the pool, phones mining through this node earn a fair part of every block your PC and they mine, split by work over the last 10 minutes.</p>
+            <ol class="netsteps">
+              <li>Phones send "shares", near misses that prove their work. Your node checks every one.</li>
+              <li>A block's split counts once it has 12 confirmations.</li>
+              <li>Each phone is paid automatically from your mining address once it's owed 0.05 GROAT. Your own part stays with you.</li>
+            </ol>
+            <div class="power pc-only" id="poolSwitch" role="group" aria-label="Phone pool" style="margin-top:12px">
+              <button type="button" data-pool="off">Off</button><button type="button" data-pool="on">Share with phones</button>
+            </div>
+            <div class="msg" id="poolMsg"></div>
+          </div>
+          <div class="c7" style="min-width:0">
+            <div class="scroll"><table><thead><tr><th>Miner</th><th>Part (10 min)</th><th>Waiting</th><th>Paid</th></tr></thead><tbody id="poolRows"><tr><td colspan="4" class="muted">Nobody yet.</td></tr></tbody></table></div>
+          </div>
+        </div>
+      </div>
     </div>
   </section>
 </main>
@@ -1162,7 +1182,7 @@ async function poll() {
     renderChain(); renderExplorer(); drawBlockTimes();
   }
   try { S.peers = await api('/api/peers'); } catch {}
-  if ($('v-network').classList.contains('on') || !S.inet) loadInternet();
+  if ($('v-network').classList.contains('on') || !S.inet) { loadInternet(); loadPool(); }
   renderStats(); renderNetworkSide();
   if ($('v-explorer').classList.contains('on')) renderMempool();
   S.loaded = true;
@@ -1316,6 +1336,26 @@ async function renderMempool() {
   const mp = await api('/api/mempool');
   $('xMempool').innerHTML = mp.length ? txTable(mp) : '<div class="empty">Empty — every transaction has been mined.</div>';
 }
+
+// ---------- phone pool ----------
+async function loadPool() {
+  let p;
+  try { p = await api('/api/pool'); } catch { return; }
+  S.pool = p;
+  document.querySelectorAll('#poolSwitch button').forEach((b) => b.classList.toggle('on', (b.dataset.pool === 'on') === !!p.enabled));
+  $('poolSub').textContent = p.enabled ? `on · ${p.members.filter((m) => m.part > 0 && !m.you).length} phone(s) mining` : 'off';
+  const pct = (x) => (x ? (x < 0.001 ? '<0.1' : (x * 100).toFixed(x < 0.1 ? 2 : 1)) + '%' : '—');
+  $('poolRows').innerHTML = p.members.length ? p.members.map((m) =>
+    `<tr><td>${m.you ? '<b>You (this PC)</b>' : m.name ? '@' + esc(m.name) : '<span class="mono">' + esc(short(m.address, 10)) + '</span>'}</td><td>${pct(m.part)}</td><td>${m.you ? '—' : coins(m.pending + m.owed)}</td><td>${m.you ? '—' : coins(m.paid)}</td></tr>`).join('')
+    : '<tr><td colspan="4" class="muted">Nobody yet. Phones join by mining in the Pocket wallet while the pool is on.</td></tr>';
+}
+document.querySelectorAll('#poolSwitch button').forEach((b) => b.addEventListener('click', async () => {
+  const on = b.dataset.pool === 'on';
+  if (on === !!S.pool?.enabled) return;
+  const msg = $('poolMsg'); msg.className = 'msg'; msg.textContent = '';
+  try { await api('/api/pool', { on }); } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
+  loadPool();
+}));
 
 // ---------- internet ----------
 async function loadInternet() {

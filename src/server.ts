@@ -20,6 +20,7 @@ import { makeSharePackage } from './share.ts';
 import { execFile } from 'node:child_process';
 import { DEFAULT_DATA_DIR, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
+import { Pool } from './pool.ts';
 import { counterSign, inviteSheet } from './kit.ts';
 import { checkOffer, endMemo, isPerkMemo, offerMemo, PerkIndex } from './perks.ts';
 
@@ -167,6 +168,24 @@ function loadSeeds(): string[] {
 const perks = new PerkIndex(chain);
 const pocket = new Pocket(chain, names, perks);
 pocket.onBlockFound = () => p2p.broadcastBlock(chain.tip);
+
+// The phone pool (pool.ts): off until the owner switches it on, because it pays phones from the mining address.
+const pool = new Pool({
+  chain,
+  file: join(args.data!, 'pool.json'),
+  address: () => wallet.main.address,
+  pay: (to, amount, fee, memo) => sendFrom(wallet.main, to, amount, fee, memo),
+  log: (m) => console.log(m),
+});
+pocket.pool = pool;
+pocket.poolAddress = () => wallet.main.address;
+setInterval(() => {
+  try {
+    pool.tick(chain.activeMiners().filter((m) => !m.device.startsWith('Phone')));
+  } catch (e: any) {
+    console.log(`Pool: ${e?.message ?? e}`);
+  }
+}, 2000).unref();
 const p2p = new P2P(chain, {
   pages: pocket,
   host: args['p2p-host']!,
@@ -511,6 +530,21 @@ const routes: Record<string, Handler> = {
     const from = owned ? wallet.get(owned.address)! : key;
     const txid = sendFrom(from, BURN_ADDRESS, NAME_PRICE, parseCoins('0.0001')!, claimMemo(name, avatar));
     return { txid, name, avatar };
+  },
+
+  // The phone pool
+  'GET /api/pool': () => {
+    const sum = pool.summary();
+    return { ...sum, members: sum.members.map((m) => ({ ...m, name: names.nameOf(m.address)?.name ?? null })) };
+  },
+  'POST /api/pool': (body) => {
+    try {
+      pool.setEnabled(body?.on === true);
+    } catch (e: any) {
+      throw new HttpError(400, e.message);
+    }
+    console.log(pool.enabled ? 'Phone pool switched on' : 'Phone pool switched off');
+    return { enabled: pool.state.enabled };
   },
 
   // Mining

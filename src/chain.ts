@@ -576,6 +576,13 @@ export class Chain {
     };
   }
 
+  /** The header a template would have with this time and nonce (for checking a pool share), or null. */
+  workHeader(id: unknown, time: unknown, nonce: unknown): BlockHeader | null {
+    if (typeof id !== 'string' || !isU32(time) || !isU32(nonce)) return null;
+    const t = this.phoneTemplates.get(id) ?? this.templates.get(id);
+    return t ? { ...t.block.header, time: time as number, nonce: nonce as number } : null;
+  }
+
   /** A miner found a nonce for a template. */
   submitWork(id: unknown, time: unknown, nonce: unknown): { height: number; hash: string } | { error: string } {
     const pool = typeof id === 'string' && this.phoneTemplates.has(id) ? this.phoneTemplates : this.templates;

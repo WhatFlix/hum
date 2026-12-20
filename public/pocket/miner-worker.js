@@ -78,7 +78,7 @@ async function loop() {
       count++;
       if (BigInt('0x' + toHex(h)) <= target) {
         postMessage({ type: 'found', id: j.id, time: view.getUint32(68), nonce });
-        job = null; // wait for fresh work
+        if (!j.keep) job = null; // a block: wait for fresh work (pool shares: keep going)
       }
       nonce = (nonce + j.step) >>> 0;
       const now = performance.now();

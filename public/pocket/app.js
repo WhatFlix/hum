@@ -357,7 +357,7 @@ function renderHome() {
 // Web Workers hash block headers (Argon2d, like every Groat miner) for work the node hands out. A block
 // found pays its reward straight to this wallet's address; no keys are needed to mine.
 const MINE_PREF = 'groat.pocket.minepower';
-const mine = { on: false, workers: [], power: localStorage.getItem(MINE_PREF) === 'full' ? 'full' : 'gentle', job: null, hashes: 0, rate: 0, lastRateAt: 0, found: 0, net: 0, reward: 0, timer: 0, tick: 0, slow: '' };
+const mine = { on: false, workers: [], power: localStorage.getItem(MINE_PREF) === 'full' ? 'full' : 'gentle', job: null, hashes: 0, rate: 0, lastRateAt: 0, found: 0, net: 0, reward: 0, timer: 0, tick: 0, slow: '', pool: null, shares: 0 };
 const cores = () => Math.max(1, Math.min(8, navigator.hardwareConcurrency || 2));
 // Full mode doesn't trust the browser's core count (Safari on iPhone reports fewer than the phone has): it adds
 // one thread at a time while the total speed keeps rising, then settles on the best count and remembers it.
@@ -443,7 +443,7 @@ function spawnWorkers() {
 }
 function sendJob() {
   const base = crypto.getRandomValues(new Uint32Array(1))[0];
-  mine.workers.forEach((w, i) => w.postMessage({ type: 'job', id: mine.job.id, header: mine.job.header, target: mine.job.target, start: (base + i) >>> 0, step: mine.workers.length }));
+  mine.workers.forEach((w, i) => w.postMessage({ type: 'job', id: mine.job.id, header: mine.job.header, target: mine.job.target, keep: !!mine.job.pool, start: (base + i) >>> 0, step: mine.workers.length }));
 }
 async function getWork(stopping = false) {
   const s = loadStore();
@@ -460,6 +460,7 @@ async function getWork(stopping = false) {
     setOnline(true);
     mine.net = w.networkRate;
     mine.reward = w.reward;
+    mine.pool = w.pool;
     if (mine.on && (!mine.job || mine.job.id !== w.id)) {
       mine.job = w;
       sendJob();
@@ -470,6 +471,7 @@ async function getWork(stopping = false) {
 }
 async function submitFound(m) {
   if (!mine.job || m.id !== mine.job.id) return;
+  if (mine.job.pool) return submitShare(m);
   const reward = mine.job.reward;
   mine.job = null;
   try {
@@ -483,6 +485,23 @@ async function submitFound(m) {
   } catch { /* the next work fetch shows whether the node is reachable */ }
   getWork();
   setTimeout(refresh, 800);
+}
+// In the pool, a "found" is usually a share (a near miss that proves work); now and then it's a whole block.
+async function submitShare(m) {
+  try {
+    const r = await fetch('/wallet/api/found', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: m.id, time: m.time, nonce: m.nonce }) });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok && body.share) {
+      mine.shares++;
+      if (body.height) {
+        mine.found++;
+        toast(`⛏ Your phone found block #${body.height} for the pool!`, 5000);
+        if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(120);
+        getWork();
+      }
+    }
+  } catch { /* the next work fetch shows whether the node is reachable */ }
+  updateMineCard();
 }
 function share() {
   return mine.rate > 0 ? mine.rate / Math.max(mine.net, mine.rate) : 0;
@@ -506,7 +525,20 @@ function updateMineCard() {
     slow.classList.toggle('hidden', !mine.slow);
     slow.textContent = mine.slow ? `🐢 Slow mode: this browser wouldn't run the fast engine (${mine.slow}). Mining still works, just slower.` : '';
   }
-  $('mEta').textContent = sh ? `At this speed your phone finds a block ${every(info.blockTime / sh)}, earning about ${fmt(Math.round((86400 / info.blockTime) * sh * (mine.reward || 0) / 1e6) * 1e6)} ${tk()} a day.` : 'Warming up…';
+  const p = mine.pool;
+  const poolBox = $('mPool');
+  if (poolBox) {
+    poolBox.classList.toggle('hidden', !p);
+    if (p) {
+      poolBox.replaceChildren(
+        h('div', {}, h('b', {}, '🤝 Pool on'), ` · ${mine.shares.toLocaleString()} shares sent · your part ${p.part ? (p.part < 0.001 ? '<0.1' : (p.part * 100).toFixed(p.part < 0.1 ? 2 : 1)) : '0'}%`),
+        h('div', {}, `Earned: ${fmt(p.pending + p.owed)} ${tk()} waiting · ${fmt(p.paid)} ${tk()} paid. Paid to this wallet at ${fmt(p.payoutMin)} ${tk()}.`),
+      );
+    }
+  }
+  $('mEta').textContent = !sh ? 'Warming up…'
+    : p ? `Your phone's work is pooled with the network's other miners, so it earns a little from every block the pool finds: about ${fmt(Math.round((86400 / info.blockTime) * sh * (mine.reward || 0) / 1e6) * 1e6)} ${tk()} a day.`
+    : `At this speed your phone finds a block ${every(info.blockTime / sh)}, earning about ${fmt(Math.round((86400 / info.blockTime) * sh * (mine.reward || 0) / 1e6) * 1e6)} ${tk()} a day.`;
 }
 const plural = (n, pre, word) => `${pre}${n}${word}${n === 1 ? '' : 's'}`;
 function mineCard() {
@@ -532,6 +564,7 @@ function mineCard() {
     h('h2', {}, '⛏ Mining ', h('span', { class: 'live' }, 'LIVE')),
     h('div', { class: 'mstats' }, stat('mRate', 'guesses / sec'), stat('mShare', 'of the network'), stat('mFound', 'blocks found')),
     h('p', { class: 'muted small', id: 'mEta' }, 'Warming up…'),
+    h('div', { class: 'small pool hidden', id: 'mPool' }),
     h('p', { class: 'small hidden', id: 'mSlow' }),
     power,
     h('button', { class: 'btn', type: 'button', onclick: stopMining }, 'Stop mining'),
