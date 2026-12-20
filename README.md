@@ -179,3 +179,7 @@ difficulty, reorgs), [src/p2p.ts](src/p2p.ts) (networking), [src/netguard.ts](sr
   signed and checked, so a snooper can't change anything, only see what's public anyway.
 - Changing anything in `src/config.ts` or `genesis.json` invalidates existing blocks. Delete `data/blocks.jsonl` to start over (keep `wallet.json`).
 - Mining keeps several processor cores busy (at low priority); use the dashboard's mining power to turn it down.
+
+## License
+
+MIT. See [LICENSE](LICENSE). Use it, change it and share it, keeping the copyright notice.
