@@ -13,7 +13,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type WriteStream } from 'node:fs';
 import { writeFileAtomic } from './safefile.ts';
-import { homedir } from 'node:os';
+import { homedir, uptime } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COIN_NAME, DEFAULT_PORT } from './config.ts';
@@ -49,9 +49,12 @@ function readState(): State | null {
   }
 }
 
+/** State written before the PC last started belongs to processes that no longer exist; their pids may now be other programs'. */
+const fromThisBoot = (s: State) => Date.parse(s.started) > Date.now() - uptime() * 1000;
+
 const running = () => {
   const s = readState();
-  return s && alive(s.supervisor) ? s : null;
+  return s && fromThisBoot(s) && alive(s.supervisor) ? s : null;
 };
 
 // ---- commands --------------------------------------------------------------------
@@ -70,7 +73,7 @@ function up(withMiner: boolean) {
 
 function down() {
   const s = readState();
-  if (!s || !alive(s.supervisor)) {
+  if (!s || !fromThisBoot(s)) {
     rmSync(stateFile, { force: true });
     return console.log(`${COIN_NAME} is not running in the background.`);
   }
@@ -102,7 +105,9 @@ function autostart(mode: string | undefined) {
   if (mode === 'on') {
     const cmd = `"${process.execPath}" --no-warnings "${fileURLToPath(import.meta.url)}" up`;
     // VBScript doubles quotes inside strings; window style 0 = hidden.
-    writeFileSync(startupScript, `CreateObject("WScript.Shell").Run "${cmd.replaceAll('"', '""')}", 0, False\r\n`);
+    // UTF-16 with a byte-order mark, so folder names with accents work (Windows Script Host reads plain
+    // files in the old code page).
+    writeFileSync(startupScript, Buffer.from(`\ufeffCreateObject("WScript.Shell").Run "${cmd.replaceAll('"', '""')}", 0, False\r\n`, 'utf16le'));
     console.log(`On: ${COIN_NAME} will start in the background when you log in.\n  (${startupScript})`);
   } else if (mode === 'off') {
     rmSync(startupScript, { force: true });

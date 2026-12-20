@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
@@ -14,7 +14,7 @@ import { COINBASE, formatCoins, parseCoins, signTx, txId, type Tx } from './tx.t
 import { Wallet } from './wallet.ts';
 import QRCode from 'qrcode';
 import { claimMemo, isAvatar, NAME_PRICE, NAME_RE, NameIndex, profile } from './social.ts';
-import { cleanIp, isLoopback, isPrivateIp } from './netguard.ts';
+import { cleanIp, isLoopback } from './netguard.ts';
 import { PortMapper } from './upnp.ts';
 import { makeSharePackage } from './share.ts';
 import { execFile } from 'node:child_process';
@@ -84,6 +84,7 @@ const settings = {
   miningPower: 100, // % of the time the miner works: 0 = paused
   miningDevice: 'gpu' as 'cpu' | 'gpu' | 'both', // what mines: the processor, the graphics card (if there is one), or both
   openToInternet: false, // ask the router (UPnP) to forward the P2P port so internet peers can connect
+  upnpPermanent: false, // the router made a forward that never expires: remove it if we start up closed
 };
 {
   const { value, restored } = readJsonSafe<Partial<typeof settings>>(settingsFile, {});
@@ -95,7 +96,10 @@ const saveSettings = () => writeFileAtomic(settingsFile, JSON.stringify(settings
 // Router port forwarding: only ever the P2P port, only while switched on.
 const mapper = new PortMapper(Number(args['p2p-port']));
 p2p.allowInternet = settings.openToInternet;
-if (settings.openToInternet && p2p.enabled) void mapper.open();
+const rememberPermanent = () => { if (mapper.permanent !== !!settings.upnpPermanent) { settings.upnpPermanent = mapper.permanent; saveSettings(); } };
+if (settings.openToInternet && p2p.enabled) void mapper.open().then(rememberPermanent);
+// The PC lost power while a permanent forward was open: it's still on the router, so take it off.
+else if (settings.upnpPermanent) void mapper.removeLeftover().then(() => { settings.upnpPermanent = false; saveSettings(); });
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
   process.on(sig, () => {
     const done = () => process.exit(0);
@@ -246,6 +250,7 @@ const routes: Record<string, Handler> = {
     saveSettings();
     console.log(settings.openToInternet ? 'Opening to the internet (router port forward)...' : 'Closing to the internet');
     const router = settings.openToInternet ? await mapper.open() : await mapper.close();
+    rememberPermanent();
     if (settings.openToInternet) setTimeout(() => void p2p.checkReach(), 3000);
     return { openToInternet: settings.openToInternet, router };
   },
@@ -293,7 +298,7 @@ const routes: Record<string, Handler> = {
     if (!key) throw new HttpError(400, 'that sending address is not in this wallet');
     const to = resolveRecipient(body?.to);
     const amount = parseCoins(body?.amount);
-    const fee = parseCoins(body?.fee ?? '0');
+    const fee = parseCoins(body?.fee ?? '0.0001');
     if (amount === null || amount <= 0) throw new HttpError(400, 'enter an amount like 1.5');
     if (fee === null) throw new HttpError(400, 'enter a fee like 0.0001');
     const txid = sendFrom(key, to, amount, fee, String(body?.memo ?? ''));
@@ -486,14 +491,30 @@ function loadPhonePassword(): string {
 
 const phonePassword = phonePort ? loadPhonePassword() : '';
 const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
-// Stateless session: phones stay signed in across node restarts until the password changes.
-const sessionToken = createHmac('sha256', squash(phonePassword)).update('claudecoin-phone-session').digest('hex');
+// Each phone that signs in gets its own random session, saved (as a hash) so it survives restarts and
+// power cuts. Sessions expire after 30 days and "Sign out all phones" on the PC ends them at once.
+const SESSION_TTL = 30 * 24 * 60 * 60_000;
+const sessionsFile = join(args.data!, 'phone-sessions.json');
+const sessionHash = (token: string) => createHash('sha256').update(token).digest('hex');
+const sessions = new Map<string, number>(Object.entries(readJsonSafe<Record<string, number>>(sessionsFile, {}).value ?? {}));
+const saveSessions = () => {
+  for (const [h, exp] of sessions) if (exp < Date.now()) sessions.delete(h);
+  writeFileAtomic(sessionsFile, JSON.stringify(Object.fromEntries(sessions)), { mode: 0o600 });
+};
+function newSession(): string {
+  const token = randomBytes(32).toString('hex');
+  sessions.set(sessionHash(token), Date.now() + SESSION_TTL);
+  saveSessions();
+  return `clc_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}`;
+}
 const phoneHost = new RegExp(`^(\\d{1,3}(\\.\\d{1,3}){3}|localhost):${phonePort}$`);
 const failures = new Map<string, { count: number; until: number }>();
 
 function signedIn(req: IncomingMessage): boolean {
   const m = /(?:^|;\s*)clc_session=([0-9a-f]{64})/.exec(req.headers.cookie ?? '');
-  return !!m && timingSafeEqual(Buffer.from(m[1]), Buffer.from(sessionToken));
+  // The map is keyed by a hash of the token, so the lookup doesn't reveal anything through timing.
+  const exp = m ? sessions.get(sessionHash(m[1])) : undefined;
+  return !!exp && exp > Date.now();
 }
 
 function login(req: IncomingMessage, res: ServerResponse, body: any) {
@@ -511,7 +532,7 @@ function login(req: IncomingMessage, res: ServerResponse, body: any) {
   failures.delete(ip);
   res.writeHead(200, {
     'content-type': 'application/json',
-    'set-cookie': `clc_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${60 * 60 * 24 * 90}`,
+    'set-cookie': newSession(),
   });
   res.end('{"ok":true}');
 }
@@ -546,7 +567,7 @@ function pair(res: ServerResponse, code: string | null) {
   // and sends the new SameSite=Strict cookie with it.
   res.writeHead(200, {
     'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
-    'set-cookie': `clc_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${60 * 60 * 24 * 90}`,
+    'set-cookie': newSession(),
   });
   res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${COIN_NAME}</title>
 <body style="background:#06070b;color:#eee;font:16px system-ui;display:grid;place-items:center;min-height:90vh">Connected ✓ Opening ${COIN_NAME}…
@@ -576,12 +597,22 @@ body:JSON.stringify({password:document.getElementById('p').value})});if(r.ok)loc
 
 // ---- server --------------------------------------------------------------------
 
+/** Home Wi-Fi / office ranges only. Unlike isPrivateIp this leaves out shared provider ranges (CGNAT, also used
+ *  by Tailscale) and link-local addresses, which can belong to people outside the home. */
+function isHomeLan(raw: string): boolean {
+  const a = cleanIp(raw).split('.').map(Number);
+  return a.length === 4 && (a[0] === 10 || (a[0] === 172 && a[1] >= 16 && a[1] <= 31) || (a[0] === 192 && a[1] === 168));
+}
+
 async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean) {
+  // Never shown inside another website's frame (stops "clickjacking" the dashboard's buttons).
+  res.setHeader('x-frame-options', 'DENY');
+  res.setHeader('content-security-policy', "frame-ancestors 'none'");
   try {
     // The phone dashboard is for your home network only, even if a router port gets opened by mistake.
     if (phone) {
       const from = cleanIp(req.socket.remoteAddress ?? '');
-      if (!isPrivateIp(from) && !isLoopback(from)) {
+      if (!isHomeLan(from) && !isLoopback(from)) {
         req.socket.destroy();
         return;
       }
@@ -592,6 +623,12 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     if (phone ? !phoneHost.test(host) : !allowedHosts.has(host)) throw new HttpError(403, 'forbidden host');
     const origin = req.headers.origin;
     if (origin && origin !== `http://${host}`) throw new HttpError(403, 'forbidden origin');
+    // Other websites can't send an Origin with plain GETs (images, scripts), but browsers do say where a
+    // request came from. Only opening a page directly (typing it, a bookmark, a scanned QR code) may come
+    // from elsewhere; everything else must come from Hum's own pages.
+    const site = req.headers['sec-fetch-site'];
+    const opened = req.method === 'GET' && req.headers['sec-fetch-mode'] === 'navigate' && req.headers['sec-fetch-dest'] === 'document';
+    if ((site === 'cross-site' || site === 'same-site') && !opened) throw new HttpError(403, 'forbidden cross-site request');
 
     const url = new URL(req.url ?? '/', `http://${host}`);
     const method = req.method ?? 'GET';
@@ -621,6 +658,12 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
       res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
       res.end(indexHtml());
       return;
+    }
+    if (!phone && method === 'POST' && url.pathname === '/api/phone/signout') {
+      const n = sessions.size;
+      sessions.clear();
+      saveSessions();
+      return send(res, 200, { signedOut: n });
     }
     // Pairing codes are only ever made on the PC itself.
     if (!phone && method === 'POST' && url.pathname === '/api/phone/pair') return send(res, 200, await pairLink());

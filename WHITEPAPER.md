@@ -1,6 +1,6 @@
 # Hum: A Small Peer-to-Peer Cash System for Home Computers
 
-*Hum contributors · December 2026 · version 1*
+*Hum contributors · December 2026 · version 1.1*
 
 ## Abstract
 
@@ -67,7 +67,7 @@ The proven fix for this is RandomX, Monero's proof of work, which runs a random 
 ## 5. Difficulty and time
 
 - **Target spacing:** 5 seconds per block.
-- **Retarget:** every 20 blocks, the target is scaled by how long the last 19 intervals actually took compared with the 95 seconds expected, limited to a factor of 4 either way.
+- **Retarget:** every 20 blocks, the target is scaled by how long the last 20 intervals actually took compared with the 100 seconds expected, limited to a factor of 4 either way. The window includes the gap before it, so a miner can't game timestamps to keep lowering difficulty (the "time-warp" attack, fixed the same way in Litecoin). Blocks before height 3,000 used a 19-interval window that left this gap out.
 - **Easiest target:** about 256 guesses per block.
 - **Timestamps:** a block's time must be later than the median of the previous 11 blocks, and no more than 2 minutes ahead of the checking node's clock.
 
@@ -79,7 +79,7 @@ Five-second blocks make payments feel instant, but they also mean two miners oft
 |---|---|
 | Block reward | 2 HUM |
 | Halving | every 5,250,000 blocks (about 10 months) |
-| Maximum supply | 21,000,000 HUM |
+| Mined in total | 21,000,000 HUM, plus the genesis allocation below |
 | Fees | go to the miner of the block |
 
 2 HUM × 5,250,000 blocks gives 10.5 million HUM in the first period, and the halvings add up to 21 million in total.
@@ -93,6 +93,7 @@ Nodes talk to each other over HTTP with JSON messages, by default on port 7778. 
 - **Most-work rule.** Each block's work is the expected number of guesses its target requires. A node follows the chain whose blocks add up to the most work. When a heavier branch appears, the node undoes blocks back to the fork, applies the new branch, and puts the losing branch's payments back into its queue.
 - **Protection.** Nodes limit how fast each peer may send, cap message sizes, cut off slow connections, and ban for 24 hours any peer that sends blocks without valid work or with forged signatures. A node will only connect to public addresses that peers suggest, never to the private addresses of the home network it is in, and keeps at most 2 peers per network block.
 - **Home use.** Many home connections (Starlink among them) share one IPv4 address between customers, so nodes cannot be reached over IPv4. Hum listens on IPv6 as well, which reaches such homes directly.
+- **Spam.** Nodes only pass on payments with a fee of at least 0.00001 HUM, and hold at most 25 unconfirmed payments per sender. These are node policies, not block rules.
 - **Wallet separation.** The wallet and its keys are reachable only from the computer itself. A phone on the same home network can use the dashboard after entering a password or scanning a pairing code.
 
 ## 8. Names
@@ -111,8 +112,10 @@ We would rather list these than have someone discover them the hard way.
 2. **Concentrated mining.** As section 4 shows, graphics cards dominate. Anyone with more mining power than everyone else together can rewrite recent history (a "51% attack"). Small proof-of-work networks are the easiest to attack in this way.
 3. **Fast blocks, more forks.** Five-second blocks mean recent payments can be reversed by an ordinary fork. A payment several dozen blocks deep is much safer.
 4. **Large payments.** Post-quantum signatures make each payment about 7 KB, so the chain grows quickly and throughput is capped near 100 payments per second.
-5. **Wallet keys are not encrypted** on disk. Anyone who copies the `data` folder can spend its coins.
-6. **No value.** Hum is not sold, listed or backed by anything. Nothing here is financial advice.
+5. **Long splits.** A node checks at most 5,000 blocks of a competing branch per round. If the network splits for more than about 7 hours, the two halves may not rejoin without help.
+6. **No coinbase maturity.** Freshly mined coins can be spent at once. If their block is later replaced, payments that spent them disappear too.
+7. **Wallet keys are not encrypted** on disk. Anyone who copies the `data` folder can spend its coins.
+8. **No value.** Hum is not sold, listed or backed by anything. Nothing here is financial advice.
 
 ## 11. Conclusion
 

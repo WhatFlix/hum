@@ -20,7 +20,7 @@ const OTHER_GPU_BUILDS = /^node_modules\/webgpu\/dist\/(?!win32-x64\/)/;
 export const OWNER_ONLY = new Set(['src/upgrade.ts']);
 const INCLUDE_FILES = ['package.json', 'package-lock.json', 'genesis.json', 'README.md', 'LICENSE', 'WHITEPAPER.md'];
 /** Never shipped, wherever they turn up. */
-const SECRET = /^(data[^/]*|logs|upgrade-snapshot)\/|wallet\.json$|phone-password\.txt$|settings\.json$|peers\.json$|daemon\.json$|rebrand\.json$|\.jsonl$|\.env$/i;
+const SECRET = /^(data[^/]*|logs|upgrade-snapshot)\/|(wallet\.json|phone-password\.txt|phone-sessions\.json|settings\.json|peers\.json|daemon\.json|rebrand\.json|\.jsonl|\.env)(\.bak|\.tmp|\.damaged.*)?$/i;
 
 interface Entry { name: string; data: Buffer; exec?: boolean }
 

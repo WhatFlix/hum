@@ -2,8 +2,40 @@
 // which addresses are safe to dial, per-IP rate limits, and bans for misbehaving peers.
 import { isIP } from 'node:net';
 
-/** "::ffff:1.2.3.4" -> "1.2.3.4" */
-export const cleanIp = (ip: string) => ip.replace(/^::ffff:/i, '');
+/**
+ * One spelling per address. IPv6 can write the same address many ways ("::1", "0::1", "0:0:0:0:0:0:0:1",
+ * "::ffff:7f00:1" for 127.0.0.1), so every check works on this canonical form: IPv4-mapped addresses become
+ * plain IPv4, other IPv6 addresses are lower-case and compressed. Anything that isn't an IP is returned as is.
+ */
+export function cleanIp(raw: string): string {
+  let ip = String(raw ?? '').trim().replace(/^\[|\]$/g, '').replace(/%.*$/, '');
+  if (isIP(ip) === 4) return ip;
+  if (isIP(ip) !== 6) return ip;
+  try { ip = new URL(`http://[${ip}]/`).hostname.slice(1, -1); } catch { return ip; }
+  const mapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(ip);
+  if (mapped) {
+    const hi = parseInt(mapped[1], 16), lo = parseInt(mapped[2], 16);
+    return `${hi >> 8}.${hi & 255}.${lo >> 8}.${lo & 255}`;
+  }
+  return ip;
+}
+
+/** The 8 groups of an IPv6 address, e.g. "2001:db8::1" -> ["2001","db8","0","0","0","0","0","1"]. */
+function groups6(ip: string): string[] {
+  const [head, tail] = ip.split('::');
+  const h = head ? head.split(':') : [];
+  const t = tail !== undefined && tail ? tail.split(':') : [];
+  return tail === undefined ? h : [...h, ...Array(8 - h.length - t.length).fill('0'), ...t];
+}
+
+/**
+ * What rate limits and bans count as one sender: an IPv4 address, or a whole IPv6 /64 (every home and
+ * phone gets at least a /64, so counting single IPv6 addresses would let one attacker be millions of senders).
+ */
+export function senderKey(raw: string): string {
+  const ip = cleanIp(raw);
+  return isIP(ip) === 6 ? groups6(ip).slice(0, 4).join(':') + '::/64' : ip;
+}
 
 function v4(ip: string): number[] | null {
   const p = ip.split('.').map(Number);
@@ -18,8 +50,7 @@ export function isPrivateIp(raw: string): boolean {
     return a[0] === 10 || (a[0] === 172 && a[1] >= 16 && a[1] <= 31) || (a[0] === 192 && a[1] === 168)
       || (a[0] === 100 && a[1] >= 64 && a[1] <= 127) || (a[0] === 169 && a[1] === 254);
   }
-  const l = ip.toLowerCase();
-  return /^f[cd]/.test(l) || /^fe[89ab]/.test(l);
+  return isIP(ip) === 6 && (/^f[cd]/.test(ip) || /^fe[89ab]/.test(ip));
 }
 
 export function isLoopback(raw: string): boolean {
@@ -31,8 +62,11 @@ export function isLoopback(raw: string): boolean {
 function isUnroutable(ip: string): boolean {
   const a = v4(ip);
   if (a) return a[0] === 0 || a[0] >= 224 || (a[0] === 192 && a[1] === 0 && a[2] === 2) || (a[0] === 198 && (a[1] === 18 || a[1] === 19));
-  const l = ip.toLowerCase();
-  return l === '::' || l.startsWith('ff') || l.startsWith('2001:db8');
+  // IPv6: only the global unicast range (2000::/3) is real internet; private and loopback are handled
+  // elsewhere. Everything else (::, ::/96 and 64:ff9b::/96 IPv4 embeddings, multicast...) is never dialled.
+  if (isIP(ip) !== 6) return false;
+  if (ip === '::1' || /^f[cd]/.test(ip) || /^fe[89ab]/.test(ip)) return false;
+  return !/^[23][0-9a-f]{0,3}:/.test(ip) || ip.startsWith('2001:db8:');
 }
 
 export function isPublicIp(raw: string): boolean {
@@ -45,12 +79,12 @@ export function subnetKey(raw: string): string {
   const ip = cleanIp(raw);
   const a = v4(ip);
   if (a) return `${a[0]}.${a[1]}.${a[2]}`;
-  return ip.toLowerCase().split(':').slice(0, 3).join(':');
+  return groups6(ip).slice(0, 3).join(':');
 }
 
 export function splitHostPort(address: string): { host: string; port: number } {
   const m = /^\[?([^\]]+?)\]?:(\d+)$/.exec(address);
-  return m ? { host: m[1], port: Number(m[2]) } : { host: address, port: 0 };
+  return m ? { host: cleanIp(m[1]), port: Number(m[2]) } : { host: address, port: 0 };
 }
 
 /**
@@ -86,8 +120,10 @@ export class RateLimiter {
     }, 60_000).unref();
   }
 
-  take(ip: string, cost = 1): boolean {
+  take(rawIp: string, cost = 1): boolean {
+    const ip = senderKey(rawIp);
     const now = Date.now();
+    if (!this.buckets.has(ip) && this.buckets.size >= 50_000) this.buckets.delete(this.buckets.keys().next().value!);
     const b = this.buckets.get(ip) ?? { tokens: this.burst, at: now };
     b.tokens = Math.min(this.burst, b.tokens + ((now - b.at) / 1000) * this.perSecond);
     b.at = now;
@@ -104,19 +140,30 @@ export class BanList {
   private banned = new Map<string, { until: number; reason: string }>();
   onBan: (ip: string, reason: string) => void = () => {};
 
-  isBanned(ip: string): boolean {
-    const b = this.banned.get(cleanIp(ip));
+  constructor() {
+    // Forget points that have faded away and bans that have run out, so the lists can't grow forever.
+    setInterval(() => {
+      const now = Date.now();
+      for (const [k, s] of this.scores) if (s.points * 0.5 ** ((now - s.at) / 3_600_000) < 1) this.scores.delete(k);
+      for (const [k, b] of this.banned) if (b.until <= now) this.banned.delete(k);
+    }, 10 * 60_000).unref();
+  }
+
+  isBanned(rawIp: string): boolean {
+    const ip = senderKey(rawIp);
+    const b = this.banned.get(ip);
     if (!b) return false;
     if (b.until > Date.now()) return true;
-    this.banned.delete(cleanIp(ip));
+    this.banned.delete(ip);
     return false;
   }
 
   /** Adds points; returns true if this banned the IP. Loopback is never banned (it's you). */
   punish(rawIp: string, points: number, reason: string): boolean {
-    const ip = cleanIp(rawIp);
-    if (isLoopback(ip) || this.isBanned(ip)) return false;
+    if (isLoopback(rawIp) || this.isBanned(rawIp)) return false;
+    const ip = senderKey(rawIp);
     const now = Date.now();
+    if (!this.scores.has(ip) && this.scores.size >= 50_000) this.scores.delete(this.scores.keys().next().value!);
     const s = this.scores.get(ip) ?? { points: 0, at: now };
     s.points = s.points * 0.5 ** ((now - s.at) / 3_600_000) + points;
     s.at = now;

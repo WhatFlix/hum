@@ -8,6 +8,7 @@
 // The miner always re-checks a GPU result with the node's own CPU code before submitting it, and
 // `npm run selftest -- --gpu` compares GPU and CPU hashes directly.
 import { execFileSync } from 'node:child_process';
+import { powHashBytes } from './block.ts';
 import { POW } from './config.ts';
 
 const WORDS_PER_BLOCK = 128; // 64-bit words in a 1 KiB Argon2 block
@@ -307,6 +308,10 @@ export class GpuMiner {
       if (msgs.length) throw new Error(msgs.map((x: any) => `${x.lineNum}:${x.linePos} ${x.message}`).join('; '));
       m.pipeline = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } });
       const U = (globalThis as any).GPUBufferUsage;
+      // A failed allocation (e.g. not enough graphics memory) doesn't throw in WebGPU: it hands back an invalid
+      // buffer and every later batch silently does nothing. Catch it here instead.
+      device.pushErrorScope('out-of-memory');
+      device.pushErrorScope('validation');
       m.params = device.createBuffer({ size: 160, usage: U.UNIFORM | U.COPY_DST });
       const memBuf = device.createBuffer({ size: lanes * BYTES_PER_GUESS, usage: U.STORAGE });
       m.hitBuf = device.createBuffer({ size: 64, usage: U.STORAGE | U.COPY_SRC | U.COPY_DST });
@@ -322,6 +327,19 @@ export class GpuMiner {
           { binding: 3, resource: { buffer: m.tagBuf } },
         ],
       });
+      const invalid = await device.popErrorScope();
+      const oom = await device.popErrorScope();
+      if (oom || invalid) { device.destroy?.(); throw new Error(oom ? 'not enough graphics memory' : invalid.message); }
+      // Prove the card computes the same hashes as the processor before trusting it with real work.
+      const probe = Buffer.alloc(80, 0x5a);
+      const r = await m.run(probe, 0, 2, Buffer.alloc(32), true);
+      for (let i = 0; i < 2; i++) {
+        probe.writeUInt32BE(i, 76);
+        if (!r.tags || !powHashBytes(probe).equals(r.tags.subarray(i * 32, i * 32 + 32))) {
+          device.destroy?.();
+          throw new Error('its results did not match the processor\'s');
+        }
+      }
       return { gpu: m };
     } catch (e: any) {
       return { gpu: null, error: e?.message ?? String(e) };
@@ -332,7 +350,22 @@ export class GpuMiner {
    * Tries nonces base .. base+count-1 (count <= lanes) for this 80-byte header. Returns the nonces whose
    * hash is <= target (the caller must re-check them on the CPU), and every hash when `withTags` is set.
    */
+  /** Frees the card and its memory. */
+  close(): void {
+    try { this.device?.destroy?.(); } catch { /* already gone */ }
+  }
+
   async run(header: Buffer, base: number, count: number, target: Buffer, withTags = false): Promise<GpuBatch> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('the card stopped answering (30 s)')), 30_000); });
+    try {
+      return await Promise.race([this.batch(header, base, count, target, withTags), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private async batch(header: Buffer, base: number, count: number, target: Buffer, withTags: boolean): Promise<GpuBatch> {
     const t0 = performance.now();
     const n = Math.max(1, Math.min(this.lanes, count));
     const p = Buffer.alloc(160);

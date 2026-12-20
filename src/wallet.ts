@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync } from 'node:fs';
 import { cleanText, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { addressFromPublicKey, generateKeyPair, type KeyPair } from './crypto.ts';
 
@@ -20,6 +20,12 @@ export class Wallet {
     this.file = file;
     const copies = [file, `${file}.bak`, `${file}.tmp`];
     if (!copies.some((f) => existsSync(f))) return; // first start: no wallet yet
+    if (!existsSync(file) && !existsSync(`${file}.bak`) && readJsonSafe<any>(`${file}.tmp`, null).value?.keys === undefined) {
+      // Only an unfinished first save exists (power cut while the wallet was first created). Its keys
+      // were never shown or used, so set it aside and make a new wallet.
+      renameSync(`${file}.tmp`, `${file}.tmp.damaged-${new Date().toISOString().replace(/[:.]/g, '-')}`);
+      return;
+    }
     const { value, restored } = readJsonSafe<{ keys?: WalletKey[] } | null>(file, null);
     if (!value || !Array.isArray(value.keys)) {
       // Never carry on with an empty wallet here: a new one would be saved over the damaged file.

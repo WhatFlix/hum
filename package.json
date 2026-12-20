@@ -1,6 +1,6 @@
 {
   "name": "hum",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "description": "Hum: a personal post-quantum cryptocurrency with fair, memory-hard CPU mining, a wallet app and block explorer",
   "type": "module",
   "private": true,

@@ -26,6 +26,14 @@ export const HALVING_INTERVAL = 5_250_000;
 /** Post-quantum payments are ~7 KB each, so blocks hold fewer of them (~3.6 MB max, ~100 payments/s). */
 export const MAX_TXS_PER_BLOCK = 500;
 export const MAX_MEMPOOL = 10_000;
+/** Mempool policy (not a block rule): the smallest fee a node relays, and how many unconfirmed payments one sender may have. */
+export const MIN_RELAY_FEE = 1_000; // 0.00001 HUM
+export const MAX_PENDING_PER_SENDER = 25;
+/**
+ * From this height the retarget also measures the gap before its window (the Litecoin fix). Without it, a
+ * miner with most of the hash power could stamp blocks so that difficulty keeps falling (the time-warp attack).
+ */
+export const RETARGET_FIX_HEIGHT = 3_000;
 export const MAX_MEMO_LENGTH = 80;
 /** Blocks may not be timestamped more than this far in the future (seconds). Short, because blocks are fast. */
 export const MAX_FUTURE_DRIFT = 2 * 60;

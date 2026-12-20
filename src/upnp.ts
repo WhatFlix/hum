@@ -151,6 +151,23 @@ export class PortMapper {
     this.log(`could not open the router port: ${msg}`);
   }
 
+  /** True once the router has made a permanent forward (it doesn't support ones that expire). */
+  get permanent(): boolean {
+    return this.lease === 0 && this.status.state === 'open';
+  }
+
+  /**
+   * Removes a permanent forward left behind when the PC lost power while open to the internet.
+   * Quiet: a router that can't be found or has no such forward is fine.
+   */
+  async removeLeftover(): Promise<void> {
+    try {
+      this.gw ??= await discover();
+      await soap(this.gw, 'DeletePortMapping', { NewRemoteHost: '', NewExternalPort: this.port, NewProtocol: 'TCP' });
+      this.log(`removed a leftover forward of port ${this.port} from the router`);
+    } catch { /* nothing to remove */ }
+  }
+
   async close(): Promise<UpnpStatus> {
     clearInterval(this.timer);
     if (this.gw && this.status.state === 'open') {

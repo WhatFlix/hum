@@ -107,10 +107,17 @@ async function main() {
 
   let address = args.address;
   if (!address) {
-    const wallet = await api('/api/wallet').catch((e) => {
-      throw new Error(`Can't reach the node at ${args.node} (${e.message}). Start it first with: npm start`);
-    });
-    address = wallet[0].address as string;
+    // At start-up (e.g. after a power cut) the node may still be checking its chain: wait for it.
+    for (let tries = 0; ; tries++) {
+      try {
+        const wallet = await api('/api/wallet');
+        address = wallet[0].address as string;
+        break;
+      } catch (e: any) {
+        if (tries === 0) console.log(`Waiting for the node at ${args.node} (${e.message}). Start it with: npm start`);
+        await new Promise((r) => setTimeout(r, 3000));
+      }
+    }
   }
   const minerId = randomBytes(6).toString('hex');
   console.log(`Mining ${POW.algorithm} (${POW.memoryKiB / 1024} MiB per guess). Processor: ${cpuName}, up to ${maxThreads} threads`);
@@ -118,6 +125,8 @@ async function main() {
 
   let job: any = null;
   let jobFetched = 0;
+  /** Recent templates. A hit on an older template for the same tip is still a valid block, so it is kept. */
+  const jobs = new Map<string, { prevHash: string; time: number }>();
   let power = -1;
   let mode = '';   // what the dashboard says should mine: 'cpu' | 'gpu' | 'both'
   let active = 0;  // processor threads currently working
@@ -148,17 +157,22 @@ async function main() {
 
   // The graphics card needs its program compiled first (from a few seconds to about a minute); the
   // processor mines meanwhile.
-  if (!args['no-gpu']) {
-    console.log('Preparing the graphics card...');
+  const startGpu = (retry = false) => {
+    console.log(retry ? 'Trying the graphics card again...' : 'Preparing the graphics card...');
     GpuMiner.open().then(({ gpu: g, error }) => {
-      if (!g) return console.log(`Graphics card not used: ${error}`);
+      if (!g) {
+        console.log(`Graphics card not used: ${error}`);
+        if (retry) setTimeout(() => startGpu(true), 5 * 60_000);
+        return;
+      }
       gpu = g;
       console.log(`Graphics card ready: ${g.name} (${g.lanes} guesses at a time)`);
       plan();
       dispatch();
       gpuLoop();
     });
-  }
+  };
+  if (!args['no-gpu']) startGpu();
 
   /** Keeps the graphics card busy with the current job; rests between batches below Max power. */
   const gpuLoop = async () => {
@@ -174,8 +188,11 @@ async function main() {
       try {
         r = await gpu.run(header, nonce, gpu.lanes, target);
       } catch (e: any) {
-        console.log(`Graphics card stopped working (${e?.message ?? e}); mining on the processor only`);
+        // e.g. a driver reset. Mine on the processor meanwhile and reconnect the card shortly.
+        console.log(`Graphics card stopped working (${e?.message ?? e}); mining on the processor and retrying in 30 s`);
+        gpu?.close();
         gpu = null; plan(); dispatch();
+        setTimeout(() => startGpu(true), 30_000);
         return;
       }
       nonce += gpu.lanes;
@@ -205,7 +222,10 @@ async function main() {
         if (fresh.height !== job?.height) console.log(`Working on block #${fresh.height}  (reward ${fresh.reward / 1e8} ${TICKER}, ${fresh.txCount} tx)`);
         job = fresh;
         jobFetched = Date.now();
-        found.length = 0;
+        jobs.set(fresh.id, { prevHash: fresh.prevHash, time: Buffer.from(fresh.header, 'hex').readUInt32BE(68) });
+        while (jobs.size > 50) jobs.delete(jobs.keys().next().value!);
+        // Hits for an older tip can no longer extend the chain; hits for this tip are kept.
+        for (let i = found.length - 1; i >= 0; i--) if (jobs.get(found[i].job)?.prevHash !== fresh.prevHash) found.splice(i, 1);
         dispatch();
       }
     } catch (e: any) {
@@ -216,12 +236,12 @@ async function main() {
       continue;
     }
 
-    const hit = found.find((f) => f.job === job.id);
+    const hit = found.find((f) => jobs.get(f.job)?.prevHash === job.prevHash);
     if (hit) {
-      found.length = 0;
-      const time = Buffer.from(job.header, 'hex').readUInt32BE(68);
+      found.splice(found.indexOf(hit), 1);
+      const time = jobs.get(hit.job)!.time;
       try {
-        const r = await api('/api/mining/submit', { id: job.id, time, nonce: hit.nonce });
+        const r = await api('/api/mining/submit', { id: hit.job, time, nonce: hit.nonce });
         console.log(`\u2714 Block #${r.height} mined!  ${r.hash.slice(0, 20)}...  +${job.reward / 1e8} ${TICKER}`);
       } catch (e: any) {
         console.log(`\u2718 Block rejected: ${e.message}`);

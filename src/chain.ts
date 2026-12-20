@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BLOCK_VERSION,
   CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
-  MAX_MEMPOOL, MAX_TARGET, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME,
+  MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME,
 } from './config.ts';
 import { addressFromPublicKey, BURN_ADDRESS, isValidAddress } from './crypto.ts';
 import {
@@ -141,7 +141,11 @@ export class Chain {
 
   private load() {
     if (!existsSync(this.blocksFile)) return;
-    const lines = readFileSync(this.blocksFile, 'utf8').split('\n');
+    const text = readFileSync(this.blocksFile, 'utf8');
+    // A power cut can save a whole block but not the newline after it; the next block would then be glued
+    // onto the same line and both would be lost at the following start. Add the missing newline now.
+    if (text.length && !text.endsWith('\n')) appendDurable(this.blocksFile, '\n');
+    const lines = text.split('\n');
     let problem = '';
     let badLine = 0;
     for (const [i, line] of lines.entries()) {
@@ -172,8 +176,11 @@ export class Chain {
     const prev = this.blocks[height - 1];
     if (height % RETARGET_INTERVAL !== 0 || height < 2 * RETARGET_INTERVAL) return prev.header.bits;
     // Time the last RETARGET_INTERVAL blocks took (skips genesis, whose timestamp is arbitrary).
-    const first = this.blocks[height - RETARGET_INTERVAL];
-    const expected = (RETARGET_INTERVAL - 1) * TARGET_BLOCK_TIME;
+    // From RETARGET_FIX_HEIGHT on, the window starts one block earlier so the gap between windows is
+    // measured too and timestamps can't be gamed to keep lowering difficulty.
+    const span = height >= RETARGET_FIX_HEIGHT ? RETARGET_INTERVAL : RETARGET_INTERVAL - 1;
+    const first = this.blocks[height - 1 - span];
+    const expected = span * TARGET_BLOCK_TIME;
     let actual = prev.header.time - first.header.time;
     actual = Math.max(Math.floor(expected / MAX_ADJUST), Math.min(expected * MAX_ADJUST, actual));
     let target = (bitsToTarget(prev.header.bits) * BigInt(actual)) / BigInt(expected);
@@ -332,14 +339,23 @@ export class Chain {
     }
     if (branchWork <= this.totalWork) return { error: 'branch does not have more work than our chain' };
 
+    // Pending payments are pruned as blocks come and go; keep them so they can be put back afterwards.
+    const pending = [...this.mempool.values()];
     const old: Block[] = [];
     while (this.height > fork) old.unshift(this.disconnectTip());
     for (const [i, b] of blocks.entries()) {
-      const err = this.addBlock(b, { persist: old.length === 0, checkClock: true, checkPow: !powChecked });
+      let err: string | null;
+      try {
+        err = this.addBlock(b, { persist: old.length === 0, checkClock: true, checkPow: !powChecked });
+      } catch (e: any) {
+        // A crafted block must never leave us half-switched: treat a crash like any invalid block.
+        err = `malformed block (${e?.message ?? e})`;
+      }
       if (err) {
         while (this.height > fork) this.disconnectTip();
         for (const o of old) this.addBlock(o, { persist: false, checkClock: false, checkPow: false });
         if (old.length === 0 && i > 0) this.rewriteFile();
+        this.refill(pending);
         return { error: `block ${fork + 1 + i}: ${err}`, invalid: true };
       }
     }
@@ -348,10 +364,16 @@ export class Chain {
       this.rewriteFile();
       // Payments from the abandoned branch go back to the mempool to be mined again.
       for (const o of old) for (const tx of o.txs.slice(1)) {
-        if (!this.txIndex.has(txId(tx)) && 'txid' in this.submitTx(tx)) restored.push(tx);
+        if (!this.txIndex.has(txId(tx)) && 'txid' in this.submitTx(tx, true)) restored.push(tx);
       }
     }
+    this.refill(pending);
     return { disconnected: old.length, restored };
+  }
+
+  /** Puts payments back into the mempool (in their original order); ones that no longer apply are dropped. */
+  private refill(txs: Tx[]) {
+    for (const tx of txs) if (!this.mempool.has(txId(tx))) this.submitTx(tx, true);
   }
 
   private rewriteFile() {
@@ -400,12 +422,21 @@ export class Chain {
 
   // ---- mempool ----------------------------------------------------------------
 
-  submitTx(raw: unknown): { txid: string } | { error: string } {
+  /** restoring: putting back payments that were already accepted once (after a reorg), so policy limits don't apply. */
+  submitTx(raw: unknown, restoring = false): { txid: string } | { error: string } {
     const tx = normalizeTx(raw);
     if (tx.from === COINBASE) return { error: 'cannot submit a coinbase transaction' };
     const id = txId(tx);
     if (this.mempool.has(id) || this.txIndex.has(id)) return { error: 'transaction already known' };
     if (this.mempool.size >= MAX_MEMPOOL) return { error: 'mempool is full' };
+    if (!restoring) {
+      // Spam guards: free payments cost an attacker nothing, and each pending payment slows every later check.
+      if (typeof tx.fee === 'number' && tx.fee < MIN_RELAY_FEE) return { error: `fee too low (the minimum is ${MIN_RELAY_FEE / 1e8} HUM)` };
+      let mine = 0;
+      for (const p of this.mempool.values()) if (p.from === tx.from && ++mine >= MAX_PENDING_PER_SENDER) {
+        return { error: `too many unconfirmed payments from this address (${MAX_PENDING_PER_SENDER}); wait for the next block` };
+      }
+    }
     const overlay: Overlay = new Map();
     for (const pending of this.mempool.values()) this.applyTx(pending, overlay);
     const err = this.applyTx(tx, overlay);

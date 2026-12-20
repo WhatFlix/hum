@@ -37,14 +37,18 @@ const isUnits = (n: unknown): n is number => typeof n === 'number' && Number.isS
 
 /** Copies only the known fields, so stray properties never end up in a block. */
 export function normalizeTx(raw: any): Tx {
+  // Anything that isn't a plain string or number becomes null (and fails checkTx), so crafted values such as
+  // deeply nested arrays can never reach JSON.stringify in txPayload and throw.
+  const str = (v: unknown) => (typeof v === 'string' ? v : null) as string;
+  const num = (v: unknown) => (typeof v === 'number' ? v : null) as number;
   return {
-    from: raw?.from,
-    to: raw?.to,
-    amount: raw?.amount,
-    fee: raw?.fee,
-    nonce: raw?.nonce,
-    memo: raw?.memo ?? '',
-    sig: raw?.sig ?? '',
+    from: str(raw?.from),
+    to: str(raw?.to),
+    amount: num(raw?.amount),
+    fee: num(raw?.fee),
+    nonce: num(raw?.nonce),
+    memo: str(raw?.memo ?? ''),
+    sig: str(raw?.sig ?? ''),
   };
 }
 

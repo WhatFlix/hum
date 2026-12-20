@@ -529,6 +529,7 @@
         <h2>Connect your phone</h2>
         <p class="muted" style="font-size:13px;margin:0 0 12px">Phone on the same Wi-Fi? Scan a code with its camera and you're in. No typing.</p>
         <button class="btn primary pc-only" id="pairBtn" type="button" style="width:100%">📱 Show QR code</button>
+        <button class="btn ghost pc-only" id="signoutBtn" type="button" style="width:100%;margin-top:8px">Sign out all phones</button>
         <div class="muted phone-only" style="font-size:13px">✓ This phone is connected.</div>
         <h2 style="margin-top:26px">Link another PC</h2>
         <div class="muted" style="font-size:12px">Other PCs join with</div>
@@ -1460,6 +1461,10 @@ async function showPairing() {
   }, 1000);
 }
 $('pairBtn').addEventListener('click', showPairing);
+$('signoutBtn').addEventListener('click', async () => {
+  try { const r = await api('/api/phone/signout', {}); toast(r.signedOut ? `Signed out ${r.signedOut} phone session${r.signedOut === 1 ? '' : 's'}. Phones need a new QR code or the password.` : 'No phones were signed in.'); }
+  catch (err) { toast(err.message); }
+});
 $('phoneBtn').addEventListener('click', showPairing);
 $('peerAddr').addEventListener('input', () => { $('peerBtn').disabled = !$('peerAddr').value.trim(); });
 

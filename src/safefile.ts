@@ -18,7 +18,22 @@ export function writeFileAtomic(file: string, data: string | Buffer, opts: { mod
   }
   // Keep the previous good version as a backup before replacing it.
   if (opts.backup && existsSync(file) && isReadable(file)) copyDurable(file, `${file}.bak`);
-  renameSync(tmp, file);
+  renameRetry(tmp, file);
+}
+
+/**
+ * Windows refuses to replace a file that another program (antivirus, backup, cloud sync) has open at that
+ * moment. That usually lasts milliseconds, so try again for about a second before giving up.
+ */
+function renameRetry(from: string, to: string) {
+  for (let i = 0; ; i++) {
+    try {
+      return renameSync(from, to);
+    } catch (e: any) {
+      if (i >= 20 || !['EPERM', 'EBUSY', 'EACCES'].includes(e?.code)) throw e;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
 }
 
 /** Appends `data` and waits until it is on the disk (so a power cut loses at most what was being written). */
