@@ -193,12 +193,16 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
   storage for that one address. Opening the wallet from another address, clearing the browser, or iPhone Safari
   clearing a site you haven't opened for a week loses it from the phone: your 24 words bring it back.
 - **Mining on the phone:** the ⛏ card runs the same Argon2d proof of work as every Groat miner, in the
-  phone's browser (Web Workers, hash-wasm's WebAssembly engine kept alive per thread). *Gentle* uses one core,
-  *Full* all but one. Blocks it finds pay straight to the pocket wallet's address. The node hands out the work
+  phone's browser (Web Workers, hash-wasm's WebAssembly engine kept alive per thread). *Gentle* uses one thread;
+  *Full* finds the best number itself (it adds threads while the speed keeps rising, then remembers the count),
+  since Safari on iPhone reports fewer cores than the phone has. Blocks it finds pay straight to the pocket wallet's address. The node hands out the work
   (`/wallet/api/work`) and checks each found block (`POST /wallet/api/found`, rate-limited) like any other.
   Phones pause web pages when the screen locks or you switch apps, so keep it open on a charger. A phone does a
   few hundred guesses a second; a PC with a graphics card does tens of thousands, so a phone's share is small,
   but every independent miner makes the chain harder to take over.
+  If the browser won't run the fast WebAssembly engine, the card says so (🐢 slow mode) and mining carries on
+  in plain JavaScript. Some phones (iPhones in Lockdown Mode, for example) run WebAssembly without its speed-up compiler and mine
+  far slower: that's the phone protecting itself, not a fault.
 - **Pocket money only.** The page reaches your node over plain http, so someone who can tamper with the
   connection could change the page. The node sends a strict security policy (only its own scripts run, and
   the page only talks to the node), but keep larger amounts in the PC wallet.

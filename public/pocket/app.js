@@ -357,9 +357,51 @@ function renderHome() {
 // Web Workers hash block headers (Argon2d, like every Groat miner) for work the node hands out. A block
 // found pays its reward straight to this wallet's address; no keys are needed to mine.
 const MINE_PREF = 'groat.pocket.minepower';
-const mine = { on: false, workers: [], power: localStorage.getItem(MINE_PREF) === 'full' ? 'full' : 'gentle', job: null, hashes: 0, rate: 0, lastRateAt: 0, found: 0, net: 0, reward: 0, timer: 0, tick: 0 };
+const mine = { on: false, workers: [], power: localStorage.getItem(MINE_PREF) === 'full' ? 'full' : 'gentle', job: null, hashes: 0, rate: 0, lastRateAt: 0, found: 0, net: 0, reward: 0, timer: 0, tick: 0, slow: '' };
 const cores = () => Math.max(1, Math.min(8, navigator.hardwareConcurrency || 2));
-const threadCount = () => (mine.power === 'full' ? Math.max(1, cores() - 1) : 1);
+// Full mode doesn't trust the browser's core count (Safari on iPhone reports fewer than the phone has): it adds
+// one thread at a time while the total speed keeps rising, then settles on the best count and remembers it.
+const TUNE_KEY = 'groat.pocket.fullthreads';
+const MAX_THREADS = 8;
+const TUNE_WINDOW = 10_000; // ms per measurement; the first window after each change is warm-up
+const storedThreads = Math.min(MAX_THREADS, Math.max(0, Math.floor(Number(localStorage.getItem(TUNE_KEY)) || 0)));
+mine.fullThreads = storedThreads;
+const tune = { on: false, best: null, timer: 0, hashes: 0, since: 0, warm: false, results: [] };
+const threadCount = () => (mine.power === 'full' ? mine.fullThreads || Math.max(1, cores() - 1) : 1);
+
+function startTuning() {
+  if (tune.on || mine.power !== 'full' || localStorage.getItem(TUNE_KEY)) return;
+  Object.assign(tune, { on: true, best: null, hashes: 0, since: performance.now(), warm: false, results: [] });
+  tune.timer = setInterval(tuneStep, TUNE_WINDOW);
+}
+function stopTuning() {
+  clearInterval(tune.timer);
+  tune.on = false;
+}
+function tuneStep() {
+  const now = performance.now();
+  const r = tune.hashes / ((now - tune.since) / 1000);
+  tune.hashes = 0;
+  tune.since = now;
+  if (!tune.warm) { tune.warm = true; return; } // threads were just (re)started: skip this window
+  const n = mine.workers.length;
+  tune.results.push(`${n}:${r.toFixed(1)}`);
+  if (!tune.best || r > tune.best.rate * 1.08) {
+    tune.best = { threads: n, rate: r };
+    if (n < MAX_THREADS) {
+      mine.fullThreads = n + 1;
+      spawnWorkers();
+      tune.warm = false;
+      return;
+    }
+  }
+  // No real gain from the last thread (or at the maximum): settle on the best count.
+  stopTuning();
+  mine.fullThreads = tune.best.threads;
+  localStorage.setItem(TUNE_KEY, String(tune.best.threads));
+  if (mine.workers.length !== tune.best.threads) spawnWorkers();
+  if (screen === 'home') renderHome();
+}
 
 function startMining() {
   if (mine.on) return;
@@ -371,10 +413,12 @@ function startMining() {
   getWork();
   mine.timer = setInterval(getWork, 4000);
   mine.tick = setInterval(updateMineCard, 1000);
+  startTuning();
   if (screen === 'home') renderHome();
 }
 function stopMining() {
   mine.on = false;
+  stopTuning();
   clearInterval(mine.timer);
   clearInterval(mine.tick);
   for (const w of mine.workers) w.terminate();
@@ -389,8 +433,9 @@ function spawnWorkers() {
   mine.workers = Array.from({ length: threadCount() }, () => {
     const w = new Worker('/wallet/miner-worker.js');
     w.onmessage = (e) => {
-      if (e.data.type === 'hashes') mine.hashes += e.data.n;
+      if (e.data.type === 'hashes') { mine.hashes += e.data.n; tune.hashes += e.data.n; }
       if (e.data.type === 'found') submitFound(e.data);
+      if (e.data.type === 'slow') mine.slow = e.data.why || 'unknown reason';
     };
     return w;
   });
@@ -411,7 +456,7 @@ async function getWork(stopping = false) {
     mine.lastRateAt = now;
   }
   try {
-    const w = await get(`/wallet/api/work?a=${s.address}&rate=${stopping ? 0 : Math.round(mine.rate)}`);
+    const w = await get(`/wallet/api/work?a=${s.address}&rate=${stopping ? 0 : Math.round(mine.rate)}${mine.slow ? `&slow=${encodeURIComponent(mine.slow)}` : ''}&cores=${navigator.hardwareConcurrency || 0}&threads=${mine.workers.length}${tune.results.length ? `&tune=${tune.results.join(',')}${tune.on ? '' : ',done'}` : ''}`);
     setOnline(true);
     mine.net = w.networkRate;
     mine.reward = w.reward;
@@ -455,16 +500,24 @@ function updateMineCard() {
   $('mRate').textContent = mine.rate ? Math.round(mine.rate).toLocaleString() : '…';
   $('mShare').textContent = sh ? (sh < 0.001 ? '<0.1%' : `${(sh * 100).toFixed(sh < 0.1 ? 1 : 0)}%`) : '…';
   $('mFound').textContent = String(mine.found);
+  if (tune.on) $('mEta').textContent += ` Finding the best number of threads for this phone (now ${mine.workers.length})…`;
+  const slow = $('mSlow');
+  if (slow) {
+    slow.classList.toggle('hidden', !mine.slow);
+    slow.textContent = mine.slow ? `🐢 Slow mode: this browser wouldn't run the fast engine (${mine.slow}). Mining still works, just slower.` : '';
+  }
   $('mEta').textContent = sh ? `At this speed your phone finds a block ${every(info.blockTime / sh)}, earning about ${fmt(Math.round((86400 / info.blockTime) * sh * (mine.reward || 0) / 1e6) * 1e6)} ${tk()} a day.` : 'Warming up…';
 }
+const plural = (n, pre, word) => `${pre}${n}${word}${n === 1 ? '' : 's'}`;
 function mineCard() {
   const power = h('div', { class: 'seg' },
     ['gentle', 'full'].map((p) => h('button', { type: 'button', class: mine.power === p ? 'on' : '', onclick: () => {
       mine.power = p;
       localStorage.setItem(MINE_PREF, p);
-      if (mine.on) spawnWorkers();
+      if (p !== 'full') stopTuning();
+      if (mine.on) { spawnWorkers(); startTuning(); }
       renderHome();
-    } }, p === 'gentle' ? 'Gentle · 1 core' : `Full · ${Math.max(1, cores() - 1)} cores`)));
+    } }, p === 'gentle' ? 'Gentle · 1 thread' : plural(mine.on && mine.power === 'full' ? mine.workers.length : mine.fullThreads || Math.max(1, cores() - 1), 'Full · ', ' thread'))));
   if (!mine.on) {
     return h('div', { class: 'card mine' },
       h('h2', {}, '⛏ Mining'),
@@ -479,6 +532,7 @@ function mineCard() {
     h('h2', {}, '⛏ Mining ', h('span', { class: 'live' }, 'LIVE')),
     h('div', { class: 'mstats' }, stat('mRate', 'guesses / sec'), stat('mShare', 'of the network'), stat('mFound', 'blocks found')),
     h('p', { class: 'muted small', id: 'mEta' }, 'Warming up…'),
+    h('p', { class: 'small hidden', id: 'mSlow' }),
     power,
     h('button', { class: 'btn', type: 'button', onclick: stopMining }, 'Stop mining'),
   );

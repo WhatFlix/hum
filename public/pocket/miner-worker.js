@@ -46,8 +46,8 @@ async function makeHasher() {
       x.Hash_Calculate(0, M);
       return hPrime(view.slice(0, 1024), TAG);
     };
-  } catch {
-    postMessage({ type: 'slow' });
+  } catch (e) {
+    postMessage({ type: 'slow', why: String(e?.message ?? e).slice(0, 160) });
     return (pwd) => self.groatArgon2d(pwd, SALT, M, 1, TAG);
   }
 }

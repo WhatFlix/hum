@@ -101,6 +101,10 @@ export class Pocket {
   onBlockFound: () => void = () => {};
   /** The current work per phone address, reused until the tip changes. */
   private work = new Map<string, { tip: string; created: number; t: MiningTemplate }>();
+  /** When we last logged that a phone is mining without the fast engine (once per 10 min per address). */
+  private slowLogged = new Map<string, number>();
+  /** The last thread report logged per phone address. */
+  private threadsLogged = new Map<string, string>();
 
   constructor(chain: Chain, names: NameIndex, perks: PerkIndex) {
     this.perks = perks;
@@ -172,6 +176,19 @@ export class Pocket {
         const rate = Number(url.searchParams.get('rate') ?? 0);
         if (Number.isFinite(rate) && rate > 0 && rate < 50_000) { // no phone comes near 50k; caps fake reports
           this.chain.reportMiner(`phone-${a.slice(-12)}`, { device: 'Phone · pocket wallet', hashrate: rate, address: a });
+        }
+        const slow = (url.searchParams.get('slow') ?? '').replace(/[^\x20-\x7e]/g, '').slice(0, 160);
+        if (slow && Date.now() - (this.slowLogged.get(a) ?? 0) > 10 * 60_000) {
+          this.slowLogged.set(a, Date.now());
+          console.log(`Phone ...${a.slice(-6)} is mining in slow mode (no fast engine): ${slow}`);
+        }
+        // Thread report (cores the browser claims, threads running, Full-mode tuning results): logged on change.
+        const threads = `${url.searchParams.get('threads') ?? '?'} threads, browser says ${url.searchParams.get('cores') ?? '?'} cores${
+          url.searchParams.get('tune') ? `, tuning ${url.searchParams.get('tune')}` : ''}`.replace(/[^\w ,.:?]/g, '').slice(0, 200);
+        if (rate > 0 && this.threadsLogged.get(a) !== threads) {
+          this.threadsLogged.set(a, threads);
+          if (this.threadsLogged.size > 200) this.threadsLogged.delete(this.threadsLogged.keys().next().value!);
+          console.log(`Phone ...${a.slice(-6)} mining: ${threads} (${Math.round(rate)} H/s)`);
         }
         const tip = chain.tip.hash;
         let w = this.work.get(a);
