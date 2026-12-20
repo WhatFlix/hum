@@ -87,7 +87,8 @@ your phone, and the miner picks it up within a second. Lower power means fewer p
 - Phones are the remote control and wallet; the PC does the mining. Phones pause background web apps, and mining
   would drain the battery and heat the phone.
 
-Other commands: `npm run selftest` (checks the miner's hashes, then benchmarks),
+Other commands: `npm test` (the automated checks of Groat's rules: payments, forks, power cuts, phone mining),
+`npm run selftest` (checks the miner's hashes, then benchmarks),
 `npm run mine -- --threads N`, `npm run mine -- --address groat...` (pay rewards elsewhere).
 
 
@@ -305,7 +306,9 @@ difficulty, reorgs), [src/p2p.ts](src/p2p.ts) (networking), [src/netguard.ts](sr
 
 Groat is built to survive the power going off at any moment:
 
-- Blocks are forced onto the disk as each one is saved. If a power cut leaves the last one half-written,
+- Blocks are forced onto the disk as each one is saved. The chain file is read in pieces, so it can grow
+  far beyond what fits in memory as text, and a switch to a competing branch trims the file back instead of
+  rewriting all of it. If a power cut leaves the last one half-written,
   the node keeps every good block on its next start, saves the damaged file next to it
   (`blocks.jsonl.damaged-...`) and downloads or mines the rest again.
 - The wallet, settings, peers and phone password are saved in one step (a new copy is written and forced
@@ -323,8 +326,9 @@ Groat is built to survive the power going off at any moment:
 - **`Groat Data/wallet.json` holds your private keys and recovery phrase unencrypted** (quantum-safe doesn't help if someone copies the file). Anyone with a copy can spend the coins, so never send that folder to anyone.
 - The wallet/web UI port (7777) only listens on 127.0.0.1 and refuses requests from other websites, so only you
   can use the wallet. The P2P port (7778) is open to your network but only serves public chain data.
-- The internet protections above make Groat much harder to knock over, but it **hasn't had an independent security
-  review**. Don't let anyone put serious money into it until it has. A large miner can still outmine everyone
+- The internet protections above make Groat much harder to knock over. Its code has had an automated security
+  review (the issues it found are fixed and covered by `npm test`), but **no professional security audit**.
+  Don't let anyone put serious money into it until it has. A large miner can still outmine everyone
   (a "51% attack"); that's true of every proof-of-work coin until it has many miners.
 - Traffic between nodes isn't encrypted. It only carries public chain data, and every block and payment is
   signed and checked, so a snooper can't change anything, only see what's public anyway.

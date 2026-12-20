@@ -1,5 +1,5 @@
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
-import { appendDurable, writeFileAtomic } from './safefile.ts';
+import { closeSync, copyFileSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync } from 'node:fs';
+import { appendDurable } from './safefile.ts';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,6 +28,7 @@ export const START_BITS = targetToBits(MAX_TARGET / BigInt(START_DIFFICULTY));
 const isU32 = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
 const isHash = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
 const now = () => Math.floor(Date.now() / 1000);
+export const FUTURE_BLOCK = 'timestamp too far in the future';
 
 export function blockReward(height: number): number {
   const halvings = Math.floor(height / HALVING_INTERVAL);
@@ -122,6 +123,8 @@ export class Chain {
   private readonly blocksFile: string;
   /** Transactions whose signature already checked out. Signature checks dominate validation cost. */
   private readonly verified = new WeakSet<Tx>();
+  /** Byte offset in blocks.jsonl just after block h's line (genesis isn't in the file, so [0] = 0). */
+  private readonly fileEnd: number[] = [];
 
   constructor(dataDir: string) {
     mkdirSync(dataDir, { recursive: true });
@@ -143,31 +146,66 @@ export class Chain {
 
   private load() {
     if (!existsSync(this.blocksFile)) return;
-    const text = readFileSync(this.blocksFile, 'utf8');
-    // A power cut can save a whole block but not the newline after it; the next block would then be glued
-    // onto the same line and both would be lost at the following start. Add the missing newline now.
-    if (text.length && !text.endsWith('\n')) appendDurable(this.blocksFile, '\n');
-    const lines = text.split('\n');
     let problem = '';
     let badLine = 0;
-    for (const [i, line] of lines.entries()) {
-      if (line === '') continue;
+    let line = 0;
+    const take = (bytes: Buffer, end: number): boolean => {
+      line++;
+      const text = bytes.toString('utf8');
+      if (text === '' || text === '\r') return true;
       // A power cut while a block was being saved leaves a cut-off line or a run of zero bytes.
-      if (!line.replace(/\u0000+/g, '').trim()) { problem = 'blank (zero bytes)'; badLine = i + 1; break; }
+      if (!text.replace(/\u0000+/g, '').trim()) { problem = 'blank (zero bytes)'; badLine = line; return false; }
       let block: Block;
-      try { block = JSON.parse(line); } catch { problem = 'cut off or garbled'; badLine = i + 1; break; }
+      try { block = JSON.parse(text); } catch { problem = 'cut off or garbled'; badLine = line; return false; }
       // Replaying re-checks every link, difficulty, balance and signature. Proof of work was checked
       // when this node accepted the block, so it is skipped here to keep start-up fast.
       const err = this.addBlock(block, { persist: false, checkClock: false, checkPow: false });
-      if (err) { problem = err; badLine = i + 1; break; }
+      if (err) { problem = err; badLine = line; return false; }
+      this.fileEnd[this.height] = end;
+      return true;
+    };
+    // Read in pieces: the whole file can be far bigger than the largest string Node can hold.
+    const fd = openSync(this.blocksFile, 'r');
+    let carry = Buffer.alloc(0);
+    let pos = 0;
+    let ok = true;
+    try {
+      const chunk = Buffer.alloc(4 * 1024 * 1024);
+      for (let n; ok && (n = readSync(fd, chunk, 0, chunk.length, pos)) > 0; pos += n) {
+        let buf = carry.length ? Buffer.concat([carry, chunk.subarray(0, n)]) : chunk.subarray(0, n);
+        const base = pos + n - buf.length;
+        let start = 0;
+        for (let nl; ok && (nl = buf.indexOf(10, start)) !== -1; start = nl + 1) ok = take(buf.subarray(start, nl), base + nl + 1);
+        carry = Buffer.from(buf.subarray(start));
+      }
+    } finally {
+      closeSync(fd);
+    }
+    // A power cut can save a whole block but not the newline after it; the next block would then be glued
+    // onto the same line and both would be lost at the following start. Add the missing newline now.
+    if (ok && carry.length) {
+      appendDurable(this.blocksFile, '\n');
+      ok = take(carry, pos + 1);
     }
     if (problem) {
       // Keep every block before the damage and carry on: the rest is downloaded again from other
       // nodes, or mined again. The damaged file is kept next to it, untouched, just in case.
       const kept = `${this.blocksFile}.damaged-${new Date().toISOString().replace(/[:.]/g, '-')}`;
       copyFileSync(this.blocksFile, kept);
-      this.rewriteFile();
+      this.truncateFile(this.fileEnd[this.height]);
       console.log(`Chain file was damaged at line ${badLine} (${problem}), probably by a power cut. Kept blocks up to #${this.height}; the damaged file is saved as ${kept}`);
+    }
+  }
+
+  /** Cuts blocks.jsonl back to `bytes` long (dropping blocks after a fork point) and waits until that is on the disk. */
+  private truncateFile(bytes: number) {
+    if (!existsSync(this.blocksFile)) return;
+    const fd = openSync(this.blocksFile, 'r+');
+    try {
+      ftruncateSync(fd, bytes);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
     }
   }
 
@@ -239,7 +277,7 @@ export class Chain {
     const hash = hashHeader(header);
     if (opts.checkPow !== false && !meetsTarget(powHash(header), header.bits)) return 'proof of work does not meet the target';
     if (header.time <= this.medianTimePast()) return 'timestamp too early';
-    if (opts.checkClock && header.time > now() + MAX_FUTURE_DRIFT) return 'timestamp too far in the future';
+    if (opts.checkClock && header.time > now() + MAX_FUTURE_DRIFT) return FUTURE_BLOCK;
 
     const txs: Tx[] = raw.txs.map(normalizeTx);
     if (txs.length < 1 || txs.length > MAX_TXS_PER_BLOCK) return 'bad transaction count';
@@ -289,7 +327,13 @@ export class Chain {
         this.addressIndex.get(a)!.push({ height: block.height, index });
       }
     });
-    if (persist) appendDurable(this.blocksFile, JSON.stringify(block) + '\n');
+    if (persist) {
+      const line = JSON.stringify(block) + '\n';
+      this.fileEnd.push((this.fileEnd.at(-1) ?? 0) + Buffer.byteLength(line));
+      appendDurable(this.blocksFile, line);
+    } else {
+      this.fileEnd.push(this.fileEnd.at(-1) ?? 0); // load() fills in the real offset
+    }
     this.pruneMempool();
   }
 
@@ -305,6 +349,7 @@ export class Chain {
     const block = this.blocks.pop()!;
     const undo = this.undo.pop()!;
     this.work.pop();
+    this.fileEnd.pop();
     this.heightOf.delete(block.hash);
     for (const [address, previous] of undo) {
       if (previous) this.accounts.set(address, previous);
@@ -329,7 +374,7 @@ export class Chain {
    * invalid, our original chain is put back exactly as it was.
    */
   /** `powChecked`: the caller already verified every block's proof of work (p2p sync does, in parallel). */
-  tryReorg(blocks: any[], powChecked = false): { error?: string; invalid?: boolean; disconnected?: number; restored?: Tx[] } {
+  tryReorg(blocks: any[], powChecked = false): { error?: string; invalid?: boolean; later?: boolean; disconnected?: number; restored?: Tx[] } {
     if (!Array.isArray(blocks) || blocks.length === 0) return { error: 'no blocks' };
     const fork = this.heightOf.get(blocks[0]?.header?.prevHash);
     if (fork === undefined) return { error: 'branch does not attach to our chain' };
@@ -344,26 +389,31 @@ export class Chain {
     // Pending payments are pruned as blocks come and go; keep them so they can be put back afterwards.
     const pending = [...this.mempool.values()];
     const old: Block[] = [];
+    const cut = this.fileEnd[fork];
     while (this.height > fork) old.unshift(this.disconnectTip());
+    // If the power goes now, we restart at the fork point and download the rest again.
+    if (old.length > 0) this.truncateFile(cut);
     for (const [i, b] of blocks.entries()) {
       let err: string | null;
       try {
-        err = this.addBlock(b, { persist: old.length === 0, checkClock: true, checkPow: !powChecked });
+        err = this.addBlock(b, { persist: true, checkClock: true, checkPow: !powChecked });
       } catch (e: any) {
         // A crafted block must never leave us half-switched: treat a crash like any invalid block.
         err = `malformed block (${e?.message ?? e})`;
       }
       if (err) {
         while (this.height > fork) this.disconnectTip();
-        for (const o of old) this.addBlock(o, { persist: false, checkClock: false, checkPow: false });
-        if (old.length === 0 && i > 0) this.rewriteFile();
+        if (old.length > 0 || i > 0) this.truncateFile(cut);
+        for (const o of old) this.addBlock(o, { persist: true, checkClock: false, checkPow: false });
         this.refill(pending);
+        // A block dated a little ahead of our clock isn't proof of a bad peer: our clock may be slow,
+        // or the block will simply be fine in a minute. Only real rule breaks count as invalid.
+        if (err === FUTURE_BLOCK) return { error: `block ${fork + 1 + i}: ${err}`, later: true };
         return { error: `block ${fork + 1 + i}: ${err}`, invalid: true };
       }
     }
     const restored: Tx[] = [];
     if (old.length > 0) {
-      this.rewriteFile();
       // Payments from the abandoned branch go back to the mempool to be mined again.
       for (const o of old) for (const tx of o.txs.slice(1)) {
         if (!this.txIndex.has(txId(tx)) && 'txid' in this.submitTx(tx, true)) restored.push(tx);
@@ -376,10 +426,6 @@ export class Chain {
   /** Puts payments back into the mempool (in their original order); ones that no longer apply are dropped. */
   private refill(txs: Tx[]) {
     for (const tx of txs) if (!this.mempool.has(txId(tx))) this.submitTx(tx, true);
-  }
-
-  private rewriteFile() {
-    writeFileAtomic(this.blocksFile, this.blocks.slice(1).map((b) => JSON.stringify(b) + '\n').join(''));
   }
 
   /** Hashes at heights tip, tip-1 … tip-9, then exponentially further back, then genesis. */
@@ -430,7 +476,19 @@ export class Chain {
     if (tx.from === COINBASE) return { error: 'cannot submit a coinbase transaction' };
     const id = txId(tx);
     if (this.mempool.has(id) || this.txIndex.has(id)) return { error: 'transaction already known' };
-    if (this.mempool.size >= MAX_MEMPOOL) return { error: 'mempool is full' };
+    // When the pool is full, a payment paying a higher fee bumps the cheapest one that nothing else depends
+    // on (its sender's last pending payment). Otherwise junk could fill the pool and block real payments.
+    let bump: string | null = null;
+    if (this.mempool.size >= MAX_MEMPOOL) {
+      bump = restoring ? null : this.cheapestEvictable(tx.from);
+      if (!bump || !(typeof tx.fee === 'number' && tx.fee > this.mempool.get(bump)!.fee)) return { error: 'mempool is full' };
+    }
+    // Signature first: it is the cheap way to turn away junk before walking the whole pool.
+    if (!this.verified.has(tx)) {
+      const err = checkTx(tx);
+      if (err) return { error: err };
+      this.verified.add(tx);
+    }
     if (!restoring) {
       // Spam guards: free payments cost an attacker nothing, and each pending payment slows every later check.
       if (typeof tx.fee === 'number' && tx.fee < MIN_RELAY_FEE) return { error: `fee too low (the minimum is ${MIN_RELAY_FEE / 1e8} ${TICKER})` };
@@ -443,8 +501,18 @@ export class Chain {
     for (const pending of this.mempool.values()) this.applyTx(pending, overlay);
     const err = this.applyTx(tx, overlay);
     if (err) return { error: err };
+    if (bump) this.mempool.delete(bump);
     this.mempool.set(id, tx);
     return { txid: id };
+  }
+
+  /** The lowest-fee pending payment that is its sender's last (so removing it strands nothing), not from `except`. */
+  private cheapestEvictable(except: string): string | null {
+    const last = new Map<string, [string, Tx]>();
+    for (const e of this.mempool) last.set(e[1].from, e);
+    let best: [string, Tx] | null = null;
+    for (const [from, e] of last) if (from !== except && (!best || e[1].fee < best[1].fee)) best = e;
+    return best ? best[0] : null;
   }
 
   /** Next nonce to use for `address`, counting its transactions already waiting in the mempool. */
@@ -462,12 +530,26 @@ export class Chain {
     const overlay: Overlay = new Map();
     const included: Tx[] = [];
     let fees = 0;
+    // Each sender's payments must go in nonce order, so pick the best-paying next payment among senders.
+    const queues = new Map<string, Tx[]>();
     for (const tx of this.mempool.values()) {
-      if (included.length >= MAX_TXS_PER_BLOCK - 1) break;
-      if (!this.applyTx(tx, overlay)) {
-        included.push(tx);
-        fees += tx.fee;
+      const q = queues.get(tx.from);
+      if (q) q.push(tx);
+      else queues.set(tx.from, [tx]);
+    }
+    const heads = [...queues.values()].map((q) => ({ q, i: 0 }));
+    while (included.length < MAX_TXS_PER_BLOCK - 1 && heads.length) {
+      let best = 0;
+      for (let k = 1; k < heads.length; k++) if (heads[k].q[heads[k].i].fee > heads[best].q[heads[best].i].fee) best = k;
+      const h = heads[best];
+      const tx = h.q[h.i];
+      if (this.applyTx(tx, overlay)) {
+        heads.splice(best, 1); // can't apply: the rest of this sender's payments can't either
+        continue;
       }
+      included.push(tx);
+      fees += tx.fee;
+      if (++h.i >= h.q.length) heads.splice(best, 1);
     }
     const reward = blockReward(height) + fees;
     const coinbase: Tx = { from: COINBASE, to: minerAddress, amount: reward, fee: 0, nonce: height, memo: '', sig: '' };
@@ -485,7 +567,7 @@ export class Chain {
     const pool = forPhone ? this.phoneTemplates : this.templates;
     pool.set(id, { block: { height, hash: '', header, txs }, created: Date.now() });
     for (const [tid, t] of pool) {
-      if (Date.now() - t.created > 10 * 60_000 || pool.size > (forPhone ? 200 : 100)) pool.delete(tid);
+      if (Date.now() - t.created > 10 * 60_000 || pool.size > (forPhone ? 1000 : 100)) pool.delete(tid);
       else break;
     }
     return {
@@ -510,7 +592,12 @@ export class Chain {
   }
 
   reportMiner(id: string, report: Omit<MinerReport, 'updated'>) {
+    this.minerReports.delete(id); // re-insert so the map stays oldest-first
     this.minerReports.set(id, { ...report, updated: Date.now() });
+    for (const [k, r] of this.minerReports) {
+      if (Date.now() - r.updated < 15_000 && this.minerReports.size <= 2000) break;
+      this.minerReports.delete(k);
+    }
   }
 
   activeMiners(): MinerReport[] {

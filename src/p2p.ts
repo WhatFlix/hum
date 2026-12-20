@@ -29,10 +29,10 @@ import { existsSync } from 'node:fs';
 import { readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
-import { CHAIN_ID, MAX_PEERS, MAX_TARGET } from './config.ts';
+import { CHAIN_ID, MAX_PEERS, MAX_TARGET, MAX_TXS_PER_BLOCK } from './config.ts';
 import { Chain } from './chain.ts';
-import { bitsToTarget, meetsTarget, powHashAsync, type Block } from './block.ts';
-import { txId, type Tx } from './tx.ts';
+import { bitsToTarget, meetsTarget, powHashAsync, workForBits, type Block } from './block.ts';
+import { normalizeTx, txId, type Tx } from './tx.ts';
 import { BanList, cleanIp, dialable, isLoopback, isPrivateIp, isPublicIp, RateLimiter, senderKey, splitHostPort, subnetKey } from './netguard.ts';
 
 export interface PeerState {
@@ -58,7 +58,10 @@ interface Options {
 
 const PEER_RE = /^(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
 const SYNC_BATCH = 500;
-const MAX_SYNC_BLOCKS = 5_000; // per sync round; the next tick carries on
+const MAX_SYNC_BLOCKS = 5_000; // per sync round when simply catching up; the next tick carries on
+/** A competing branch is downloaded until it outweighs ours, up to these limits (so a long split still heals). */
+const MAX_BRANCH_BLOCKS = 100_000;
+const MAX_SYNC_BYTES = 256_000_000;
 const PER_SUBNET = 2;
 const SYNC_DEADLINE = 5 * 60_000; // a sync round that takes longer than this is abandoned
 const PER_IP_CONNECTIONS = 8;
@@ -416,31 +419,52 @@ export class P2P {
       const blocks: any[] = [];
       let prevHash = this.chain.blocks[fork].hash;
       const deadline = Date.now() + SYNC_DEADLINE;
-      for (let from = fork + 1; from <= st.height && blocks.length < MAX_SYNC_BLOCKS; ) {
+      let branchWork = this.chain.work[fork];
+      let bytes = 0;
+      let from = fork + 1;
+      const heavier = () => branchWork > this.chain.totalWork;
+      // Catching up: stop at MAX_SYNC_BLOCKS and carry on next round. A competing branch must be compared
+      // whole, so keep going until it outweighs ours, within hard limits on blocks and memory.
+      while (from <= st.height && (blocks.length < MAX_SYNC_BLOCKS || !heavier()) && blocks.length < MAX_BRANCH_BLOCKS && bytes < MAX_SYNC_BYTES) {
         if (Date.now() > deadline) {
           // A peer dripping a block at a time would otherwise hold up syncing from everyone else.
-          this.punishPeer(p, 20, 'sent its chain too slowly');
+          // (A very long competing branch can honestly take longer: give up on it without blame.)
+          if (blocks.length < MAX_SYNC_BLOCKS) this.punishPeer(p, 20, 'sent its chain too slowly');
+          else this.markFailure(p);
           return;
         }
-        const batch = await this.request(p.address, `/p2p/blocks?from=${from}&limit=${SYNC_BATCH}`);
-        if (!Array.isArray(batch) || batch.length === 0) break;
-        const problem = await checkBatch(batch, prevHash);
-        if (problem) {
-          this.punishPeer(p, 100, `sent an invalid block while syncing (${problem})`);
+        const raw = await this.request(p.address, `/p2p/blocks?from=${from}&limit=${SYNC_BATCH}`);
+        if (!Array.isArray(raw) || raw.length === 0) break;
+        const checked = await checkBatch(raw.slice(0, SYNC_BATCH), prevHash);
+        if ('problem' in checked) {
+          this.punishPeer(p, 100, `sent an invalid block while syncing (${checked.problem})`);
           return;
         }
-        blocks.push(...batch);
-        prevHash = Chain.hashOf(batch.at(-1))!;
-        from += batch.length;
+        for (const b of checked.blocks) {
+          blocks.push(b);
+          branchWork += workForBits(b.header.bits);
+        }
+        bytes += checked.bytes;
+        prevHash = Chain.hashOf(blocks.at(-1))!;
+        from += checked.blocks.length;
       }
       if (blocks.length === 0) {
         this.punishPeer(p, 20, 'claimed a longer chain but sent no blocks');
         return;
       }
       const before = this.chain.height;
+      if (!heavier()) {
+        if (from > st.height) this.punishPeer(p, 20, 'claimed more work than it delivered');
+        else {
+          this.log(`${p.address} has a competing branch too long to compare in one go (${blocks.length} blocks); not switching`);
+          this.markFailure(p);
+        }
+        return;
+      }
       const r = this.chain.tryReorg(blocks, true);
       if (r.error) {
         if (r.invalid) this.punishPeer(p, 100, r.error);
+        else if (r.later) this.markFailure(p); // dated ahead of our clock: try again shortly, no blame
         else if (/more work/.test(r.error)) this.punishPeer(p, 20, 'claimed more work than it delivered');
         return;
       }
@@ -604,18 +628,30 @@ export class P2P {
 }
 
 /** Links each block to the one before and checks its proof of work (in parallel). Returns a problem or null. */
-async function checkBatch(batch: any[], prevHash: string): Promise<string | null> {
-  for (const b of batch) {
-    const hash = Chain.hashOf(b);
-    if (!hash) return 'malformed block';
-    if (b.header.prevHash !== prevHash) return 'blocks out of order';
+/**
+ * Checks a batch of synced blocks: each links to the last, carries a real difficulty, and meets its proof of
+ * work. Returns copies holding only the fields a block has (so a peer can't pad blocks with junk that fills
+ * our memory while the rest downloads), and roughly how many bytes they hold.
+ */
+export async function checkBatch(batch: any[], prevHash: string): Promise<{ blocks: Block[]; bytes: number } | { problem: string }> {
+  const blocks: Block[] = [];
+  let bytes = 0;
+  for (const raw of batch) {
+    const hash = Chain.hashOf(raw);
+    if (!hash) return { problem: 'malformed block' };
+    if (raw.header.prevHash !== prevHash) return { problem: 'blocks out of order' };
     // Without this, "difficulty" bits above the easiest allowed target make every hash pass for free.
-    if (bitsToTarget(b.header.bits) > MAX_TARGET) return 'difficulty below the minimum';
+    if (bitsToTarget(raw.header.bits) > MAX_TARGET) return { problem: 'difficulty below the minimum' };
+    if (!Array.isArray(raw.txs) || raw.txs.length < 1 || raw.txs.length > MAX_TXS_PER_BLOCK) return { problem: 'bad transaction count' };
+    const { version, merkleRoot, time, bits, nonce } = raw.header;
+    const txs = raw.txs.map(normalizeTx);
+    for (const t of txs) bytes += 120 + (t.from?.length ?? 0) + (t.to?.length ?? 0) + (t.memo?.length ?? 0) + (t.sig?.length ?? 0);
+    blocks.push({ height: 0, hash, header: { version, prevHash, merkleRoot, time, bits, nonce }, txs });
     prevHash = hash;
   }
-  const pow = await Promise.all(batch.map((b) => powHashAsync(b.header)));
-  for (const [i, h] of pow.entries()) if (!meetsTarget(h.toString('hex'), batch[i].header.bits)) return 'proof of work does not meet the target';
-  return null;
+  const pow = await Promise.all(blocks.map((b) => powHashAsync(b.header)));
+  for (const [i, h] of pow.entries()) if (!meetsTarget(h.toString('hex'), blocks[i].header.bits)) return { problem: 'proof of work does not meet the target' };
+  return { blocks, bytes };
 }
 
 function reply(res: ServerResponse, status: number, body: unknown, close = false) {

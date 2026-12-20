@@ -23,6 +23,7 @@ import QRCode from 'qrcode';
 import type { Chain, MiningTemplate } from './chain.ts';
 import { ADDRESS_PREFIX, CHAIN_ID, COIN, COIN_NAME, MAX_MEMO_LENGTH, MIN_RELAY_FEE, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { addressFromPublicKey, isValidAddress } from './crypto.ts';
+import { senderKey } from './netguard.ts';
 import type { NameIndex } from './social.ts';
 import type { Perk, PerkIndex } from './perks.ts';
 import { COINBASE, txId, type Tx } from './tx.ts';
@@ -105,6 +106,8 @@ export class Pocket {
   private slowLogged = new Map<string, number>();
   /** The last thread report logged per phone address. */
   private threadsLogged = new Map<string, string>();
+  /** Wallets mining from each connection lately (address -> last seen), so one sender can't churn everyone's work. */
+  private walletsByIp = new Map<string, Map<string, number>>();
 
   constructor(chain: Chain, names: NameIndex, perks: PerkIndex) {
     this.perks = perks;
@@ -120,7 +123,7 @@ export class Pocket {
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'GET only' }), true;
     try {
       if (p === '/wallet') return redirect(res, '/wallet/'), true;
-      if (p.startsWith('/wallet/api/')) return send(res, 200, this.api(p.slice('/wallet/api/'.length), url)), true;
+      if (p.startsWith('/wallet/api/')) return send(res, 200, this.api(p.slice('/wallet/api/'.length), url, req.socket.remoteAddress ?? '')), true;
       if (p.startsWith('/wallet/lib/')) {
         this.libs ??= loadLibs();
         const file = this.libs.get(p.slice('/wallet/lib/'.length));
@@ -138,7 +141,24 @@ export class Pocket {
     }
   }
 
-  private api(route: string, url: URL): unknown {
+  /**
+   * A household shares one internet address, so a few phones mining from one connection is normal. Dozens of
+   * fresh wallets from one connection is someone trying to push real phones' work out of memory.
+   */
+  private limitWallets(ip: string, address: string) {
+    const key = senderKey(ip);
+    const now = Date.now();
+    let seen = this.walletsByIp.get(key);
+    if (!seen) {
+      if (this.walletsByIp.size >= 10_000) this.walletsByIp.delete(this.walletsByIp.keys().next().value!);
+      this.walletsByIp.set(key, (seen = new Map()));
+    }
+    for (const [a, t] of seen) if (now - t > 10 * 60_000) seen.delete(a);
+    if (!seen.has(address) && seen.size >= MAX_WALLETS_PER_IP) throw new ApiError(429, 'too many different wallets mining from this connection; try again in a few minutes');
+    seen.set(address, now);
+  }
+
+  private api(route: string, url: URL, ip: string): unknown {
     const chain = this.chain;
     switch (route) {
       case 'info':
@@ -173,6 +193,7 @@ export class Pocket {
         // Mining work for a phone. Also its hash rate, so the network's miner list counts it.
         const a = url.searchParams.get('a') ?? '';
         if (!isValidAddress(a)) throw new ApiError(400, 'not a valid address');
+        this.limitWallets(ip, a);
         const rate = Number(url.searchParams.get('rate') ?? 0);
         if (Number.isFinite(rate) && rate > 0 && rate < 50_000) { // no phone comes near 50k; caps fake reports
           this.chain.reportMiner(`phone-${a.slice(-12)}`, { device: 'Phone · pocket wallet', hashrate: rate, address: a });
@@ -180,6 +201,7 @@ export class Pocket {
         const slow = (url.searchParams.get('slow') ?? '').replace(/[^\x20-\x7e]/g, '').slice(0, 160);
         if (slow && Date.now() - (this.slowLogged.get(a) ?? 0) > 10 * 60_000) {
           this.slowLogged.set(a, Date.now());
+          if (this.slowLogged.size > 200) this.slowLogged.delete(this.slowLogged.keys().next().value!);
           console.log(`Phone ...${a.slice(-6)} is mining in slow mode (no fast engine): ${slow}`);
         }
         // Thread report (cores the browser claims, threads running, Full-mode tuning results): logged on change.
@@ -197,7 +219,7 @@ export class Pocket {
           if ('error' in t) throw new ApiError(400, t.error);
           w = { tip, created: Date.now(), t };
           this.work.set(a, w);
-          if (this.work.size > 200) this.work.delete(this.work.keys().next().value!);
+          if (this.work.size > 1000) this.work.delete(this.work.keys().next().value!);
         }
         const name = this.names.nameOf(a)?.name ?? null;
         const miners = chain.activeMiners();
@@ -262,6 +284,7 @@ class ApiError extends Error {
   }
 }
 
+const MAX_WALLETS_PER_IP = 16;
 const qrCache = new Map<string, string>();
 function qrSvg(text: string): string {
   let svg = qrCache.get(text);

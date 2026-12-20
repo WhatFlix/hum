@@ -83,8 +83,15 @@ export function addressFromHash(hash32: Buffer): string {
   return ADDRESS_PREFIX + Buffer.concat([hash32, checksum]).toString('hex');
 }
 
+const addressCache = new Map<string, string>();
 export function addressFromPublicKey(pub: string): string {
-  return addressFromHash(sha256(Buffer.from(pub, 'base64')));
+  let a = addressCache.get(pub);
+  if (a === undefined) {
+    a = addressFromHash(sha256(Buffer.from(pub, 'base64')));
+    if (addressCache.size >= 50_000) addressCache.clear();
+    addressCache.set(pub, a);
+  }
+  return a;
 }
 
 const ADDRESS_RE = new RegExp(`^${ADDRESS_PREFIX}[0-9a-f]{72}$`);

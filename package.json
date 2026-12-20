@@ -1,6 +1,6 @@
 {
   "name": "groat",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "description": "Groat: a community cryptocurrency with post-quantum signatures, memory-hard home mining, a wallet app and block explorer",
   "type": "module",
   "private": true,
@@ -9,6 +9,7 @@
   },
   "scripts": {
     "start": "node --no-warnings src/server.ts",
+    "test": "node --no-warnings --test \"test/*.test.ts\"",
     "mine": "node --no-warnings src/miner.ts",
     "selftest": "node --no-warnings src/miner.ts --selftest",
     "up": "node --no-warnings src/daemon.ts up",
