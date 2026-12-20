@@ -1,0 +1,181 @@
+# Hum (HUM)
+
+A small proof-of-work cryptocurrency that friends run on their own computers: quantum-safe signatures
+(ML-DSA-65), fair memory-hard CPU mining (Argon2d), 5-second blocks, and a wallet app for your PC and phone.
+
+> **Hum is an experiment between friends.** It isn't for sale, it may never be worth anything, and it
+> hasn't had an independent security review. Don't put anything into it you can't afford to lose.
+
+## Download
+
+**[Download Hum.zip](https://github.com/WhatFlix/hum/releases/latest/download/Hum.zip)** (about 1 MB; Windows, Mac and Linux)
+
+1. Install Node.js 24.7 or newer from [nodejs.org](https://nodejs.org).
+2. Unzip it, then double-click **Start Hum** (`.bat` on Windows, `.command` on Mac and Linux).
+   Your dashboard opens in the browser and your own wallet is created.
+3. To join the network, paste the address of a friend's node in **Network → Link another PC**.
+
+## Run it from source
+
+Needs Node.js 24.7 or newer (for built-in Argon2). In the project folder:
+
+```powershell
+npm install
+npm start            # terminal 1: the node + web UI at http://127.0.0.1:7777
+npm run mine         # terminal 2: the miner
+```
+
+### Run it in the background
+
+```powershell
+npm run up                 # node + miner in the background, no windows; restarted automatically if they crash
+npm run status             # what's running, block height, hashrate
+npm run down               # stop everything
+npm run autostart -- on    # also start in the background every time you log in to Windows (off: -- off)
+```
+
+Logs go to `data/logs/`. **Mining power** (Pause, 25 %, 50 %, 75 %, Max) is set from the dashboard, on the PC or
+your phone, and the miner picks it up within a second. Lower power means fewer processor threads mine (cooler, quieter).
+
+### Install it as an app
+
+- **PC:** open http://127.0.0.1:7777 in Edge or Chrome and click **⤓ Install app** (or the install icon in the
+  address bar). It gets its own window, Start-menu entry and icon, and opens even while the node is stopped.
+- **Phone** (same Wi-Fi): open the phone address, sign in, then Android Chrome menu ⋮ → **Add to Home screen**, or
+  iPhone Safari Share → **Add to Home Screen**. It opens full-screen like an app.
+- Phones are the remote control and wallet; the PC does the mining. Phones pause background web apps, and mining
+  would drain the battery and heat the phone.
+
+Other commands: `npm run selftest` (checks the miner's hashes, then benchmarks),
+`npm run mine -- --threads N`, `npm run mine -- --address hum...` (pay rewards elsewhere).
+
+
+
+## @names, levels and achievements
+
+- **@names:** claim one on the **Me** tab (3-15 letters, numbers or _, plus an emoji avatar). A claim is a 1 HUM
+  payment to the burn address with the memo `@name 🦊`, so names live on the chain: first claim wins, every node
+  agrees, and people can pay `@name` instead of a 75-character address. Claiming again changes your avatar.
+  The coins are burned (nobody can spend them), so nobody can grab every name for free. See [src/social.ts](src/social.ts).
+- **Levels and XP:** 10 XP per block mined, 25 per payment sent, 100 per achievement.
+- **Achievements:** 13 to unlock (first block, 10 in a row, night owl, whale, ...). Unlocks pop up with confetti.
+- **Style:** five colour themes and optional sounds, including a soft "mining hum", on the Me tab. These are saved
+  per device.
+
+## Fair mining (memory-hard proof of work)
+
+Hum is mined on the **processor**, not the graphics card. Each guess runs **Argon2d** (the memory-hard
+password hash) over the block header with **2 MiB** of memory, read in a random, data-dependent order.
+2 MiB fits in an ordinary CPU's cache, so everyday PCs and laptops mine at full speed, while the chips
+that dominate other coins lose most of their edge:
+
+- **SHA-256 ASICs** (Bitcoin mining machines) can't run it at all.
+- **GPUs and AI accelerators** can, but their many small cores fight over memory, so their usual
+  1000x advantage shrinks to roughly what their extra memory bandwidth buys.
+
+No coin is fully "AI-proof": anyone with more money can still buy more computers. What memory-hard mining
+does is make hashing power cost about the same per dollar for everyone, instead of rewarding specialized farms.
+
+- Mining speed is limited by cache and memory, not core count: the miner uses one thread per physical
+  core by default (`npm run mine -- --threads N` to change it). **Mining power** on the dashboard sets
+  how many of those threads work. The miner runs at low priority, so the PC stays responsive.
+- Difficulty 1 = 256 guesses. On a Ryzen 5 1600 the miner does about 550-650 guesses/s.
+- `npm run selftest` checks the miner's hashes against the node's and measures your speed.
+- The node checks every block's Argon2d proof when it arrives (about 2 ms each). Blocks it already
+  accepted are not re-hashed when it restarts, so start-up stays quick.
+
+## How it works
+
+| Piece | Details |
+|---|---|
+| Proof of work | SHA-256 over an 80-byte header. Hash must be ≤ the target. |
+| Block time | 5 s target, difficulty retargets every 20 blocks (max 4× per step). |
+| Supply | 2 HUM per block, halving every 5,250,000 blocks (~10 months) → 21,000,000 HUM max from mining, plus the balances carried over from v1. 1 HUM = 10⁸ units. |
+| Keys | **Post-quantum:** ML-DSA-65 signatures (NIST FIPS 204). Any other key type is rejected. Address = `hum` + full 32-byte SHA-256 of the key + 4-byte checksum (typos are rejected). A payment is ~7 KB, so blocks hold up to 500. |
+| Genesis | `genesis.json` defines the first block, including balances carried over from the v1 chain. It's part of the rules: every node needs the identical file. |
+| Transactions | Account model: from-key, to-address, amount, fee, nonce (stops replays), memo, signature. |
+| Miner | JS computes the SHA-256 midstate of the first 64 header bytes; a generated, fully unrolled WGSL compute shader finishes the hash for ~2²⁸ nonces per dispatch. When the 2³² nonce space runs out it rolls the timestamp. |
+| Storage | `data/blocks.jsonl` (every block, re-verified on startup), `data/wallet.json` (keys), `data/peers.json`. |
+| Network | Nodes talk JSON over HTTP on port 7778. New blocks and transactions are relayed to every peer; peers share their peer lists; every 5 s each node checks its peers and downloads any chain with more total work. |
+| Forks | When two miners find blocks at once, the branch with the most cumulative work wins. The losing node undoes its blocks (balances restored exactly), switches over, and puts their payments back in the mempool to be mined again. |
+
+
+## Open Hum on your phone
+
+1. On the PC dashboard, click **📱 Phone** (top bar) or **Network → Show QR code**.
+2. With the phone on the **same Wi-Fi**, point its camera at the code and tap the link. It's signed in.
+3. Add it to the home screen for an app icon: iPhone Safari **Share → Add to Home Screen**, Android Chrome **⋮ → Add to Home screen**.
+
+Each code works once and expires after 10 minutes, and codes can only be made on the PC itself.
+No camera? Open the address shown under the code and enter the phone password (in `data/phone-password.txt`).
+Deleting that file and restarting signs every phone out. The phone connection isn't encrypted, so only use it on Wi-Fi you trust.
+
+## Connect a second PC
+
+1. Copy this folder to the other PC (without `data/`, but **with** `genesis.json`), then `npm install`.
+2. On the first PC, `npm start` prints a line like `Other PCs can connect to: 192.168.1.20:7778`.
+3. On the second PC: `npm start -- --peers 192.168.1.20:7778`, or paste that address into the
+   **Network** card in the web UI. It downloads and verifies the whole chain, then stays in sync.
+4. Run `npm run mine` on either or both. They compete for blocks like a real network.
+
+The first time the node listens on your network, Windows Firewall asks whether to allow `node.exe`.
+Allow it on **Private networks** only. Node options: `--p2p-port 0` turns networking off;
+`--p2p-host 127.0.0.1` keeps it on this PC only; `--port` / `--p2p-port` / `--data` let you run
+several nodes on one PC.
+
+## Share Hum with a friend
+
+Network tab → **📦 Make a Hum package for a friend** (or `npm run share`) writes **Hum-for-friends.zip** (about 1 MB) to your Desktop.
+Your friend installs Node.js 24+, unzips it and double-clicks **Start Hum** (`.bat` on Windows, `.command` on Mac/Linux); `START HERE.txt` walks them through it.
+
+- It holds the code and its libraries, so there's no `npm install`, plus your node's internet address in `seeds.json` when you're open to the internet.
+- It never holds keys, wallets, chain data, settings or the phone password: [src/share.ts](src/share.ts) refuses to write the zip if anything like that slips in. Each friend gets a brand-new wallet.
+- Your IPv6 address can change (e.g. when a Starlink dish restarts). Make a fresh package, or send the new address from the card, which they paste in Network → Link another PC.
+
+## Open Hum to the internet (friends anywhere)
+
+Off by default. In the dashboard: **Network → 🌍 Internet → Open to the internet**.
+
+- Only the network port **7778** is opened. The wallet (7777) only listens on this PC, and the phone
+  dashboard (7779) refuses anything that doesn't come from your home network, even if a port is opened by mistake.
+- The switch asks your router to forward 7778 using **UPnP**, as a 2-hour lease the node renews while
+  it runs. If the node stops, the router closes the port by itself; switching it off closes it at once.
+- **If your router doesn't do UPnP** (many have it switched off), the card shows how to forward
+  TCP port 7778 to this PC by hand in the router's settings. Forward only that one port.
+- **If your provider uses CGNAT** (a shared public IPv4 address, e.g. **Starlink**), IPv4 port forwarding can't work.
+  Hum then uses your own **IPv6** address instead: the node listens on IPv4 and IPv6, and the card's invite shows
+  `[your IPv6]:7778`. Friends need IPv6 too. Without it, they open 7778 on their router and you connect out to them.
+- **"Home only" really is home only:** with the switch off, connections from outside your home network are refused.
+- Once a peer outside your home confirms it can reach you, the card turns green and shows an
+  **invite** for friends: `npm start -- --peers <your public IP>:7778`. A node name like
+  `friend.example.com:7778` works too (handy with a dynamic-DNS name if your IP changes).
+- **Seed nodes:** put addresses of nodes that stay online in [seeds.json](seeds.json) (e.g.
+  `["203.0.113.5:7778"]`). Every node you hand the folder to dials them first, then learns more peers from them.
+
+What protects a node that strangers can reach ([src/p2p.ts](src/p2p.ts), [src/netguard.ts](src/netguard.ts)):
+
+- Per-IP rate limits, at most 128 connections, request size caps, and half-sent requests dropped after 10 s.
+- Misbehaviour points per IP: an invalid block or a forged signature gets that IP banned for 24 hours.
+- Requests for another chain (`x-hum-chain` header) are refused straight away.
+- Addresses learned from other nodes are only used if they're public IPs on ports ≥ 1024, so nobody can
+  aim your node at your router or other devices at home. Home addresses are only shared with home peers.
+- At most 2 learned peers from the same network block, and dead peers are dropped, so one attacker can't fill every slot.
+- Syncing checks every block's proof of work in batches of 500 before downloading more.
+
+Source: [src/config.ts](src/config.ts) (all consensus parameters), [src/chain.ts](src/chain.ts) (validation, mempool,
+difficulty, reorgs), [src/p2p.ts](src/p2p.ts) (networking), [src/netguard.ts](src/netguard.ts) (internet protection), [src/upnp.ts](src/upnp.ts) (router port), [src/miner.ts](src/miner.ts) (CPU miner),
+[src/server.ts](src/server.ts) (HTTP API), [src/daemon.ts](src/daemon.ts) (background runner), [public/index.html](public/index.html) (UI),
+[public/sw.js](public/sw.js) (offline app shell), [src/icons.ts](src/icons.ts) (draws the app icons: `npm run icons`).
+
+## Things to know
+
+- **`data/wallet.json` holds your private keys unencrypted** (quantum-safe doesn't help if someone copies the file). Back it up; anyone with a copy can spend the coins.
+- The wallet/web UI port (7777) only listens on 127.0.0.1 and refuses requests from other websites, so only you
+  can use the wallet. The P2P port (7778) is open to your network but only serves public chain data.
+- The internet protections above make Hum much harder to knock over, but it **hasn't had an independent security
+  review**. Don't let anyone put serious money into it until it has. A large miner can still outmine everyone
+  (a "51% attack"); that's true of every proof-of-work coin until it has many miners.
+- Traffic between nodes isn't encrypted. It only carries public chain data, and every block and payment is
+  signed and checked, so a snooper can't change anything, only see what's public anyway.
+- Changing anything in `src/config.ts` or `genesis.json` invalidates existing blocks. Delete `data/blocks.jsonl` to start over (keep `wallet.json`).
+- Mining keeps several processor cores busy (at low priority); use the dashboard's mining power to turn it down.

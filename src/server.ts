@@ -1,0 +1,646 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { parseArgs } from 'node:util';
+import { ADDRESS_PREFIX, COIN, POW, COIN_NAME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { blockReward, Chain } from './chain.ts';
+import { normalizePeer, P2P } from './p2p.ts';
+import { difficultyForBits, targetHex, type Block } from './block.ts';
+import { addressFromPublicKey, BURN_ADDRESS, isValidAddress, SIGNATURE_BYTES, SIGNATURE_SCHEME } from './crypto.ts';
+import { COINBASE, formatCoins, parseCoins, signTx, txId, type Tx } from './tx.ts';
+import { Wallet } from './wallet.ts';
+import QRCode from 'qrcode';
+import { claimMemo, isAvatar, NAME_PRICE, NAME_RE, NameIndex, profile } from './social.ts';
+import { cleanIp, isLoopback, isPrivateIp } from './netguard.ts';
+import { PortMapper } from './upnp.ts';
+import { makeSharePackage } from './share.ts';
+import { execFile } from 'node:child_process';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const { values: args } = parseArgs({
+  options: {
+    port: { type: 'string', default: String(DEFAULT_PORT) },
+    data: { type: 'string', default: join(root, 'data') },
+    'p2p-port': { type: 'string', default: String(DEFAULT_P2P_PORT) }, // 0 = no networking
+    'p2p-host': { type: 'string', default: '::' }, // all addresses, IPv4 and IPv6
+    peers: { type: 'string', default: '' }, // comma-separated host:port list to connect to
+    'phone-port': { type: 'string', default: '7779' }, // password-protected dashboard for phones on your Wi-Fi; 0 = off
+  },
+});
+const port = Number(args.port);
+
+console.log(`Loading ${COIN_NAME} chain from ${args.data} ...`);
+const chain = new Chain(args.data!);
+const wallet = new Wallet(join(args.data!, 'wallet.json'));
+const names = new NameIndex(chain);
+let profileCache: { key: string; value: unknown } | null = null;
+
+/** "@name" or an address -> address. */
+function resolveRecipient(to: unknown): string {
+  const t = String(to ?? '').trim();
+  if (t.startsWith('@')) {
+    const n = names.lookup(t);
+    if (!n) throw new HttpError(400, `nobody has claimed ${t.toLowerCase()} yet`);
+    return n.address;
+  }
+  if (!isValidAddress(t)) throw new HttpError(400, 'recipient address is invalid (check for typos)');
+  return t;
+}
+
+function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string) {
+  const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
+  const r = chain.submitTx(tx);
+  if ('error' in r) throw new HttpError(400, r.error);
+  p2p.broadcastTx(tx);
+  return r.txid;
+}
+if (wallet.keys.length === 0) wallet.create('Mining rewards');
+console.log(`Chain height ${chain.height}, tip ${chain.tip.hash.slice(0, 16)}...`);
+
+// Seed nodes: well-known nodes a new node dials first (seeds.json next to package.json).
+// Anyone who runs a node that stays online can be a seed: add "their.ip.or.name:7778" there.
+function loadSeeds(): string[] {
+  try {
+    const list = JSON.parse(readFileSync(join(root, 'seeds.json'), 'utf8'));
+    return Array.isArray(list) ? list.filter((x) => typeof x === 'string' && normalizePeer(x)) : [];
+  } catch {
+    return [];
+  }
+}
+const p2p = new P2P(chain, {
+  host: args['p2p-host']!,
+  port: Number(args['p2p-port']),
+  dataDir: args.data!,
+  seeds: [...loadSeeds(), ...args.peers!.split(',').filter(Boolean)],
+});
+p2p.start();
+
+// Settings changed from the dashboard (kept in data/settings.json).
+const settingsFile = join(args.data!, 'settings.json');
+const settings = {
+  miningPower: 100, // % of the time the miner works: 0 = paused
+  openToInternet: false, // ask the router (UPnP) to forward the P2P port so internet peers can connect
+};
+try {
+  Object.assign(settings, JSON.parse(readFileSync(settingsFile, 'utf8')));
+} catch { /* first run: defaults */ }
+
+// Router port forwarding: only ever the P2P port, only while switched on.
+const mapper = new PortMapper(Number(args['p2p-port']));
+p2p.allowInternet = settings.openToInternet;
+if (settings.openToInternet && p2p.enabled) void mapper.open();
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
+  process.on(sig, () => {
+    const done = () => process.exit(0);
+    if (mapper.status.state === 'open') void mapper.close().finally(done);
+    else done();
+    setTimeout(done, 3000).unref();
+  });
+}
+
+// Hashrate samples for the dashboard charts: one every 5 s, last hour kept.
+const history: { t: number; miner: number; network: number; height: number }[] = [];
+setInterval(() => {
+  history.push({
+    t: Date.now(),
+    miner: chain.activeMiners().reduce((s, m) => s + m.hashrate, 0),
+    network: chain.networkHashrate(),
+    height: chain.height,
+  });
+  if (history.length > 720) history.shift();
+}, 5_000);
+
+// ---- view helpers --------------------------------------------------------------
+
+function txView(tx: Tx, location?: { height: number; index: number }) {
+  return {
+    txid: txId(tx),
+    from: tx.from === COINBASE ? COINBASE : addressFromPublicKey(tx.from),
+    to: tx.to,
+    amount: tx.amount,
+    fee: tx.fee,
+    nonce: tx.nonce,
+    memo: tx.memo,
+    signature: tx.from === COINBASE ? null : { scheme: SIGNATURE_SCHEME, bytes: SIGNATURE_BYTES },
+    height: location?.height ?? null,
+    confirmations: location ? chain.height - location.height + 1 : 0,
+    time: location ? chain.blocks[location.height].header.time : null,
+  };
+}
+
+function blockSummary(b: Block) {
+  return {
+    height: b.height,
+    hash: b.hash,
+    time: b.header.time,
+    txCount: b.txs.length,
+    miner: b.txs[0].to,
+    reward: b.txs[0].amount,
+    difficulty: difficultyForBits(b.header.bits),
+  };
+}
+
+function blockDetail(b: Block) {
+  return {
+    ...blockSummary(b),
+    header: { ...b.header, target: targetHex(b.header.bits) },
+    confirmations: chain.height - b.height + 1,
+    txs: b.txs.map((tx, index) => txView(tx, { height: b.height, index })),
+  };
+}
+
+/** Latest 100 txs for an address. With skipRewards, block rewards are left out (they arrive every few seconds). */
+function addressView(address: string, skipRewards = false) {
+  const acct = chain.accounts.get(address) ?? { balance: 0, nonce: 0 };
+  const locs = chain.addressIndex.get(address) ?? [];
+  const history = [];
+  for (let i = locs.length - 1; i >= 0 && history.length < 100; i--) {
+    const loc = locs[i];
+    const tx = chain.blocks[loc.height].txs[loc.index];
+    if (skipRewards && loc.index === 0 && loc.height > 0) continue;
+    history.push(txView(tx, loc));
+  }
+  const pending = [...chain.mempool.values()]
+    .filter((tx) => tx.to === address || addressFromPublicKey(tx.from) === address)
+    .map((tx) => txView(tx));
+  return { address, balance: acct.balance, nonce: acct.nonce, mine: !!wallet.get(address), pending, history };
+}
+
+function findBlock(id: string): Block | undefined {
+  if (/^\d+$/.test(id)) return chain.blocks[Number(id)];
+  return chain.blocks.find((b) => b.hash === id);
+}
+
+// ---- routes --------------------------------------------------------------------
+
+type Handler = (body: any, url: URL) => unknown;
+const routes: Record<string, Handler> = {
+  'GET /api/info': () => {
+    const miners = chain.activeMiners();
+    return {
+      coin: COIN_NAME,
+      ticker: TICKER,
+      unit: COIN,
+      height: chain.height,
+      tipHash: chain.tip.hash,
+      tipTime: chain.tip.header.time,
+      difficulty: difficultyForBits(chain.expectedBits(chain.height + 1)),
+      nextReward: blockReward(chain.height + 1),
+      halvingInterval: HALVING_INTERVAL,
+      supply: chain.supply,
+      mempool: chain.mempool.size,
+      targetBlockTime: TARGET_BLOCK_TIME,
+      averageBlockTime: chain.averageBlockTime(),
+      networkHashrate: chain.networkHashrate(),
+      miners,
+      maxMemo: MAX_MEMO_LENGTH,
+      signatureScheme: SIGNATURE_SCHEME,
+      proofOfWork: `${POW.algorithm} · ${POW.memoryKiB / 1024} MiB per guess`,
+      addressPrefix: ADDRESS_PREFIX,
+      miningPower: settings.miningPower,
+      peers: p2p.list().filter((p) => p.connected).length,
+      p2pEnabled: p2p.enabled,
+      p2pAddresses: p2p.publicAddresses(),
+    };
+  },
+  'GET /api/history': () => history,
+  'GET /api/settings': () => settings,
+  'POST /api/settings': (body) => {
+    if (body?.miningPower !== undefined) {
+      const p = Number(body.miningPower);
+      if (![0, 25, 50, 75, 100].includes(p)) throw new HttpError(400, 'mining power must be 0, 25, 50, 75 or 100');
+      settings.miningPower = p;
+      console.log(p ? `Mining power set to ${p}%` : 'Mining paused');
+    }
+    writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+    return settings;
+  },
+  'GET /api/network': () => ({
+    p2pEnabled: p2p.enabled,
+    port: p2p.port,
+    homeAddresses: p2p.publicAddresses(),
+    ipv6: p2p.ipv6Addresses(),
+    openToInternet: settings.openToInternet,
+    router: mapper.status,
+    publicIp: mapper.status.externalIp && !mapper.status.cgnat ? mapper.status.externalIp : p2p.publicIp,
+    reach: p2p.reach,
+    bans: p2p.bans.list().length,
+  }),
+  'POST /api/network/internet': async (body) => {
+    if (!p2p.enabled) throw new HttpError(400, 'networking is off (node started with --p2p-port 0)');
+    settings.openToInternet = body?.on === true;
+    p2p.allowInternet = settings.openToInternet;
+    writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+    console.log(settings.openToInternet ? 'Opening to the internet (router port forward)...' : 'Closing to the internet');
+    const router = settings.openToInternet ? await mapper.open() : await mapper.close();
+    if (settings.openToInternet) setTimeout(() => void p2p.checkReach(), 3000);
+    return { openToInternet: settings.openToInternet, router };
+  },
+  'POST /api/network/check': async () => ({ reach: await p2p.checkReach(), publicIp: p2p.publicIp }),
+  'GET /api/peers': () => p2p.list(),
+  'POST /api/peers': (body) => {
+    const address = normalizePeer(body?.address);
+    if (!address) throw new HttpError(400, 'enter a peer as host:port, e.g. 192.168.1.20:7778');
+    if (!p2p.enabled) throw new HttpError(400, 'networking is off (node started with --p2p-port 0)');
+    if (!p2p.addPeer(address, { source: 'manual' })) throw new HttpError(400, "can't add that address (peer list full, or it isn't a usable address)");
+    return { address };
+  },
+  'POST /api/peers/remove': (body) => {
+    p2p.removePeer(String(body?.address ?? ''));
+    return { ok: true };
+  },
+  'GET /api/blocks': (_b, url) => {
+    const limit = Math.min(100, Number(url.searchParams.get('limit') ?? 20));
+    const from = Math.min(chain.height, Number(url.searchParams.get('from') ?? chain.height));
+    const out = [];
+    for (let h = from; h >= 0 && out.length < limit; h--) out.push(blockSummary(chain.blocks[h]));
+    return out;
+  },
+  'GET /api/mempool': () => [...chain.mempool.values()].map((tx) => txView(tx)),
+  'POST /api/tx': (body) => {
+    const r = chain.submitTx(body);
+    if ('error' in r) throw new HttpError(400, r.error);
+    p2p.broadcastTx(chain.mempool.get(r.txid)!);
+    return r;
+  },
+
+  // Built-in wallet
+  'GET /api/wallet': () =>
+    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
+  'GET /api/wallet/stats': () => {
+    const day = chain.minedSince(new Set(wallet.keys.map((k) => k.address)), Math.floor(Date.now() / 1000) - 86_400);
+    return { mined24h: day.blocks, earned24h: day.earned };
+  },
+  'POST /api/wallet/new': (body) => {
+    const k = wallet.create(String(body?.label ?? ''));
+    return { label: k.label, address: k.address };
+  },
+  'POST /api/wallet/send': (body) => {
+    const key = wallet.get(body?.from);
+    if (!key) throw new HttpError(400, 'that sending address is not in this wallet');
+    const to = resolveRecipient(body?.to);
+    const amount = parseCoins(body?.amount);
+    const fee = parseCoins(body?.fee ?? '0');
+    if (amount === null || amount <= 0) throw new HttpError(400, 'enter an amount like 1.5');
+    if (fee === null) throw new HttpError(400, 'enter a fee like 0.0001');
+    const txid = sendFrom(key, to, amount, fee, String(body?.memo ?? ''));
+    return { txid, amount: formatCoins(amount), fee: formatCoins(fee), to };
+  },
+
+  // @names, levels and achievements (see social.ts)
+  'GET /api/names': () => names.all().map(({ name, address, avatar }) => ({ name, address, avatar })),
+  'GET /api/profile': () => {
+    const addrs = wallet.keys.map((k) => k.address);
+    const balance = addrs.reduce((t, a) => t + (chain.accounts.get(a)?.balance ?? 0), 0);
+    const key = `${chain.tip.hash}|${chain.mempool.size}|${balance}`;
+    if (profileCache?.key !== key) profileCache = { key, value: profile(chain, names, addrs, balance) };
+    return profileCache.value;
+  },
+  'POST /api/names/claim': (body) => {
+    const name = String(body?.name ?? '').replace(/^@/, '').toLowerCase();
+    const avatar = String(body?.avatar ?? '🙂');
+    if (!NAME_RE.test(name)) throw new HttpError(400, 'names are 3-15 letters, numbers or _');
+    if (!isAvatar(avatar)) throw new HttpError(400, 'pick one emoji as your avatar');
+    const key = wallet.keys[0];
+    const owned = wallet.keys.map((k) => names.nameOf(k.address)).find(Boolean);
+    const taken = names.lookup(name);
+    if (taken && !wallet.get(taken.address)) throw new HttpError(400, `@${name} is taken, try another`);
+    // Claim from the address that already holds a name (to change avatar or name), else the main one.
+    const from = owned ? wallet.get(owned.address)! : key;
+    const txid = sendFrom(from, BURN_ADDRESS, NAME_PRICE, parseCoins('0.0001')!, claimMemo(name, avatar));
+    return { txid, name, avatar };
+  },
+
+  // Mining
+  'GET /api/mining/template': (_b, url) => {
+    const r = chain.createTemplate(url.searchParams.get('address') ?? '');
+    if ('error' in r) throw new HttpError(400, r.error);
+    return r;
+  },
+  'POST /api/mining/submit': (body) => {
+    const r = chain.submitWork(body?.id, body?.time, body?.nonce);
+    if ('error' in r) throw new HttpError(400, r.error);
+    console.log(`Block #${r.height} accepted  ${r.hash.slice(0, 24)}...`);
+    p2p.broadcastBlock(chain.tip);
+    return r;
+  },
+  'POST /api/mining/report': (body) => {
+    const id = String(body?.id ?? '').slice(0, 64);
+    const hashrate = Number(body?.hashrate);
+    if (!id || !Number.isFinite(hashrate)) throw new HttpError(400, 'bad report');
+    chain.reportMiner(id, { device: String(body?.device ?? '').slice(0, 80), hashrate, address: String(body?.address ?? '') });
+    return { ok: true };
+  },
+};
+
+// Lookups with a path parameter
+function dynamicRoute(method: string, path: string, url: URL): unknown {
+  if (method !== 'GET') return undefined;
+  let m: RegExpExecArray | null;
+  if ((m = /^\/api\/block\/([0-9a-f]{64}|\d+)$/.exec(path))) {
+    const b = findBlock(m[1]);
+    if (!b) throw new HttpError(404, 'block not found');
+    return blockDetail(b);
+  }
+  if ((m = /^\/api\/tx\/([0-9a-f]{64})$/.exec(path))) {
+    const loc = chain.txIndex.get(m[1]);
+    if (loc) return txView(chain.blocks[loc.height].txs[loc.index], loc);
+    const pending = chain.mempool.get(m[1]);
+    if (pending) return txView(pending);
+    throw new HttpError(404, 'transaction not found');
+  }
+  if ((m = /^\/api\/address\/(\w+)$/.exec(path))) {
+    if (!isValidAddress(m[1])) throw new HttpError(400, 'invalid address');
+    return addressView(m[1], url.searchParams.get('skipRewards') === '1');
+  }
+  return undefined;
+}
+
+class HttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+// ---- friend package ---------------------------------------------------------------
+
+let lastShare = '';
+async function shareForFriend() {
+  await p2p.v6Ready;
+  let invite: string[] = [];
+  if (settings.openToInternet) {
+    const ip = mapper.status.state === 'open' && !mapper.status.cgnat ? mapper.status.externalIp : p2p.publicIp;
+    const v4 = ip && !ip.includes(':') ? `${ip}:${p2p.port}` : '';
+    invite = v4 ? [v4] : p2p.ipv6Addresses().slice(0, 1);
+  }
+  const r = makeSharePackage(invite);
+  lastShare = r.path;
+  console.log(`Friend package written to ${r.path}`);
+  return r;
+}
+
+// ---- server --------------------------------------------------------------------
+
+const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
+const indexHtml = () => readFileSync(join(root, 'public', 'index.html'));
+
+// ---- installable app (PWA) ---------------------------------------------------------
+// The manifest, icons and service worker are public (no wallet data), so a phone can add the
+// app to its home screen even from the sign-in page.
+
+const manifest = () => ({
+  id: '/',
+  name: COIN_NAME,
+  short_name: COIN_NAME,
+  description: `${COIN_NAME} (${TICKER}) wallet, miner and explorer`,
+  start_url: '/',
+  scope: '/',
+  display: 'standalone',
+  background_color: '#06070b',
+  theme_color: '#06070b',
+  icons: [
+    { src: '/icons/icon-192.png', sizes: '192x192', type: 'image/png' },
+    { src: '/icons/icon-512.png', sizes: '512x512', type: 'image/png' },
+    { src: '/icons/icon-maskable-512.png', sizes: '512x512', type: 'image/png', purpose: 'maskable' },
+  ],
+});
+
+/** Serves the app's public files. Returns false if `path` isn't one of them. */
+function serveStatic(path: string, res: ServerResponse): boolean {
+  if (path === '/manifest.webmanifest') {
+    res.writeHead(200, { 'content-type': 'application/manifest+json', 'cache-control': 'no-cache' });
+    res.end(JSON.stringify(manifest()));
+    return true;
+  }
+  if (path === '/sw.js') {
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+    res.end(readFileSync(join(root, 'public', 'sw.js')));
+    return true;
+  }
+  const icon = path === '/favicon.ico' ? 'favicon-32.png' : /^\/icons\/([a-z0-9-]+\.png)$/.exec(path)?.[1];
+  const file = icon && join(root, 'public', 'icons', icon);
+  if (file && existsSync(file)) {
+    res.writeHead(200, { 'content-type': 'image/png', 'cache-control': 'max-age=86400' });
+    res.end(readFileSync(file));
+    return true;
+  }
+  return false;
+}
+
+function send(res: ServerResponse, status: number, body: unknown) {
+  res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' });
+  res.end(JSON.stringify(body));
+}
+
+async function readBody(req: IncomingMessage): Promise<any> {
+  let size = 0;
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    size += chunk.length;
+    if (size > 1_000_000) throw new HttpError(413, 'body too large');
+    chunks.push(chunk);
+  }
+  const text = Buffer.concat(chunks).toString('utf8');
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new HttpError(400, 'invalid JSON');
+  }
+}
+
+// ---- phone access ---------------------------------------------------------------
+// A second listener on the home network serves the same dashboard to phones, behind a
+// password, because the wallet can spend coins. The password lives in data/phone-password.txt;
+// delete that file and restart to get a new one (this also signs out every phone).
+
+const phonePort = Number(args['phone-port']);
+const passwordFile = join(args.data!, 'phone-password.txt');
+
+function loadPhonePassword(): string {
+  if (existsSync(passwordFile)) {
+    const saved = readFileSync(passwordFile, 'utf8').trim();
+    if (saved.length >= 8) return saved;
+  }
+  const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'; // no look-alikes such as 1/l or 0/o
+  let p = '';
+  for (let i = 0; i < 12; i++) p += (i && i % 4 === 0 ? '-' : '') + alphabet[randomInt(alphabet.length)];
+  writeFileSync(passwordFile, p + '\n', { mode: 0o600 });
+  return p;
+}
+
+const phonePassword = phonePort ? loadPhonePassword() : '';
+const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
+// Stateless session: phones stay signed in across node restarts until the password changes.
+const sessionToken = createHmac('sha256', squash(phonePassword)).update('claudecoin-phone-session').digest('hex');
+const phoneHost = new RegExp(`^(\\d{1,3}(\\.\\d{1,3}){3}|localhost):${phonePort}$`);
+const failures = new Map<string, { count: number; until: number }>();
+
+function signedIn(req: IncomingMessage): boolean {
+  const m = /(?:^|;\s*)clc_session=([0-9a-f]{64})/.exec(req.headers.cookie ?? '');
+  return !!m && timingSafeEqual(Buffer.from(m[1]), Buffer.from(sessionToken));
+}
+
+function login(req: IncomingMessage, res: ServerResponse, body: any) {
+  const ip = req.socket.remoteAddress ?? '?';
+  const f = failures.get(ip) ?? { count: 0, until: 0 };
+  if (f.until > Date.now()) throw new HttpError(429, 'too many wrong passwords, try again in a few minutes');
+  const given = Buffer.from(squash(String(body?.password ?? '')));
+  const want = Buffer.from(squash(phonePassword));
+  if (given.length !== want.length || !timingSafeEqual(given, want)) {
+    f.count++;
+    if (f.count >= 5) Object.assign(f, { count: 0, until: Date.now() + 5 * 60_000 });
+    failures.set(ip, f);
+    throw new HttpError(401, 'wrong password');
+  }
+  failures.delete(ip);
+  res.writeHead(200, {
+    'content-type': 'application/json',
+    'set-cookie': `clc_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${60 * 60 * 24 * 90}`,
+  });
+  res.end('{"ok":true}');
+}
+
+// Scan-to-connect: the PC dashboard shows a QR code holding a one-time link. Opening it on a phone
+// (same Wi-Fi) signs that phone in, no password typing. Links work once and expire after 10 minutes,
+// and can only be made from this PC (the wallet port), never from a phone.
+const pairCodes = new Map<string, number>(); // code -> expiry time
+const PAIR_TTL = 10 * 60_000;
+
+async function pairLink() {
+  if (!phonePort) throw new HttpError(400, 'phone access is turned off (--phone-port 0)');
+  const ips = p2p.publicAddresses().map((a) => a.split(':')[0]);
+  if (!ips.length) throw new HttpError(400, "this PC isn't connected to a network, so a phone can't reach it");
+  for (const [c, exp] of pairCodes) if (exp < Date.now()) pairCodes.delete(c);
+  const code = randomBytes(16).toString('hex');
+  pairCodes.set(code, Date.now() + PAIR_TTL);
+  const url = `http://${ips[0]}:${phonePort}/pair?c=${code}`;
+  const svg = await QRCode.toString(url, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#06070b', light: '#ffffff' } });
+  return { url, svg, expiresIn: PAIR_TTL / 1000, password: phonePassword };
+}
+
+function pair(res: ServerResponse, code: string | null) {
+  const exp = code ? pairCodes.get(code) : undefined;
+  if (!code || !exp || exp < Date.now()) {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.end(loginPage('That QR code has expired or was already used. Make a new one on your PC, or enter the password.'));
+    return;
+  }
+  pairCodes.delete(code);
+  // A page (not a redirect) moves on to the app, so the browser treats the next load as same-site
+  // and sends the new SameSite=Strict cookie with it.
+  res.writeHead(200, {
+    'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+    'set-cookie': `clc_session=${sessionToken}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${60 * 60 * 24 * 90}`,
+  });
+  res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${COIN_NAME}</title>
+<body style="background:#06070b;color:#eee;font:16px system-ui;display:grid;place-items:center;min-height:90vh">Connected ✓ Opening ${COIN_NAME}…
+<script>location.replace('/')</script></body>`);
+}
+
+const loginPage = (notice = '') => `<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#06070b">
+<link rel="manifest" href="/manifest.webmanifest"><link rel="icon" href="/icons/favicon-32.png"><link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="apple-mobile-web-app-title" content="${COIN_NAME}">
+<title>${COIN_NAME}</title><style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:16px;box-sizing:border-box;color:#eeedf3;
+font:15px/1.5 "Segoe UI",system-ui,sans-serif;background:#06070b radial-gradient(600px 400px at 20% 0%,rgba(255,122,69,.18),transparent 60%)}
+form{box-sizing:border-box;width:100%;max-width:360px;padding:28px 24px;border-radius:20px;background:rgba(18,20,29,.85);border:1px solid rgba(255,255,255,.08)}
+h1{margin:0 0 4px;font-size:22px}p{margin:0 0 20px;color:#8d8c9c;font-size:14px}
+input{width:100%;box-sizing:border-box;padding:14px;border-radius:12px;border:1px solid rgba(255,255,255,.14);background:rgba(0,0,0,.3);
+color:#eeedf3;font:18px ui-monospace,Consolas,monospace;letter-spacing:1px}input:focus{outline:none;border-color:#ff7a45}
+button{width:100%;margin-top:14px;padding:14px;border:0;border-radius:12px;font:700 16px system-ui,sans-serif;color:#1a0b04;background:linear-gradient(135deg,#ff7a45,#ff9a5c)}
+#e{color:#fb7185;font-size:14px;min-height:21px;margin-top:10px}
+</style></head><body><form id="f"><h1><img src="/icons/icon-192.png" alt="" width="40" height="40" style="vertical-align:-11px;border-radius:10px;margin-right:8px">${COIN_NAME}</h1><p>${notice ? `<b style="color:#fbbf24">${notice}</b><br><br>` : ''}Scan the QR code on your PC (Network tab → Connect your phone), or enter your phone password.</p>
+<input id="p" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="xxxx-xxxx-xxxx" required autofocus>
+<button>Unlock</button><div id="e"></div></form><script>
+document.getElementById('f').onsubmit=async(e)=>{e.preventDefault();const r=await fetch('/login',{method:'POST',headers:{'content-type':'application/json'},
+body:JSON.stringify({password:document.getElementById('p').value})});if(r.ok)location.reload();else document.getElementById('e').textContent=(await r.json()).error;};
+</script></body></html>`;
+
+// ---- server --------------------------------------------------------------------
+
+async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean) {
+  try {
+    // The phone dashboard is for your home network only, even if a router port gets opened by mistake.
+    if (phone) {
+      const from = cleanIp(req.socket.remoteAddress ?? '');
+      if (!isPrivateIp(from) && !isLoopback(from)) {
+        req.socket.destroy();
+        return;
+      }
+    }
+    // The wallet can spend coins, so only accept requests meant for this node:
+    // a wrong Host header means DNS rebinding, a foreign Origin means another website.
+    const host = req.headers.host ?? '';
+    if (phone ? !phoneHost.test(host) : !allowedHosts.has(host)) throw new HttpError(403, 'forbidden host');
+    const origin = req.headers.origin;
+    if (origin && origin !== `http://${host}`) throw new HttpError(403, 'forbidden origin');
+
+    const url = new URL(req.url ?? '/', `http://${host}`);
+    const method = req.method ?? 'GET';
+    let body: any = {};
+    if (method === 'POST') {
+      // Requiring JSON forces a CORS preflight, which this server never approves.
+      if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw new HttpError(415, 'use application/json');
+      body = await readBody(req);
+    }
+    const page = method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html');
+    if (method === 'GET' && serveStatic(url.pathname, res)) return;
+
+    if (phone) {
+      if (method === 'POST' && url.pathname === '/login') return login(req, res, body);
+      if (method === 'GET' && url.pathname === '/pair') return pair(res, url.searchParams.get('c'));
+      if (!signedIn(req)) {
+        if (!page) throw new HttpError(401, 'sign in first');
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.end(loginPage());
+        return;
+      }
+      // Miners run on the PC itself; phones never need these.
+      if (url.pathname.startsWith('/api/mining/')) throw new HttpError(403, 'mining is only available on the PC');
+    }
+
+    if (page) {
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+      res.end(indexHtml());
+      return;
+    }
+    // Pairing codes are only ever made on the PC itself.
+    if (!phone && method === 'POST' && url.pathname === '/api/phone/pair') return send(res, 200, await pairLink());
+    // So is the friend package (it's written to this PC's Desktop).
+    if (!phone && method === 'POST' && url.pathname === '/api/share') return send(res, 200, await shareForFriend());
+    if (!phone && method === 'POST' && url.pathname === '/api/share/show') {
+      if (lastShare) execFile(process.platform === 'win32' ? 'explorer.exe' : 'open', process.platform === 'win32' ? [`/select,${lastShare}`] : ['-R', lastShare], () => {});
+      return send(res, 200, { ok: !!lastShare });
+    }
+    const handler = routes[`${method} ${url.pathname}`];
+    const result = await (handler ? handler(body, url) : dynamicRoute(method, url.pathname, url));
+    if (result === undefined) throw new HttpError(404, 'not found');
+    send(res, 200, result);
+  } catch (e) {
+    const status = e instanceof HttpError ? e.status : 500;
+    if (status === 500) console.error(e);
+    send(res, status, { error: e instanceof Error ? e.message : String(e) });
+  }
+}
+
+createServer((req, res) => handle(req, res, false)).listen(port, '127.0.0.1', () => {
+  console.log(`\n${COIN_NAME} node running:  http://127.0.0.1:${port}`);
+  console.log(`Mining rewards go to:   ${wallet.keys[0].address}`);
+  if (p2p.enabled) console.log(`Other PCs can connect to: ${p2p.publicAddresses().join(', ') || `this PC's IP, port ${args['p2p-port']}`}`);
+  console.log(`Start the miner in another terminal:  npm run mine\n`);
+});
+
+if (phonePort) {
+  createServer((req, res) => handle(req, res, true)).listen(phonePort, '0.0.0.0', () => {
+    const urls = p2p.publicAddresses().map((a) => `http://${a.split(':')[0]}:${phonePort}`);
+    console.log(`Phone dashboard (same Wi-Fi): ${urls.join('  ') || `http://<this PC's IP>:${phonePort}`}`);
+    console.log(`Phone password: ${phonePassword}   (stored in ${passwordFile})\n`);
+  });
+}

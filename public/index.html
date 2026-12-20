@@ -1,0 +1,1563 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#06070b">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icons/favicon-32.png">
+<link rel="apple-touch-icon" href="/icons/apple-touch-icon.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>Hum</title>
+<style>
+  :root {
+    --bg: #06070b; --panel: rgba(18, 20, 29, .72); --panel-solid: #12141d; --raise: rgba(255,255,255,.035);
+    --line: rgba(255,255,255,.07); --line2: rgba(255,255,255,.12);
+    --text: #eeedf3; --muted: #8d8c9c; --dim: #5b5a69;
+    --acc: 255,122,69; --sec: 62,230,212; --accent: #ff7a45; --accent2: #ffb38a; --cyan: #3ee6d4; --violet: #8f7dff; --good: #4ade80; --bad: #fb7185;
+    --mono: "JetBrains Mono", "Cascadia Code", "Cascadia Mono", Consolas, ui-monospace, monospace;
+    --sans: "Inter", "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif;
+    --r: 18px;
+  }
+  * { box-sizing: border-box; }
+  html { color-scheme: dark; }
+  body {
+    margin: 0; min-height: 100vh; color: var(--text); font: 14px/1.5 var(--sans); background: var(--bg);
+    background-image:
+      radial-gradient(1200px 600px at 12% -10%, rgba(var(--acc),.13), transparent 60%),
+      radial-gradient(900px 500px at 100% 0%, rgba(var(--sec),.08), transparent 60%),
+      radial-gradient(800px 600px at 50% 120%, rgba(143,125,255,.08), transparent 60%);
+    background-attachment: fixed;
+  }
+  body::before {
+    content: ""; position: fixed; inset: 0; pointer-events: none; z-index: 0;
+    background-image: linear-gradient(rgba(255,255,255,.025) 1px, transparent 1px), linear-gradient(90deg, rgba(255,255,255,.025) 1px, transparent 1px);
+    background-size: 44px 44px;
+    mask-image: radial-gradient(ellipse at 50% 0%, #000 30%, transparent 75%);
+  }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--muted); }
+  .num { font-variant-numeric: tabular-nums; }
+  a { color: var(--accent2); text-decoration: none; cursor: pointer; } a:hover { text-decoration: underline; }
+  button, input, select { font: inherit; color: var(--text); }
+
+  /* ---- top bar ---- */
+  header {
+    position: sticky; top: 0; z-index: 20; display: flex; align-items: center; gap: 22px; padding: 12px 28px;
+    background: rgba(6,7,11,.72); backdrop-filter: blur(18px) saturate(140%); border-bottom: 1px solid var(--line);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 750; font-size: 17px; letter-spacing: .2px; white-space: nowrap; }
+  .gem { width: 26px; height: 26px; position: relative; }
+  .gem i { position: absolute; inset: 3px; border-radius: 6px; transform: rotate(45deg); background: conic-gradient(from 0deg, var(--accent), var(--accent2), var(--violet), var(--accent)); animation: spin 8s linear infinite; box-shadow: 0 0 22px rgba(var(--acc),.55); }
+  .gem i::after { content: ""; position: absolute; inset: 5px; border-radius: 3px; background: var(--bg); }
+  @keyframes spin { to { transform: rotate(405deg); } }
+  .qs { font-size: 11px; font-weight: 700; letter-spacing: .6px; padding: 3px 9px; border-radius: 99px; color: var(--cyan);
+    background: rgba(var(--sec),.08); border: 1px solid rgba(var(--sec),.35); box-shadow: 0 0 18px -6px var(--cyan); white-space: nowrap; }
+  .qs.fair { color: var(--accent2); background: rgba(var(--acc),.08); border-color: rgba(var(--acc),.4); box-shadow: 0 0 18px -6px var(--accent); margin-left: 6px; }
+  .badges { display: inline-flex; flex-wrap: wrap; gap: 6px; margin-left: 4px; }
+  .badges .qs.fair { margin-left: 0; }
+  .brand small { color: var(--muted); font-weight: 500; font-size: 12px; padding: 2px 7px; border: 1px solid var(--line2); border-radius: 99px; }
+  nav { display: flex; gap: 4px; background: var(--raise); padding: 4px; border-radius: 12px; border: 1px solid var(--line); }
+  nav button { background: none; border: 0; padding: 7px 14px; border-radius: 9px; color: var(--muted); cursor: pointer; font-weight: 550; }
+  nav button:hover { color: var(--text); }
+  nav button.on { background: rgba(255,255,255,.08); color: var(--text); box-shadow: inset 0 1px 0 rgba(255,255,255,.06); }
+  .pill { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); padding: 6px 12px; border-radius: 99px; border: 1px solid var(--line); background: var(--raise); white-space: nowrap; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--bad); flex: none; }
+  .dot.on { background: var(--good); box-shadow: 0 0 0 3px rgba(74,222,128,.15), 0 0 10px var(--good); animation: breathe 2.4s ease-in-out infinite; }
+  @keyframes breathe { 50% { box-shadow: 0 0 0 6px rgba(74,222,128,0), 0 0 14px var(--good); } }
+  .search { margin-left: auto; position: relative; width: min(380px, 32vw); }
+  .search input { width: 100%; padding: 9px 12px 9px 34px; border-radius: 11px; border: 1px solid var(--line); background: var(--raise); }
+  .search svg { position: absolute; left: 11px; top: 50%; transform: translateY(-50%); opacity: .5; }
+  input:focus, select:focus { outline: none; border-color: rgba(var(--acc),.6); box-shadow: 0 0 0 3px rgba(var(--acc),.15); }
+
+  main { position: relative; z-index: 1; max-width: 1400px; margin: 0 auto; padding: 24px 28px 60px; }
+  .view { display: none; animation: fade .35s ease; }
+  .view.on { display: block; }
+  @keyframes fade { from { opacity: 0; transform: translateY(6px); } }
+  .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 18px; }
+  .c4 { grid-column: span 4; } .c5 { grid-column: span 5; } .c6 { grid-column: span 6; } .c7 { grid-column: span 7; } .c8 { grid-column: span 8; } .c12 { grid-column: span 12; }
+  @media (max-width: 1000px) { .grid > * { grid-column: span 12 !important; } header { flex-wrap: wrap; gap: 12px; } .search { width: 100%; order: 9; } }
+
+  .card {
+    position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 20px;
+    backdrop-filter: blur(14px); box-shadow: inset 0 1px 0 rgba(255,255,255,.04), 0 20px 50px -30px rgba(0,0,0,.8);
+  }
+  .card h2 { margin: 0 0 14px; font-size: 13px; font-weight: 650; letter-spacing: .9px; text-transform: uppercase; color: var(--muted); display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .card h2 .r { text-transform: none; letter-spacing: 0; font-weight: 500; font-size: 12px; }
+  .legend { display: flex; gap: 14px; font-size: 12px; text-transform: none; letter-spacing: 0; font-weight: 500; }
+  .legend i { display: inline-block; width: 10px; height: 3px; border-radius: 2px; margin-right: 6px; vertical-align: middle; }
+
+  /* ---- reactor ---- */
+  .reactor { min-height: 300px; overflow: hidden; padding: 26px 28px; display: flex; flex-direction: column; justify-content: space-between; }
+  .reactor canvas { position: absolute; inset: 0; width: 100%; height: 100%; border-radius: var(--r); }
+  .reactor > *:not(canvas) { position: relative; }
+  .reactor .label { display: flex; align-items: center; gap: 10px; font-size: 12px; font-weight: 650; letter-spacing: 1.4px; text-transform: uppercase; color: var(--accent2); }
+  .reactor .rate { font-size: clamp(44px, 6vw, 76px); font-weight: 800; letter-spacing: -2px; line-height: 1; margin: 14px 0 6px; background: linear-gradient(180deg, #fff 20%, var(--accent2)); -webkit-background-clip: text; background-clip: text; color: transparent; text-shadow: 0 0 40px rgba(var(--acc),.25); }
+  .reactor .rate small { font-size: .38em; letter-spacing: 0; margin-left: 6px; -webkit-text-fill-color: var(--accent2); }
+  .reactor .dev { color: var(--muted); font-size: 13px; }
+  [hidden] { display: none !important; }
+  .power { display: inline-flex; gap: 2px; margin-top: 14px; padding: 3px; border-radius: 11px; background: rgba(0,0,0,.35); border: 1px solid var(--line2); }
+  .power button { border: 0; background: none; color: var(--muted); font-size: 12px; font-weight: 650; padding: 6px 10px; border-radius: 8px; cursor: pointer; }
+  .power button:hover { color: var(--text); }
+  .power button.on { background: rgba(var(--acc),.2); color: var(--accent2); }
+  .power button[data-power="0"].on { background: rgba(255,255,255,.12); color: var(--text); }
+  header { padding-top: max(12px, env(safe-area-inset-top)); }
+  .reactor .meta { display: flex; gap: 26px; flex-wrap: wrap; margin-top: 18px; }
+  .reactor .meta div { font-size: 12px; color: var(--muted); }
+  .reactor .meta b { display: block; color: var(--text); font-size: 17px; font-weight: 650; }
+  .ring { position: absolute !important; right: 34px; top: 50%; transform: translateY(-50%); width: 170px; height: 170px; display: grid; place-items: center; text-align: center; }
+  .ring svg { position: absolute; inset: 0; transform: rotate(-90deg); }
+  .ring .big { font-size: 30px; font-weight: 750; line-height: 1; }
+  .ring .small { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 1px; margin-top: 4px; }
+  @media (max-width: 700px) {
+    .ring { width: 112px; height: 112px; top: 18px; right: 16px; transform: none; }
+    .ring .big { font-size: 20px; }
+    .ring .small { font-size: 9px; letter-spacing: .5px; }
+    .reactor { padding: 20px; min-height: 260px; }
+    .reactor .rate { font-size: 40px; letter-spacing: -1px; margin-top: 18px; }
+    .reactor .meta { gap: 18px; }
+    .reactor .meta b { font-size: 15px; }
+  }
+  /* Phones: compact header, tabs move to a bottom bar like an app */
+  @media (max-width: 700px) {
+    /* backdrop-filter would make the header the containing block for the fixed bottom nav */
+    header { position: static; padding: 12px 16px; gap: 10px; backdrop-filter: none; background: transparent; }
+    .brand { font-size: 16px; }
+    .brand small { display: none; }
+    .qs { padding: 3px 7px; font-size: 10px; }
+    .pill { margin-left: auto; padding: 5px 10px; }
+    .search { width: 100%; order: 9; }
+    nav {
+      position: fixed; left: 10px; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom)); z-index: 30;
+      justify-content: space-around; padding: 6px; border-radius: 18px;
+      background: rgba(14,15,22,.88); backdrop-filter: blur(18px) saturate(150%); border-color: var(--line2);
+      box-shadow: 0 12px 40px rgba(0,0,0,.6);
+    }
+    nav button { flex: 1; padding: 10px 4px; font-size: 13px; border-radius: 12px; }
+    nav button.on { background: rgba(var(--acc),.16); color: var(--accent2); }
+    main { padding: 16px 16px 110px; }
+    .grid { gap: 14px; }
+    .stats { gap: 14px; }
+    .card { padding: 16px; }
+    .bal-big { font-size: 34px; }
+    #toasts { left: 12px; right: 12px; bottom: 90px; align-items: stretch; }
+    .toast { min-width: 0; max-width: none; }
+    dl { grid-template-columns: 1fr; gap: 2px; } dd { margin-bottom: 10px; }
+    .netmap { height: 340px; }
+  }
+  .reactor.idle .rate { background: linear-gradient(180deg, #aaa, #555); -webkit-background-clip: text; background-clip: text; }
+  .flash { animation: flash 1.2s ease-out; }
+  @keyframes flash { 0% { box-shadow: 0 0 0 1px var(--accent), 0 0 80px rgba(var(--acc),.6); } 100% { box-shadow: inset 0 1px 0 rgba(255,255,255,.04); } }
+
+  /* ---- balance ---- */
+  .balance { display: flex; flex-direction: column; justify-content: space-between; overflow: hidden; }
+  .balance::after { content: ""; position: absolute; right: -80px; bottom: -80px; width: 260px; height: 260px; border-radius: 50%; background: radial-gradient(circle, rgba(143,125,255,.22), transparent 65%); pointer-events: none; }
+  .bal-big { font-size: 42px; font-weight: 800; letter-spacing: -1.2px; line-height: 1.05; margin-top: 6px; }
+  .bal-big small { font-size: 16px; color: var(--muted); font-weight: 600; letter-spacing: 0; margin-left: 4px; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 14px; }
+  .chip { font-size: 12px; padding: 5px 10px; border-radius: 99px; background: var(--raise); border: 1px solid var(--line); color: var(--muted); }
+  .chip b { color: var(--text); }
+  .chip.up b { color: var(--good); }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 16px; border-radius: 12px; border: 1px solid transparent; cursor: pointer; font-weight: 650; transition: transform .12s, filter .12s; }
+  .btn:active { transform: scale(.98); }
+  .btn.primary { background: linear-gradient(135deg, var(--accent), var(--accent2)); color: #1a0b04; box-shadow: 0 8px 24px -8px rgba(var(--acc),.7); }
+  .btn.primary:hover { filter: brightness(1.08); }
+  .btn.ghost { background: var(--raise); border-color: var(--line2); }
+  .btn.ghost:hover { background: rgba(255,255,255,.07); }
+  .btn.sm { padding: 6px 10px; font-size: 12px; border-radius: 9px; }
+  .row { display: flex; gap: 10px; align-items: center; }
+
+  /* ---- stats ---- */
+  .stats { display: grid; grid-template-columns: repeat(6, 1fr); gap: 18px; }
+  @media (max-width: 1100px) { .stats { grid-template-columns: repeat(3, 1fr); } }
+  @media (max-width: 600px) { .stats { grid-template-columns: repeat(2, 1fr); } }
+  .stat { padding: 16px 18px; }
+  .stat .k { font-size: 11px; letter-spacing: 1px; text-transform: uppercase; color: var(--muted); font-weight: 600; }
+  .stat .v { font-size: 24px; font-weight: 750; margin-top: 4px; letter-spacing: -.4px; }
+  .stat .s { font-size: 12px; color: var(--dim); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bar { height: 5px; border-radius: 9px; background: rgba(255,255,255,.06); margin-top: 10px; overflow: hidden; }
+  .bar i { display: block; height: 100%; border-radius: 9px; background: linear-gradient(90deg, var(--violet), var(--cyan)); }
+
+  /* ---- chain strip ---- */
+  .chain { display: flex; gap: 26px; overflow-x: auto; padding: 8px 4px 14px; scroll-behavior: smooth; scrollbar-width: thin; }
+  .blk {
+    flex: none; width: 150px; padding: 14px; border-radius: 14px; cursor: pointer; position: relative;
+    background: linear-gradient(160deg, rgba(255,255,255,.06), rgba(255,255,255,.015)); border: 1px solid var(--line2);
+    transition: transform .2s, border-color .2s;
+  }
+  .blk:hover { transform: translateY(-3px); border-color: rgba(var(--acc),.5); }
+  .blk:not(:first-child)::before { content: ""; position: absolute; left: -27px; top: 50%; width: 26px; height: 2px; background: repeating-linear-gradient(90deg, var(--dim) 0 4px, transparent 4px 7px); }
+  .blk .h { font-weight: 750; font-size: 17px; }
+  .blk .hash { font-family: var(--mono); font-size: 11px; color: var(--muted); margin: 2px 0 10px; }
+  .blk .ft { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); }
+  .blk .you { position: absolute; top: 12px; right: 12px; font-size: 10px; font-weight: 750; letter-spacing: .8px; padding: 2px 6px; border-radius: 6px; background: rgba(var(--acc),.16); color: var(--accent2); }
+  .blk.tip { border-color: rgba(var(--acc),.55); box-shadow: 0 0 0 1px rgba(var(--acc),.25), 0 10px 40px -12px rgba(var(--acc),.6); }
+  .blk.tip .h::after { content: " TIP"; font-size: 10px; letter-spacing: 1px; color: var(--accent); vertical-align: middle; }
+  .blk.enter { animation: enter .7s cubic-bezier(.2,.9,.3,1.2); }
+  @keyframes enter { from { opacity: 0; transform: translateX(40px) scale(.85); } }
+
+  /* ---- charts ---- */
+  .chart { position: relative; height: 240px; }
+  .chart canvas { width: 100%; height: 100%; display: block; }
+  .tip-box { position: fixed; z-index: 50; pointer-events: none; padding: 7px 10px; border-radius: 10px; background: rgba(12,13,19,.95); border: 1px solid var(--line2); font-size: 12px; box-shadow: 0 10px 30px rgba(0,0,0,.5); display: none; white-space: nowrap; }
+
+  /* ---- tables & lists ---- */
+  table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+  th { text-align: left; font-size: 11px; letter-spacing: .8px; text-transform: uppercase; color: var(--dim); font-weight: 600; padding: 8px 10px; border-bottom: 1px solid var(--line); }
+  td { padding: 11px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+  tbody tr { cursor: pointer; transition: background .15s; }
+  tbody tr:hover { background: rgba(255,255,255,.03); }
+  .scroll { overflow-x: auto; }
+  .tag { font-size: 10px; font-weight: 700; letter-spacing: .6px; padding: 2px 6px; border-radius: 6px; background: rgba(var(--acc),.15); color: var(--accent2); margin-left: 6px; }
+  .tag.c { background: rgba(var(--sec),.12); color: var(--cyan); }
+  .in { color: var(--good); } .out { color: var(--bad); }
+  .empty { color: var(--muted); padding: 26px 0; text-align: center; }
+
+  /* ---- wallet ---- */
+  .addr-card { padding: 14px 16px; border-radius: 14px; background: var(--raise); border: 1px solid var(--line); margin-top: 10px; }
+  .addr-card .top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+  .addr-card .lbl { font-weight: 650; }
+  .addr-card .amt { font-weight: 750; font-size: 18px; }
+  .addr-card .a { display: flex; align-items: center; gap: 8px; margin-top: 6px; color: var(--muted); }
+  .addr-card .a span { overflow: hidden; text-overflow: ellipsis; }
+  form { display: grid; gap: 12px; }
+  label { display: grid; gap: 6px; font-size: 12px; color: var(--muted); font-weight: 550; }
+  .field { position: relative; }
+  .field input, label > input, label > select { width: 100%; padding: 11px 12px; border-radius: 11px; border: 1px solid var(--line2); background: rgba(0,0,0,.25); }
+  .field .max { position: absolute; right: 7px; top: 50%; transform: translateY(-50%); }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  .msg { font-size: 13px; min-height: 20px; word-break: break-word; }
+  .msg.ok { color: var(--good); } .msg.err { color: var(--bad); }
+  .feed .item { display: grid; grid-template-columns: 34px 1fr auto; gap: 12px; align-items: center; padding: 11px 4px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .feed .item:hover { background: rgba(255,255,255,.025); }
+  .ico { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; font-weight: 800; font-size: 15px; }
+  .ico.mint { background: rgba(var(--acc),.14); color: var(--accent2); }
+  .ico.recv { background: rgba(74,222,128,.12); color: var(--good); }
+  .ico.send { background: rgba(251,113,133,.12); color: var(--bad); }
+  .ico.self { background: rgba(143,125,255,.14); color: var(--violet); }
+  .feed .t { font-weight: 600; } .feed .d { font-size: 12px; color: var(--muted); }
+  .feed .v { text-align: right; font-weight: 700; } .feed .v small { display: block; font-weight: 500; color: var(--dim); font-size: 11px; }
+
+  /* ---- network ---- */
+  .netmap { position: relative; height: 420px; }
+  .netmap canvas { width: 100%; height: 100%; display: block; }
+  .peer-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 11px 2px; border-bottom: 1px solid var(--line); }
+  .net-state { display: flex; gap: 12px; align-items: center; padding: 12px 14px; border-radius: 12px; background: rgba(0,0,0,.25); border: 1px solid var(--line2); margin: 10px 0 14px; font-size: 13px; }
+  .net-state b { display: block; font-size: 14px; margin-bottom: 2px; }
+  .net-state .ic { font-size: 22px; }
+  .net-state.good { border-color: rgba(52,211,153,.45); } .net-state.warn { border-color: rgba(251,191,36,.45); }
+  .invite { font-family: var(--mono); font-size: 12px; background: rgba(0,0,0,.35); border: 1px solid var(--line2); border-radius: 10px; padding: 10px 12px; word-break: break-all; margin: 8px 0; }
+  .netsteps { margin: 8px 0 0; padding-left: 18px; font-size: 13px; color: var(--muted); } .netsteps li { margin: 4px 0; }
+  .addr-big { font-family: var(--mono); font-size: 20px; font-weight: 600; color: var(--cyan); word-break: break-all; }
+
+  /* ---- modal & toasts ---- */
+  #modal { position: fixed; inset: 0; z-index: 40; display: none; align-items: flex-start; justify-content: center; padding: 7vh 16px; overflow-y: auto; background: rgba(3,4,7,.7); backdrop-filter: blur(6px); }
+  #modal.on { display: flex; }
+  #modal .box { width: 100%; max-width: 880px; background: var(--panel-solid); border: 1px solid var(--line2); border-radius: 20px; padding: 24px; animation: pop .25s ease; }
+  @keyframes pop { from { opacity: 0; transform: scale(.97) translateY(8px); } }
+  #modal h3 { margin: 0 0 18px; font-size: 20px; display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  dl { display: grid; grid-template-columns: 170px 1fr; gap: 9px 16px; margin: 0 0 20px; }
+  dt { color: var(--muted); } dd { margin: 0; word-break: break-all; }
+  #toasts { position: fixed; right: 22px; bottom: 22px; z-index: 60; display: flex; flex-direction: column; gap: 10px; align-items: flex-end; }
+  .toast { display: flex; gap: 12px; align-items: center; min-width: 280px; max-width: 380px; padding: 12px 16px; border-radius: 14px; background: rgba(16,17,25,.95); border: 1px solid var(--line2); box-shadow: 0 16px 40px rgba(0,0,0,.5); animation: tin .4s cubic-bezier(.2,.9,.3,1.2); }
+  .toast.out { animation: tout .3s ease forwards; }
+  .toast b { display: block; } .toast span { font-size: 12px; color: var(--muted); }
+  .toast.mine { border-color: rgba(var(--acc),.5); box-shadow: 0 16px 40px rgba(0,0,0,.5), 0 0 30px -8px rgba(var(--acc),.6); }
+  @keyframes tin { from { opacity: 0; transform: translateX(30px); } }
+  @keyframes tout { to { opacity: 0; transform: translateX(30px); } }
+  @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+
+  /* ---- Me tab, themes, fun ---- */
+  .me-chip { display: inline-flex; align-items: center; gap: 7px; padding: 4px 10px 4px 5px; border-radius: 99px; cursor: pointer;
+    background: var(--raise); border: 1px solid var(--line2); color: var(--text); font: inherit; font-size: 13px; font-weight: 650; }
+  .me-chip .av { width: 26px; height: 26px; display: grid; place-items: center; border-radius: 50%; font-size: 16px; background: rgba(var(--acc),.15); }
+  .me-chip .lv { font-size: 11px; color: var(--accent2); }
+  .hero { display: flex; gap: 26px; align-items: center; flex-wrap: wrap; position: relative; overflow: hidden; }
+  .hero::before { content: ""; position: absolute; inset: -40% -10% auto auto; width: 420px; height: 420px; border-radius: 50%;
+    background: radial-gradient(circle, rgba(var(--acc),.22), transparent 65%); pointer-events: none; }
+  .avring { --p: 0; width: 132px; height: 132px; border-radius: 50%; padding: 6px; flex: none;
+    background: conic-gradient(rgb(var(--acc)) calc(var(--p) * 1%), rgba(255,255,255,.08) 0); box-shadow: 0 0 50px -10px rgba(var(--acc),.7); }
+  .avatar { width: 100%; height: 100%; border-radius: 50%; display: grid; place-items: center; font-size: 64px; background: var(--bg); }
+  .who { flex: 1; min-width: 200px; }
+  .handle { font-size: clamp(26px, 4vw, 40px); font-weight: 800; letter-spacing: -1px; }
+  .handle.none { color: var(--muted); font-size: 24px; letter-spacing: 0; }
+  .lvl { margin: 6px 0 12px; color: var(--muted); font-weight: 600; }
+  .lvl-badge { display: inline-block; padding: 3px 10px; border-radius: 99px; font-weight: 800; color: #120a05;
+    background: linear-gradient(135deg, rgb(var(--acc)), var(--accent2)); margin-right: 6px; }
+  .xpbar { height: 10px; border-radius: 99px; background: rgba(255,255,255,.07); overflow: hidden; max-width: 420px; }
+  .xpbar i { display: block; height: 100%; width: 0; border-radius: 99px; transition: width .8s ease;
+    background: linear-gradient(90deg, rgb(var(--acc)), var(--accent2), rgb(var(--sec))); box-shadow: 0 0 14px rgba(var(--acc),.7); }
+  .xptext { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .me-stats { display: flex; gap: 10px; flex-wrap: wrap; }
+  .me-stats div { padding: 10px 14px; border-radius: 14px; background: rgba(255,255,255,.03); border: 1px solid var(--line); min-width: 92px; }
+  .me-stats b { display: block; font-size: 20px; }
+  .me-stats span { font-size: 11px; color: var(--muted); }
+  .achs { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 10px; }
+  .ach { padding: 14px 12px; border-radius: 14px; border: 1px solid var(--line); background: rgba(255,255,255,.02); text-align: center; }
+  .ach .i { font-size: 30px; line-height: 1.2; }
+  .ach b { display: block; margin-top: 6px; font-size: 13px; }
+  .ach span { display: block; font-size: 11px; color: var(--muted); margin-top: 3px; }
+  .ach.on { border-color: rgba(var(--acc),.45); background: linear-gradient(180deg, rgba(var(--acc),.12), rgba(var(--acc),.02)); box-shadow: 0 8px 30px -14px rgba(var(--acc),.8); }
+  .ach:not(.on) .i { filter: grayscale(1) opacity(.35); }
+  .ach:not(.on) b { color: var(--muted); }
+  .field.at { display: flex; align-items: center; }
+  .field.at > span { padding: 0 2px 0 12px; color: var(--muted); font-weight: 700; }
+  .field.at input { border: 0; box-shadow: none; padding-left: 2px; }
+  .hint { font-size: 12px; color: var(--muted); margin: -4px 0 12px; min-height: 16px; }
+  .hint.ok { color: var(--good); } .hint.bad { color: var(--bad); }
+  .emojis, .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 14px; }
+  .emojis button, .chips button { font-size: 22px; width: 42px; height: 42px; border-radius: 12px; border: 1px solid var(--line); background: rgba(255,255,255,.03); cursor: pointer; }
+  .chips button { font-size: 18px; width: 36px; height: 36px; }
+  .emojis button.on { border-color: rgb(var(--acc)); background: rgba(var(--acc),.18); transform: scale(1.06); }
+  .themes { display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; }
+  .theme { border: 2px solid transparent; border-radius: 16px; padding: 10px 14px 10px 10px; display: flex; align-items: center; gap: 10px; cursor: pointer;
+    background: rgba(255,255,255,.03); color: var(--text); font: inherit; font-weight: 650; }
+  .theme i { width: 28px; height: 28px; border-radius: 50%; }
+  .theme.on { border-color: var(--accent2); }
+  .toggles { display: flex; gap: 18px; flex-wrap: wrap; }
+  .tog { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; font-weight: 600; margin: 0; }
+  .tog input { width: 18px; height: 18px; accent-color: rgb(var(--acc)); }
+  .who-tag { color: var(--accent2); font-weight: 650; }
+  .confetti { position: fixed; inset: 0; pointer-events: none; z-index: 70; overflow: hidden; }
+  .confetti i { position: absolute; top: -30px; width: 9px; height: 14px; border-radius: 2px; font-style: normal; animation: fall linear forwards; }
+  .confetti i.e { width: auto; height: auto; font-size: 22px; background: none !important; }
+  @keyframes fall { to { transform: translate(var(--dx), 110vh) rotate(var(--r)); } }
+  nav .short { display: none; }
+  .phone-only { display: none; }
+  body.on-phone .phone-only { display: block; } body.on-phone .pc-only { display: none !important; }
+  .qr { background: #fff; border-radius: 18px; padding: 14px; width: min(280px, 70vw); margin: 6px auto 14px; box-shadow: 0 0 60px -10px rgba(var(--acc),.8); }
+  .qr svg { display: block; width: 100%; height: auto; }
+  .steps { margin: 0 0 14px; padding-left: 20px; color: var(--muted); font-size: 14px; }
+  .steps li { margin: 4px 0; } .steps b { color: var(--text); }
+  @media (max-width: 700px) {
+    nav .full { display: none; } nav .short { display: inline; }
+    .me-chip .nm { display: none; }
+    .avring { width: 104px; height: 104px; } .avatar { font-size: 50px; }
+    .hero { gap: 18px; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><div class="gem"><i></i></div><span class="coin-name">Hum</span> <small class="tk">HUM</small><span class="badges"><span class="qs" title="Every payment is signed with ML-DSA-65 (NIST FIPS 204), a post-quantum signature scheme">⚛ QUANTUM-SAFE</span><span class="qs fair" title="Mined with Argon2d, 2 MiB of memory per guess: everyday processors mine at full speed, while GPU farms, AI chips and ASICs lose most of their edge">⛏ FAIR MINING</span></span></div>
+  <nav id="nav">
+    <button data-view="dash" class="on"><span class="full">Dashboard</span><span class="short">Home</span></button>
+    <button data-view="wallet">Wallet</button>
+    <button data-view="explorer">Explorer</button>
+    <button data-view="network">Network</button>
+    <button data-view="me">Me</button>
+  </nav>
+  <button class="btn ghost sm pc-only" id="phoneBtn" type="button" title="Open Hum on your phone">📱 Phone</button>
+  <button class="me-chip" id="meChip" data-nav="me" title="Your profile"><span class="av" id="chipAv">🙂</span><span class="nm" id="chipName">Me</span><span class="lv" id="chipLv"></span></button>
+  <div class="pill"><span class="dot" id="dot"></span><span id="status">connecting…</span></div>
+  <button class="btn ghost sm" id="installBtn" hidden>⤓ Install app</button>
+  <form class="search" id="searchForm">
+    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input id="q" placeholder="Block, tx id or address…" autocomplete="off" spellcheck="false">
+  </form>
+</header>
+
+<main>
+  <!-- ============ DASHBOARD ============ -->
+  <section class="view on" id="v-dash">
+    <div class="grid">
+      <div class="card reactor c8" id="reactor">
+        <canvas id="reactorCv"></canvas>
+        <div>
+          <div class="label"><span class="dot" id="mineDot"></span><span id="mineLabel">Mining</span></div>
+          <div class="rate num" id="rate">—</div>
+          <div class="dev" id="dev">&nbsp;</div>
+          <div class="power" id="power" role="group" aria-label="Mining power">
+            <button data-power="0">Pause</button><button data-power="25">25%</button><button data-power="50">50%</button><button data-power="75">75%</button><button data-power="100">Max</button>
+          </div>
+        </div>
+        <div class="meta">
+          <div>Blocks you mined (24h)<b class="num" id="mined24">—</b></div>
+          <div>Earned (24h)<b class="num" id="earn24">—</b></div>
+          <div>Current block<b class="num" id="curBlock">—</b></div>
+        </div>
+        <div class="ring">
+          <svg viewBox="0 0 170 170"><defs><linearGradient id="rg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff7a45"/><stop offset="1" stop-color="#3ee6d4"/></linearGradient></defs>
+            <circle cx="85" cy="85" r="76" fill="none" stroke="rgba(255,255,255,.07)" stroke-width="6"/>
+            <circle id="ringArc" cx="85" cy="85" r="76" fill="none" stroke="url(#rg)" stroke-width="6" stroke-linecap="round" stroke-dasharray="477.5" stroke-dashoffset="477.5" style="transition: stroke-dashoffset .9s ease"/></svg>
+          <div><div class="big num" id="ringBig">—</div><div class="small" id="ringSmall">next block</div></div>
+        </div>
+      </div>
+
+      <div class="card balance c4">
+        <div>
+          <h2>Wallet balance <a class="r" data-nav="wallet">Open wallet →</a></h2>
+          <div class="bal-big num" id="balBig">—<small class="tk">HUM</small></div>
+          <div class="chips">
+            <span class="chip up" id="chipToday">+<b>0</b> today</span>
+            <span class="chip"><b id="chipAddrs">0</b> addresses</span>
+          </div>
+        </div>
+        <div class="row" style="margin-top:22px">
+          <button class="btn primary" data-nav="wallet" style="flex:1">Send</button>
+          <button class="btn ghost" id="copyMain" style="flex:1">Copy address</button>
+        </div>
+      </div>
+
+      <div class="c12 stats">
+        <div class="card stat"><div class="k">Block height</div><div class="v num" id="sHeight">—</div><div class="s" id="sAge">&nbsp;</div></div>
+        <div class="card stat"><div class="k">Network hashrate</div><div class="v num" id="sNet">—</div><div class="s" id="sAvg">&nbsp;</div></div>
+        <div class="card stat"><div class="k">Difficulty</div><div class="v num" id="sDiff">—</div><div class="s" id="sWork">&nbsp;</div></div>
+        <div class="card stat"><div class="k">Block reward</div><div class="v num" id="sReward">—</div><div class="s" id="sHalv">&nbsp;</div></div>
+        <div class="card stat"><div class="k">Peers</div><div class="v num" id="sPeers">—</div><div class="s" id="sPeersSub">&nbsp;</div></div>
+        <div class="card stat"><div class="k">Supply</div><div class="v num" id="sSupply">—</div><div class="bar"><i id="supplyBar" style="width:0"></i></div></div>
+      </div>
+
+      <div class="card c12">
+        <h2>Blockchain <span class="r muted" id="mempoolNote"></span></h2>
+        <div class="chain" id="chain"></div>
+      </div>
+
+      <div class="card c7">
+        <h2>Hashrate <span class="legend"><span><i style="background:var(--accent)"></i>Your miners</span><span><i style="background:var(--cyan)"></i>Network</span></span></h2>
+        <div class="chart"><canvas id="hrCv"></canvas></div>
+      </div>
+      <div class="card c5">
+        <h2>Block times <span class="legend"><span><i style="background:var(--cyan)"></i>Faster</span><span><i style="background:var(--accent)"></i>Slower than target</span></span></h2>
+        <div class="chart"><canvas id="btCv"></canvas></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ WALLET ============ -->
+  <section class="view" id="v-wallet">
+    <div class="grid">
+      <div class="card c5">
+        <h2>Your addresses <button class="btn ghost sm" id="newAddr">+ New address</button></h2>
+        <div class="bal-big num" id="wTotal">—<small class="tk">HUM</small></div>
+        <div id="wList"></div>
+      </div>
+      <div class="card c7">
+        <h2>Send <span class="tk">HUM</span></h2>
+        <form id="sendForm">
+          <label>From<select id="fFrom"></select></label>
+          <label>To @name or address<input id="fTo" class="mono" placeholder="@name or hum…" required autocomplete="off" spellcheck="false" autocapitalize="none"></label>
+          <div class="hint" id="toHint"></div>
+          <div class="two">
+            <label>Amount<div class="field"><input id="fAmount" placeholder="0.00" required inputmode="decimal" autocomplete="off"><button class="btn ghost sm max" type="button" id="maxBtn">MAX</button></div></label>
+            <label>Network fee<input id="fFee" value="0.0001" inputmode="decimal"></label>
+          </div>
+          <label>Memo (optional)<input id="fMemo" maxlength="80" autocomplete="off" placeholder="say something 👀"></label>
+          <div class="chips" id="memoChips"></div>
+          <button class="btn primary">Sign &amp; send</button>
+          <div class="msg" id="sendMsg"></div>
+        </form>
+      </div>
+      <div class="card c12">
+        <h2>Activity</h2>
+        <div class="feed" id="feed"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ ME ============ -->
+  <section class="view" id="v-me">
+    <div class="grid">
+      <div class="card c12 hero">
+        <div class="avring" id="avRing"><div class="avatar" id="meAvatar">🙂</div></div>
+        <div class="who">
+          <div class="handle none" id="meName">Claim your @name</div>
+          <div class="lvl"><span class="lvl-badge" id="meLevel">Lv 1</span><span id="meTitle">Spark</span></div>
+          <div class="xpbar"><i id="meXpBar"></i></div>
+          <div class="xptext" id="meXpText">&nbsp;</div>
+        </div>
+        <div class="me-stats" id="meStats"></div>
+      </div>
+      <div class="card c5">
+        <h2 id="claimTitle">Claim your @name</h2>
+        <form id="claimForm">
+          <label>Name<div class="field at"><span>@</span><input id="cName" maxlength="15" placeholder="yourname" autocomplete="off" spellcheck="false" autocapitalize="none"></div></label>
+          <div class="hint" id="cHint">3–15 letters, numbers or _</div>
+          <label>Avatar</label>
+          <div class="emojis" id="cEmojis"></div>
+          <button class="btn primary" id="claimBtn">Claim for 1 HUM</button>
+          <div class="msg" id="claimMsg">Names live on the blockchain, so every Hum node knows it's you. The 1 HUM is burned for good, so nobody can grab every name.</div>
+        </form>
+      </div>
+      <div class="card c7">
+        <h2>Achievements <span class="r muted" id="achCount"></span></h2>
+        <div class="achs" id="achs"></div>
+      </div>
+      <div class="card c12">
+        <h2>Style</h2>
+        <div class="themes" id="themes"></div>
+        <div class="toggles">
+          <label class="tog"><input type="checkbox" id="sfxTog"> <span>Sound effects</span></label>
+          <label class="tog"><input type="checkbox" id="humTog"> <span>Mining hum 🎧</span></label>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ EXPLORER ============ -->
+  <section class="view" id="v-explorer">
+    <div class="grid">
+      <div class="card c12">
+        <h2>Blocks</h2>
+        <div class="scroll"><table>
+          <thead><tr><th>Height</th><th>Age</th><th>Transactions</th><th>Reward</th><th>Difficulty</th><th>Miner</th><th>Hash</th></tr></thead>
+          <tbody id="xBlocks"></tbody>
+        </table></div>
+        <div style="text-align:center;margin-top:14px"><button class="btn ghost sm" id="moreBlocks">Load older blocks</button></div>
+      </div>
+      <div class="card c12">
+        <h2>Mempool <span class="r muted">transactions waiting for the next block</span></h2>
+        <div id="xMempool"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ NETWORK ============ -->
+  <section class="view" id="v-network">
+    <div class="grid">
+      <div class="card c8">
+        <h2>Network map <span class="r muted" id="netSub"></span></h2>
+        <div class="netmap"><canvas id="netCv"></canvas></div>
+      </div>
+      <div class="card c4">
+        <h2>Connect your phone</h2>
+        <p class="muted" style="font-size:13px;margin:0 0 12px">Phone on the same Wi-Fi? Scan a code with its camera and you're in. No typing.</p>
+        <button class="btn primary pc-only" id="pairBtn" type="button" style="width:100%">📱 Show QR code</button>
+        <div class="muted phone-only" style="font-size:13px">✓ This phone is connected.</div>
+        <h2 style="margin-top:26px">Link another PC</h2>
+        <div class="muted" style="font-size:12px">Other PCs join with</div>
+        <div class="addr-big" id="myP2p">—</div>
+        <div class="mono muted" style="margin:8px 0 18px">npm start -- --peers <span id="myP2pCmd">…</span></div>
+        <form id="peerForm">
+          <label>PC address<input id="peerAddr" class="mono" placeholder="e.g. 192.168.1.20:7778 or friend.example.com:7778" autocomplete="off" required></label>
+          <button class="btn ghost" id="peerBtn" disabled style="width:100%">Link PC</button>
+          <div class="msg" id="peerMsg"></div>
+        </form>
+        <h2 style="margin-top:22px">Peers</h2>
+        <div id="peerList"></div>
+      </div>
+      <div class="card c12" id="inetCard">
+        <h2>🌍 Internet <span class="r muted" id="inetSub"></span></h2>
+        <div class="grid" style="gap:18px">
+          <div class="c6" style="min-width:0">
+            <p class="muted" style="font-size:13px;margin:0">Let friends anywhere join the Hum network. Only the network port (7778) opens: your wallet and phone dashboard stay on your home Wi-Fi.</p>
+            <div class="net-state" id="inetState"><span class="ic">🏠</span><span><b>Home network only</b>Friends outside your home can't connect yet.</span></div>
+            <div class="power pc-only" id="inetSwitch" role="group" aria-label="Open to the internet" style="margin-top:0">
+              <button type="button" data-inet="off">Home only</button><button type="button" data-inet="on">Open to the internet</button>
+            </div>
+            <div class="msg" id="inetMsg"></div>
+            <div id="inetHelp"></div>
+          </div>
+          <div class="c6" style="min-width:0">
+            <h2 style="font-size:15px">Invite a friend</h2>
+            <button class="btn primary pc-only" id="shareBtn" type="button" style="width:100%">📦 Make a Hum package for a friend</button>
+            <div class="msg" id="shareMsg"></div>
+            <ol class="netsteps">
+              <li>Send them <b>Hum-for-friends.zip</b> (WhatsApp, Google Drive, email: it's about 1 MB).</li>
+              <li>They install Node.js 24 or newer from nodejs.org.</li>
+              <li>They unzip it and double-click <b>Start Hum</b>. That's it.</li>
+            </ol>
+            <p class="muted" style="font-size:12px;margin:10px 0 4px">Your address is built into the package. If theirs shows 0 peers, they paste this in Network → Link another PC:</p>
+            <div class="invite" id="inviteCmd">Open to the internet first to get your invite.</div>
+            <button class="btn ghost sm" id="inviteCopy" type="button" disabled>Copy address</button>
+            <p class="muted" style="font-size:12px;margin:12px 0 0">The package never contains your keys, coins or chain: each friend gets their own new wallet.</p>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<div id="modal"><div class="box" id="modalBox"></div></div>
+<div id="toasts"></div>
+<div class="tip-box" id="tipBox"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const COIN = 1e8;
+const MONO = getComputedStyle(document.documentElement).getPropertyValue('--mono').trim();
+const SANS = getComputedStyle(document.documentElement).getPropertyValue('--sans').trim();
+const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
+let TK = 'HUM'; // ticker, replaced by the node's
+const S = { seenTx: new Set(), walletLoaded: false, stats: null, info: null, blocks: [], wallet: [], my: new Set(), peers: [], history: [], activity: [], tip: '', loaded: false, older: [] };
+
+// ---------- formatting ----------
+const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const short = (h, n = 8) => (h && h.length > n * 2 ? h.slice(0, n) + '…' + h.slice(-6) : h);
+/** Per-device preferences (theme, sounds, seen achievements). Never required: the page works without storage. */
+const store = {
+  get(k, d) { try { return localStorage.getItem(k) ?? d; } catch { return d; } },
+  set(k, v) { try { localStorage.setItem(k, String(v)); } catch {} },
+};
+
+// ---------- themes ----------
+const THEMES = {
+  ember: { name: 'Ember', acc: '255,122,69', a2: '#ffb38a', sec: '62,230,212' },
+  neon: { name: 'Neon', acc: '163,255,71', a2: '#dcffb0', sec: '255,79,216' },
+  vapor: { name: 'Vapor', acc: '255,94,196', a2: '#ffc2ea', sec: '110,200,255' },
+  ocean: { name: 'Ocean', acc: '56,189,248', a2: '#bae6fd', sec: '167,139,250' },
+  gold: { name: 'Gold', acc: '250,204,21', a2: '#fef08a', sec: '96,165,250' },
+};
+let ACC = THEMES.ember.acc, SEC = THEMES.ember.sec;
+function applyTheme(id) {
+  const t = THEMES[id] ?? THEMES.ember;
+  ACC = t.acc; SEC = t.sec;
+  const r = document.documentElement.style;
+  r.setProperty('--acc', t.acc); r.setProperty('--sec', t.sec);
+  r.setProperty('--accent', `rgb(${t.acc})`); r.setProperty('--accent2', t.a2); r.setProperty('--cyan', `rgb(${t.sec})`);
+  store.set('hum.theme', id in THEMES ? id : 'ember');
+  document.querySelectorAll('.theme').forEach((b) => b.classList.toggle('on', b.dataset.theme === id));
+  if (typeof drawCharts === 'function' && S?.loaded) drawCharts();
+}
+applyTheme(store.get('hum.theme', 'ember'));
+
+// ---------- sounds (synthesised, no files) ----------
+const sound = {
+  ctx: null, humNodes: null,
+  sfx: () => store.get('hum.sfx', '0') === '1',
+  humOn: () => store.get('hum.hum', '0') === '1',
+  ensure() {
+    try { this.ctx ??= new (window.AudioContext || window.webkitAudioContext)(); } catch { return false; }
+    if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+    return this.ctx.state === 'running';
+  },
+  tone(freq, at, dur, type = 'sine', vol = 0.1, to = null) {
+    const c = this.ctx, t = c.currentTime + at, o = c.createOscillator(), g = c.createGain();
+    o.type = type; o.frequency.setValueAtTime(freq, t);
+    if (to) o.frequency.exponentialRampToValueAtTime(to, t + dur);
+    g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + 0.015); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+    o.connect(g).connect(c.destination); o.start(t); o.stop(t + dur + 0.05);
+  },
+  play(kind) {
+    if (!this.sfx() || !this.ensure()) return;
+    if (kind === 'block') { this.tone(1046, 0, 0.18, 'triangle', 0.06); this.tone(1568, 0.06, 0.3, 'triangle', 0.05); }
+    if (kind === 'coin') { this.tone(988, 0, 0.1, 'square', 0.04); this.tone(1319, 0.08, 0.45, 'square', 0.04); }
+    if (kind === 'send') this.tone(880, 0, 0.35, 'sine', 0.09, 220);
+    if (kind === 'win') [523, 659, 784, 1047, 1319].forEach((f, i) => this.tone(f, i * 0.08, 0.5, 'triangle', 0.07));
+  },
+  /** A soft two-note drone while your miner runs: Hum, literally. */
+  hum(running) {
+    const want = this.humOn() && running && !document.hidden;
+    if (want && !this.humNodes && this.ensure()) {
+      const c = this.ctx, out = c.createGain(), lp = c.createBiquadFilter(), lfo = c.createOscillator(), depth = c.createGain();
+      lp.type = 'lowpass'; lp.frequency.value = 600;
+      out.gain.setValueAtTime(0.0001, c.currentTime); out.gain.exponentialRampToValueAtTime(0.035, c.currentTime + 2);
+      const oscs = [110, 165, 220.5].map((f, i) => { const o = c.createOscillator(); o.type = i === 2 ? 'triangle' : 'sine'; o.frequency.value = f; o.connect(lp); o.start(); return o; });
+      lfo.frequency.value = 0.15; depth.gain.value = 0.012; lfo.connect(depth).connect(out.gain); lfo.start();
+      lp.connect(out).connect(c.destination);
+      this.humNodes = { out, oscs: [...oscs, lfo] };
+    } else if (!want && this.humNodes) {
+      const { out, oscs } = this.humNodes, c = this.ctx;
+      out.gain.cancelScheduledValues(c.currentTime); out.gain.setValueAtTime(out.gain.value, c.currentTime);
+      out.gain.exponentialRampToValueAtTime(0.0001, c.currentTime + 0.8);
+      oscs.forEach((o) => o.stop(c.currentTime + 0.9));
+      this.humNodes = null;
+    }
+  },
+};
+// Browsers only allow sound after a tap or click.
+addEventListener('pointerdown', () => { if (sound.sfx() || sound.humOn()) sound.ensure(); }, { once: true });
+
+// ---------- confetti ----------
+function confetti(emoji = '🎉') {
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  const box = document.createElement('div');
+  box.className = 'confetti';
+  const cols = [`rgb(${ACC})`, `rgb(${SEC})`, 'var(--accent2)', '#fff', 'var(--violet)'];
+  for (let i = 0; i < 90; i++) {
+    const p = document.createElement('i');
+    if (i % 6 === 0) { p.className = 'e'; p.textContent = emoji; }
+    p.style.left = Math.random() * 100 + 'vw';
+    p.style.background = cols[i % cols.length];
+    p.style.setProperty('--dx', (Math.random() * 200 - 100) + 'px');
+    p.style.setProperty('--r', (Math.random() * 1080 - 540) + 'deg');
+    p.style.animationDuration = 1.8 + Math.random() * 1.6 + 's';
+    p.style.animationDelay = Math.random() * 0.5 + 's';
+    box.appendChild(p);
+  }
+  document.body.appendChild(box);
+  setTimeout(() => box.remove(), 4200);
+}
+
+// ---------- @names ----------
+const NAMES = { byAddr: new Map(), byName: new Map() };
+/** "🦊 @seb" for named addresses, else a shortened address. */
+const who = (a, n = 8) => { const e = NAMES.byAddr.get(a); return e ? `${e.avatar} @${e.name}` : short(a, n); };
+async function loadNames() {
+  try {
+    const list = await api('/api/names');
+    NAMES.byAddr = new Map(list.map((e) => [e.address, e]));
+    NAMES.byName = new Map(list.map((e) => [e.name, e]));
+  } catch {}
+}
+function coins(u, dp) {
+  const whole = Math.floor(u / COIN), frac = String(u % COIN).padStart(8, '0').replace(/0+$/, '');
+  const f = dp !== undefined ? frac.slice(0, dp) : frac;
+  return whole.toLocaleString('en-US') + (f ? '.' + f : '');
+}
+function rateParts(h) {
+  const u = ['H/s', 'kH/s', 'MH/s', 'GH/s', 'TH/s']; let i = 0;
+  while (h >= 1000 && i < u.length - 1) { h /= 1000; i++; }
+  return [h.toFixed(h < 10 ? 2 : h < 100 ? 1 : 0), u[i]];
+}
+const rate = (h) => rateParts(h).join(' ');
+function num(n) {
+  const u = ['', 'K', 'M', 'G', 'T', 'P']; let i = 0;
+  while (n >= 1000 && i < u.length - 1) { n /= 1000; i++; }
+  return (i ? n.toFixed(2) : n.toFixed(n < 10 ? 2 : 0)) + u[i];
+}
+function dur(s) {
+  s = Math.max(0, Math.round(s));
+  if (s < 60) return s + 's';
+  if (s < 3600) return Math.floor(s / 60) + 'm ' + (s % 60) + 's';
+  return Math.floor(s / 3600) + 'h ' + Math.floor((s % 3600) / 60) + 'm';
+}
+const now = () => Date.now() / 1000;
+const ago = (t) => dur(now() - t) + ' ago';
+const when = (t) => new Date(t * 1000).toLocaleString();
+
+async function api(path, body) {
+  const res = await fetch(path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});
+  if (res.status === 401) { location.reload(); throw new Error('signed out'); } // phone session ended: show the sign-in page
+  const json = await res.json();
+  if (!res.ok) throw new Error(json.error || res.statusText);
+  return json;
+}
+
+// ---------- navigation ----------
+function show(view) {
+  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('on', v.id === 'v-' + view));
+  document.querySelectorAll('#nav button').forEach((b) => b.classList.toggle('on', b.dataset.view === view));
+  history.replaceState(null, '', '#' + view);
+  requestAnimationFrame(() => { drawCharts(); net.resize(); });
+}
+document.querySelectorAll('#nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
+addEventListener('hashchange', () => {
+  const v = location.hash.slice(1);
+  if (['dash', 'wallet', 'explorer', 'network', 'me'].includes(v)) show(v);
+});
+
+// ---------- count-up numbers ----------
+const anim = new Map();
+function countTo(el, value, fmt) {
+  const prev = anim.get(el) ?? value;
+  anim.set(el, value);
+  if (reduced || prev === value) { el.innerHTML = fmt(value); return; }
+  const t0 = performance.now(), d = 900;
+  const step = (t) => {
+    const k = Math.min(1, (t - t0) / d), e = 1 - Math.pow(1 - k, 3);
+    el.innerHTML = fmt(Math.round(prev + (value - prev) * e));
+    if (k < 1 && anim.get(el) === value) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+// ---------- toasts ----------
+function toast(title, sub, cls = '', icon = '◆') {
+  const el = document.createElement('div');
+  el.className = 'toast ' + cls;
+  el.innerHTML = `<div class="ico ${cls === 'mine' ? 'mint' : cls === 'recv' ? 'recv' : 'self'}">${icon}</div><div><b>${esc(title)}</b><span>${esc(sub)}</span></div>`;
+  $('toasts').appendChild(el);
+  setTimeout(() => { el.classList.add('out'); setTimeout(() => el.remove(), 300); }, 5000);
+}
+
+// ================= REACTOR (mining animation) =================
+const reactor = {
+  cv: $('reactorCv'), parts: [], rings: [], sparks: [], rate: 0, angle: 0, w: 0, h: 0, dpr: 1,
+  resize() {
+    const r = this.cv.getBoundingClientRect();
+    this.dpr = devicePixelRatio || 1; this.w = r.width; this.h = r.height;
+    this.cv.width = r.width * this.dpr; this.cv.height = r.height * this.dpr;
+  },
+  burst(mine) {
+    const c = this.core();
+    const color = mine ? ACC.split(',').map(Number) : SEC.split(',').map(Number);
+    this.rings.push({ r: 30, a: 1, color }, { r: 10, a: .8, color });
+    for (let i = 0; i < (mine ? 90 : 40); i++) {
+      const a = Math.random() * Math.PI * 2, v = 2 + Math.random() * 6;
+      this.sparks.push({ x: c.x, y: c.y, vx: Math.cos(a) * v, vy: Math.sin(a) * v, life: 1, color });
+    }
+    if (mine) { $('reactor').classList.remove('flash'); void $('reactor').offsetWidth; $('reactor').classList.add('flash'); }
+  },
+  /** Centre and scale of the spinning core: it sits inside the countdown ring, wherever CSS puts it. */
+  core() {
+    const ring = document.querySelector('.ring').getBoundingClientRect(), cv = this.cv.getBoundingClientRect();
+    if (!ring.width) return { x: this.w - 119, y: this.h / 2, s: 1 };
+    return { x: ring.left - cv.left + ring.width / 2, y: ring.top - cv.top + ring.height / 2, s: ring.width / 170 };
+  },
+  frame() {
+    const ctx = this.cv.getContext('2d');
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    ctx.clearRect(0, 0, this.w, this.h);
+    const I = this.rate > 0 ? Math.min(1, Math.log10(this.rate + 1) / 3.1) : 0; // ~1,000 guesses/s = full effect
+    const c = this.core();
+
+    // falling hex — "hashes"
+    if (!reduced) {
+      const spawn = I * 2.2;
+      for (let k = 0; k < spawn; k++) if (Math.random() < spawn - k) {
+        const chars = '0123456789abcdef';
+        let s = ''; for (let j = 0; j < 2 + Math.floor(Math.random() * 6); j++) s += chars[Math.floor(Math.random() * 16)];
+        this.parts.push({ x: Math.random() * this.w, y: -14, vy: .6 + Math.random() * 2.6 * I, s, a: .06 + Math.random() * .28, z: 9 + Math.random() * 4 });
+      }
+    }
+    ctx.textBaseline = 'top';
+    for (const p of this.parts) {
+      p.y += p.vy;
+      ctx.font = `${p.z}px ${MONO}`;
+      ctx.fillStyle = `rgba(255,150,100,${p.a})`;
+      ctx.fillText(p.s, p.x, p.y);
+    }
+    this.parts = this.parts.filter((p) => p.y < this.h + 20).slice(-500);
+
+    // fade the hex rain out behind the text on the left
+    const g = ctx.createLinearGradient(0, 0, this.w * .55, 0);
+    g.addColorStop(0, 'rgba(18,20,29,.85)'); g.addColorStop(1, 'rgba(18,20,29,0)');
+    ctx.fillStyle = g; ctx.fillRect(0, 0, this.w * .55, this.h);
+
+    // core: rotating hexagons
+    this.angle += reduced ? 0 : 0.002 + I * 0.02;
+    const glow = ctx.createRadialGradient(c.x, c.y, 0, c.x, c.y, 120);
+    glow.addColorStop(0, `rgba(${ACC},${.12 + I * .25})`); glow.addColorStop(1, `rgba(${ACC},0)`);
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(c.x, c.y, 120, 0, Math.PI * 2); ctx.fill();
+    const hex = (r, rot, color, lw) => {
+      ctx.beginPath();
+      for (let i = 0; i <= 6; i++) { const a = rot + (i * Math.PI) / 3; ctx.lineTo(c.x + Math.cos(a) * r, c.y + Math.sin(a) * r); }
+      ctx.strokeStyle = color; ctx.lineWidth = lw; ctx.stroke();
+    };
+    // Hexagons spin in the band between the countdown text and the progress ring.
+    ctx.shadowBlur = 16; ctx.shadowColor = `rgba(${ACC},.8)`;
+    hex(68 * c.s, this.angle, `rgba(${ACC},${.35 + I * .5})`, 1.6);
+    ctx.shadowColor = `rgba(${SEC},.8)`;
+    hex(60 * c.s, -this.angle * 1.7, `rgba(${SEC},${.3 + I * .5})`, 1.3);
+    ctx.shadowBlur = 0;
+    const disc = ctx.createRadialGradient(c.x, c.y, 30 * c.s, c.x, c.y, 52 * c.s);
+    disc.addColorStop(0, 'rgba(14,15,22,.96)'); disc.addColorStop(1, 'rgba(14,15,22,0)');
+    ctx.fillStyle = disc; ctx.beginPath(); ctx.arc(c.x, c.y, 52 * c.s, 0, Math.PI * 2); ctx.fill();
+
+    for (const r of this.rings) {
+      r.r += 3.2; r.a *= .965;
+      ctx.beginPath(); ctx.arc(c.x, c.y, r.r, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(${r.color},${r.a})`; ctx.lineWidth = 2; ctx.stroke();
+    }
+    this.rings = this.rings.filter((r) => r.a > .02);
+    for (const s of this.sparks) {
+      s.x += s.vx; s.y += s.vy; s.vx *= .97; s.vy *= .97; s.life -= .014;
+      ctx.fillStyle = `rgba(${s.color},${Math.max(0, s.life)})`;
+      ctx.fillRect(s.x, s.y, 2.2, 2.2);
+    }
+    this.sparks = this.sparks.filter((s) => s.life > 0);
+    requestAnimationFrame(() => this.frame());
+  },
+};
+
+// ================= CHARTS =================
+function canvasCtx(cv) {
+  const r = cv.getBoundingClientRect(), dpr = devicePixelRatio || 1;
+  if (!r.width) return null;
+  cv.width = r.width * dpr; cv.height = r.height * dpr;
+  const ctx = cv.getContext('2d'); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  return { ctx, w: r.width, h: r.height };
+}
+const tipBox = $('tipBox');
+function showTip(e, html) { tipBox.innerHTML = html; tipBox.style.display = 'block'; tipBox.style.left = e.clientX + 14 + 'px'; tipBox.style.top = e.clientY - 10 + 'px'; }
+const hideTip = () => (tipBox.style.display = 'none');
+const hover = { hr: null, bt: null };
+
+function grid(ctx, w, h, pad, max, fmt) {
+  ctx.font = '11px ' + SANS;
+  ctx.textBaseline = 'middle';
+  for (let i = 0; i <= 4; i++) {
+    const y = pad.t + ((h - pad.t - pad.b) * i) / 4;
+    ctx.strokeStyle = 'rgba(255,255,255,.05)'; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(pad.l, y); ctx.lineTo(w - pad.r, y); ctx.stroke();
+    ctx.fillStyle = '#5b5a69'; ctx.textAlign = 'right';
+    ctx.fillText(fmt(max * (1 - i / 4)), pad.l - 8, y);
+  }
+}
+
+function drawHashrate() {
+  const c = canvasCtx($('hrCv')); if (!c) return;
+  const { ctx, w, h } = c, pad = { l: 64, r: 10, t: 10, b: 24 };
+  const pts = S.history;
+  if (pts.length < 2) {
+    ctx.fillStyle = '#5b5a69'; ctx.font = '13px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('Collecting samples… (one every 5 seconds)', w / 2, h / 2); return;
+  }
+  const max = Math.max(1, ...pts.map((p) => Math.max(p.miner, p.network))) * 1.15;
+  grid(ctx, w, h, pad, max, rate);
+  const t0 = pts[0].t, t1 = pts[pts.length - 1].t;
+  const X = (t) => pad.l + ((t - t0) / Math.max(1, t1 - t0)) * (w - pad.l - pad.r);
+  const Y = (v) => pad.t + (1 - v / max) * (h - pad.t - pad.b);
+  const line = (key, color, fill, dash) => {
+    ctx.beginPath();
+    pts.forEach((p, i) => (i ? ctx.lineTo(X(p.t), Y(p[key])) : ctx.moveTo(X(p.t), Y(p[key]))));
+    ctx.setLineDash(dash || []); ctx.strokeStyle = color; ctx.lineWidth = 2; ctx.lineJoin = 'round'; ctx.stroke(); ctx.setLineDash([]);
+    if (fill) {
+      ctx.lineTo(X(t1), h - pad.b); ctx.lineTo(X(t0), h - pad.b); ctx.closePath();
+      const g = ctx.createLinearGradient(0, pad.t, 0, h - pad.b);
+      g.addColorStop(0, fill); g.addColorStop(1, `rgba(${ACC},0)`); ctx.fillStyle = g; ctx.fill();
+    }
+  };
+  line('network', `rgb(${SEC})`, null, [5, 4]);
+  line('miner', `rgb(${ACC})`, `rgba(${ACC},.28)`);
+  ctx.fillStyle = '#5b5a69'; ctx.textAlign = 'left'; ctx.fillText(`${dur((t1 - t0) / 1000)} ago`, pad.l, h - 9);
+  ctx.textAlign = 'right'; ctx.fillText('now', w - pad.r, h - 9);
+  if (hover.hr) {
+    const mx = hover.hr.x;
+    let best = pts[0]; for (const p of pts) if (Math.abs(X(p.t) - mx) < Math.abs(X(best.t) - mx)) best = p;
+    const x = X(best.t);
+    ctx.strokeStyle = 'rgba(255,255,255,.2)'; ctx.beginPath(); ctx.moveTo(x, pad.t); ctx.lineTo(x, h - pad.b); ctx.stroke();
+    for (const [k, col] of [['miner', `rgb(${ACC})`], ['network', `rgb(${SEC})`]]) {
+      ctx.fillStyle = col; ctx.beginPath(); ctx.arc(x, Y(best[k]), 4, 0, Math.PI * 2); ctx.fill();
+    }
+    showTip(hover.hr.e, `<b>${new Date(best.t).toLocaleTimeString()}</b> · block #${best.height}<br><span style="color:#ff7a45">●</span> You ${rate(best.miner)}<br><span style="color:#3ee6d4">●</span> Network ${rate(best.network)}`);
+  }
+}
+
+function drawBlockTimes() {
+  const c = canvasCtx($('btCv')); if (!c || !S.info) return;
+  const { ctx, w, h } = c, pad = { l: 40, r: 10, t: 10, b: 24 };
+  const bs = [...S.blocks].reverse(); // oldest → newest
+  const items = [];
+  for (let i = 1; i < bs.length; i++) if (bs[i].height > 1) items.push({ h: bs[i].height, s: bs[i].time - bs[i - 1].time });
+  const data = items.slice(-40);
+  if (!data.length) return;
+  const target = S.info.targetBlockTime;
+  const max = Math.max(target * 2, ...data.map((d) => d.s)) * 1.1;
+  grid(ctx, w, h, pad, max, (v) => Math.round(v) + 's');
+  const bw = (w - pad.l - pad.r) / data.length;
+  const Y = (v) => pad.t + (1 - v / max) * (h - pad.t - pad.b);
+  data.forEach((d, i) => {
+    const x = pad.l + i * bw + bw * .18, y = Y(d.s), bh = h - pad.b - y;
+    const col = d.s <= target ? [`rgba(${SEC},.9)`, `rgba(${SEC},.25)`] : [`rgba(${ACC},.95)`, `rgba(${ACC},.3)`];
+    const g = ctx.createLinearGradient(0, y, 0, h - pad.b); g.addColorStop(0, col[0]); g.addColorStop(1, col[1]);
+    ctx.fillStyle = g;
+    const hov = hover.bt && hover.bt.x >= pad.l + i * bw && hover.bt.x < pad.l + (i + 1) * bw;
+    ctx.globalAlpha = hover.bt && !hov ? .45 : 1;
+    ctx.beginPath(); ctx.roundRect(x, y, bw * .64, Math.max(2, bh), [4, 4, 1, 1]); ctx.fill();
+    ctx.globalAlpha = 1;
+    if (hov) showTip(hover.bt.e, `<b>Block #${d.h}</b><br>${d.s}s after the previous block`);
+  });
+  const ty = Y(target);
+  ctx.setLineDash([4, 4]); ctx.strokeStyle = 'rgba(255,255,255,.45)'; ctx.beginPath(); ctx.moveTo(pad.l, ty); ctx.lineTo(w - pad.r, ty); ctx.stroke(); ctx.setLineDash([]);
+  ctx.fillStyle = 'rgba(255,255,255,.6)'; ctx.textAlign = 'right'; ctx.fillText(`target ${target}s`, w - pad.r, ty - 8);
+  ctx.fillStyle = '#5b5a69'; ctx.textAlign = 'left'; ctx.fillText(`#${data[0].h}`, pad.l, h - 9);
+  ctx.textAlign = 'right'; ctx.fillText(`#${data[data.length - 1].h}`, w - pad.r, h - 9);
+}
+function drawCharts() { if ($('v-dash').classList.contains('on')) { drawHashrate(); drawBlockTimes(); } }
+for (const [id, key] of [['hrCv', 'hr'], ['btCv', 'bt']]) {
+  const cv = $(id);
+  cv.addEventListener('mousemove', (e) => { hover[key] = { x: e.offsetX, e }; drawCharts(); });
+  cv.addEventListener('mouseleave', () => { hover[key] = null; hideTip(); drawCharts(); });
+}
+
+// ================= NETWORK MAP =================
+const net = {
+  cv: $('netCv'), packets: [], w: 0, h: 0, dpr: 1, t: 0,
+  resize() {
+    const r = this.cv.getBoundingClientRect(); if (!r.width) return;
+    this.dpr = devicePixelRatio || 1; this.w = r.width; this.h = r.height;
+    this.cv.width = r.width * this.dpr; this.cv.height = r.height * this.dpr;
+  },
+  layout() {
+    const cx = this.w / 2, cy = this.h / 2, R = Math.min(this.w, this.h) * .36;
+    const peers = S.peers.map((p, i, a) => {
+      const ang = -Math.PI / 2 + (i / Math.max(1, a.length)) * Math.PI * 2;
+      return { ...p, x: cx + Math.cos(ang) * R, y: cy + Math.sin(ang) * R };
+    });
+    return { cx, cy, R, peers };
+  },
+  pulse(dir) { S.peers.forEach((p, i) => p.connected && this.packets.push({ i, dir, k: 0, big: true })); },
+  frame() {
+    requestAnimationFrame(() => this.frame());
+    if (!$('v-network').classList.contains('on') || !this.w) return;
+    this.t++;
+    const ctx = this.cv.getContext('2d');
+    ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0); ctx.clearRect(0, 0, this.w, this.h);
+    const { cx, cy, R, peers } = this.layout();
+    ctx.setLineDash([3, 6]); ctx.strokeStyle = 'rgba(255,255,255,.07)';
+    ctx.beginPath(); ctx.arc(cx, cy, R, 0, Math.PI * 2); ctx.stroke(); ctx.setLineDash([]);
+    // heartbeat packets
+    if (!reduced && this.t % 50 === 0) peers.forEach((p, i) => p.connected && this.packets.push({ i, dir: Math.random() < .5 ? 'in' : 'out', k: 0 }));
+    for (const p of peers) {
+      const g = ctx.createLinearGradient(cx, cy, p.x, p.y);
+      g.addColorStop(0, `rgba(${ACC},.5)`); g.addColorStop(1, p.connected ? `rgba(${SEC},.5)` : 'rgba(255,255,255,.08)');
+      ctx.strokeStyle = g; ctx.lineWidth = p.connected ? 1.6 : 1; ctx.setLineDash(p.connected ? [] : [4, 5]);
+      ctx.beginPath(); ctx.moveTo(cx, cy); ctx.lineTo(p.x, p.y); ctx.stroke(); ctx.setLineDash([]);
+    }
+    for (const pk of this.packets) {
+      const p = peers[pk.i]; if (!p) { pk.k = 2; continue; }
+      pk.k += pk.big ? .018 : .012;
+      const k = pk.dir === 'in' ? pk.k : 1 - pk.k;
+      const x = p.x + (cx - p.x) * k, y = p.y + (cy - p.y) * k;
+      ctx.shadowBlur = 14; ctx.shadowColor = pk.dir === 'in' ? `rgb(${SEC})` : `rgb(${ACC})`;
+      ctx.fillStyle = pk.dir === 'in' ? '#7ff5ea' : '#ffb38a';
+      ctx.beginPath(); ctx.arc(x, y, pk.big ? 4.5 : 2.4, 0, Math.PI * 2); ctx.fill(); ctx.shadowBlur = 0;
+    }
+    this.packets = this.packets.filter((p) => p.k < 1);
+    const node = (x, y, r, col, glowA) => {
+      const g = ctx.createRadialGradient(x, y, 0, x, y, r * 3);
+      g.addColorStop(0, col.replace('A', glowA)); g.addColorStop(1, col.replace('A', 0));
+      ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r * 3, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#0e1018'; ctx.strokeStyle = col.replace('A', 1); ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    };
+    ctx.textAlign = 'center'; ctx.textBaseline = 'top';
+    for (const p of peers) {
+      node(p.x, p.y, 13, p.connected ? `rgba(${SEC},A)` : 'rgba(120,120,140,A)', p.connected ? .35 : .1);
+      ctx.fillStyle = '#eeedf3'; ctx.font = '600 12px ' + MONO;
+      ctx.fillText(p.address, p.x, p.y + 22);
+      ctx.fillStyle = '#8d8c9c'; ctx.font = '11px sans-serif';
+      ctx.fillText(p.banned ? 'banned' : p.connected ? `block #${p.height}` : 'offline', p.x, p.y + 38);
+    }
+    const pulse = 1 + Math.sin(this.t / 30) * .06;
+    node(cx, cy, 24 * pulse, `rgba(${ACC},A)`, .45);
+    ctx.fillStyle = '#ffb38a'; ctx.font = '800 13px sans-serif'; ctx.textBaseline = 'middle'; ctx.fillText('YOU', cx, cy);
+    ctx.textBaseline = 'top'; ctx.fillStyle = '#eeedf3'; ctx.font = '600 12px sans-serif';
+    ctx.fillText(S.info ? `block #${S.info.height}` : '', cx, cy + 34);
+    if (!peers.length) {
+      ctx.fillStyle = '#8d8c9c'; ctx.font = '13px sans-serif';
+      ctx.fillText(this.w < 560 ? 'No peers yet — see Connect below' : 'No peers yet — start a node on another PC with the command on the right.', cx, cy + R + 20 > this.h - 20 ? this.h - 30 : cy + R + 10);
+    }
+  },
+};
+
+// ================= DATA & RENDER =================
+async function poll() {
+  try {
+    S.info = await api('/api/info');
+  } catch {
+    $('dot').classList.remove('on'); $('status').textContent = 'node offline — run npm start';
+    return;
+  }
+  const i = S.info;
+  if (i.ticker !== TK || document.title !== i.coin) {
+    TK = i.ticker;
+    document.title = i.coin;
+    document.querySelectorAll('.tk').forEach((e) => (e.textContent = i.ticker));
+    document.querySelectorAll('.coin-name').forEach((e) => (e.textContent = i.coin));
+  }
+  $('dot').classList.add('on');
+  $('status').textContent = `online · #${i.height.toLocaleString()} · ${i.peers} peer${i.peers === 1 ? '' : 's'}`;
+
+  if (i.tipHash !== S.tip) {
+    const known = new Set(S.blocks.map((b) => b.hash));
+    S.blocks = await api('/api/blocks?limit=60');
+    await loadNames();
+    await loadWallet();
+    loadProfile();
+    if (S.loaded) for (const b of S.blocks.filter((b) => !known.has(b.hash)).reverse()) newBlock(b);
+    S.tip = i.tipHash;
+    renderChain(); renderExplorer(); drawBlockTimes();
+  }
+  try { S.peers = await api('/api/peers'); } catch {}
+  if ($('v-network').classList.contains('on') || !S.inet) loadInternet();
+  renderStats(); renderNetworkSide();
+  if ($('v-explorer').classList.contains('on')) renderMempool();
+  S.loaded = true;
+}
+
+async function pollHistory() {
+  try { S.history = await api('/api/history'); drawHashrate(); } catch {}
+}
+
+function newBlock(b) {
+  const mine = S.my.has(b.miner);
+  reactor.burst(mine);
+  net.pulse(mine ? 'out' : 'in');
+  if (mine) sound.play('block');
+  // No pop-up per block: they arrive every ~5 s. Payments get pop-ups instead (see loadWallet).
+}
+
+function renderStats() {
+  const i = S.info;
+  const minerRate = i.miners.reduce((s, m) => s + m.hashrate, 0);
+  const paused = i.miningPower === 0;
+  reactor.rate = paused ? 0 : minerRate;
+  sound.hum(reactor.rate > 0);
+  document.querySelectorAll('#power button').forEach((b) => b.classList.toggle('on', Number(b.dataset.power) === i.miningPower));
+  $('power').hidden = !i.miners.length;
+  const [v, u] = rateParts(minerRate);
+  $('rate').innerHTML = !i.miners.length ? 'Idle' : paused ? 'Paused' : `${v}<small>${u}</small>`;
+  $('dev').textContent = i.miners.length ? i.miners.map((m) => m.device).join(' + ') : 'No miner running — start one with  npm run mine';
+  $('mineDot').classList.toggle('on', !!i.miners.length && !paused);
+  $('reactor').classList.toggle('idle', !i.miners.length || paused);
+  $('mineLabel').textContent = !i.miners.length ? 'Miner offline' : paused ? 'Paused · tap a level to resume'
+    : `Mining · ${i.miningPower < 100 ? i.miningPower + '% power' : 'full power'}`;
+  $('curBlock').textContent = '#' + (i.height + 1).toLocaleString();
+
+  // ring: time since last block vs expected block time
+  const work = i.difficulty * 2 ** 8; // difficulty 1 = 256 guesses
+  const netRate = Math.max(i.networkHashrate, minerRate);
+  const expected = netRate ? work / netRate : i.targetBlockTime;
+  const elapsed = now() - i.tipTime;
+  const k = Math.min(1, elapsed / expected);
+  $('ringArc').style.strokeDashoffset = 477.5 * (1 - k);
+  if (elapsed <= expected) { $('ringBig').textContent = '~' + dur(expected - elapsed); $('ringSmall').textContent = 'to next block'; }
+  else { $('ringBig').textContent = '+' + dur(elapsed - expected); $('ringSmall').textContent = 'unlucky · any second'; }
+
+  $('sHeight').textContent = i.height.toLocaleString();
+  $('sAge').textContent = 'last block ' + ago(i.tipTime);
+  $('sNet').textContent = rate(i.networkHashrate);
+  $('sAvg').textContent = i.averageBlockTime ? `avg ${i.averageBlockTime.toFixed(1)}s / block` : '—';
+  $('sDiff').textContent = num(i.difficulty);
+  $('sWork').textContent = num(work) + ' hashes / block';
+  $('sReward').textContent = coins(i.nextReward) + ' ' + TK;
+  $('sHalv').textContent = 'halving in ' + (i.halvingInterval - ((i.height + 1) % i.halvingInterval)).toLocaleString() + ' blocks';
+  const connected = S.peers.filter((p) => p.connected).length;
+  $('sPeers').textContent = connected;
+  $('sPeersSub').textContent = i.p2pEnabled ? `${S.peers.length} known` : 'networking off';
+  $('sSupply').textContent = num(i.supply / COIN);
+  $('supplyBar').style.width = Math.max(.5, (i.supply / COIN / 21e6) * 100) + '%';
+  $('mempoolNote').textContent = i.mempool ? `${i.mempool} transaction${i.mempool > 1 ? 's' : ''} waiting` : 'mempool empty';
+}
+
+function renderChain() {
+  const el = $('chain');
+  const prev = new Set([...el.children].map((c) => c.dataset.hash));
+  const blocks = S.blocks.slice(0, 16).reverse();
+  el.innerHTML = blocks.map((b, idx) => `
+    <div class="blk ${idx === blocks.length - 1 ? 'tip' : ''} ${prev.size && !prev.has(b.hash) ? 'enter' : ''}" data-block="${b.height}" data-hash="${b.hash}">
+      ${S.my.has(b.miner) ? '<span class="you">YOU</span>' : ''}
+      <div class="h num">#${b.height.toLocaleString()}</div>
+      <div class="hash">${b.hash.slice(0, 8)}…${b.hash.slice(-4)}</div>
+      <div class="ft"><span>${b.txCount} tx</span><span>${dur(now() - b.time)}</span></div>
+    </div>`).join('');
+  el.scrollLeft = el.scrollWidth;
+}
+
+async function loadWallet() {
+  S.wallet = await api('/api/wallet');
+  S.my = new Set(S.wallet.map((k) => k.address));
+  const total = S.wallet.reduce((s, k) => s + k.balance, 0);
+  countTo($('balBig'), total, (v) => `${coins(v, 2)}<small>${TK}</small>`);
+  countTo($('wTotal'), total, (v) => `${coins(v, 4)}<small>${TK}</small>`);
+  $('chipAddrs').textContent = S.wallet.length;
+  $('wList').innerHTML = S.wallet.map((k) => `
+    <div class="addr-card">
+      <div class="top"><span class="lbl">${esc(k.label)}</span><span class="amt num">${coins(k.balance, 4)}</span></div>
+      <div class="a mono"><span>${k.address}</span><button class="btn ghost sm" data-copy="${k.address}">Copy</button><button class="btn ghost sm" data-go="${k.address}">History</button></div>
+    </div>`).join('');
+  const sel = $('fFrom'), keep = sel.value;
+  sel.innerHTML = S.wallet.map((k) => `<option value="${k.address}">${esc(k.label)} — ${coins(k.balance, 4)} ${TK}</option>`).join('');
+  if (keep) sel.value = keep;
+
+  // activity across all wallet addresses
+  const [views, stats] = await Promise.all([
+    Promise.all(S.wallet.map((k) => api('/api/address/' + k.address + '?skipRewards=1'))),
+    api('/api/wallet/stats'),
+  ]);
+  const seen = new Map();
+  for (const v of views) for (const t of [...v.pending, ...v.history]) seen.set(t.txid, t);
+  S.activity = [...seen.values()].map((t) => {
+    const inc = S.my.has(t.to) ? t.amount : 0;
+    const out = S.my.has(t.from) ? t.amount + t.fee : 0;
+    const kind = t.from === 'coinbase' ? (t.height === 0 ? 'carry' : 'mint') : inc && out ? 'self' : inc ? 'recv' : 'send';
+    return { ...t, delta: inc - out, kind };
+  }).sort((a, b) => (b.height ?? Infinity) - (a.height ?? Infinity) || 0);
+  S.stats = stats;
+  $('mined24').textContent = stats.mined24h.toLocaleString();
+  $('earn24').textContent = coins(stats.earned24h, 2) + ' ' + TK;
+  $('chipToday').innerHTML = `+<b>${coins(stats.earned24h, 2)}</b> today`;
+  // Pop-up for payments that arrived since the last refresh.
+  const fresh = S.activity.filter((t) => t.kind === 'recv' && !S.seenTx.has(t.txid));
+  if (S.walletLoaded) for (const t of fresh.slice(0, 3)) { toast(`Received ${coins(t.amount)} ${TK}`, (t.memo ? `“${t.memo}” · ` : '') + 'from ' + who(t.from, 8), 'recv', '↓'); sound.play('coin'); }
+  for (const t of S.activity) S.seenTx.add(t.txid);
+  S.walletLoaded = true;
+  renderFeed();
+}
+
+function renderFeed() {
+  const titles = { mint: 'Block reward', carry: 'Carried over to the new chain', recv: 'Received', send: 'Sent', self: 'Moved between your addresses' };
+  const icons = { carry: '⇪', mint: '⬢', recv: '↓', send: '↑', self: '⇄' };
+  const items = S.activity.slice(0, 60);
+  const st = S.stats;
+  const summary = st && st.mined24h ? `
+    <div class="item" data-nav="dash"><div class="ico mint">⬢</div>
+      <div><div class="t">Mining rewards</div><div class="d">${st.mined24h.toLocaleString()} blocks mined in the last 24 hours</div></div>
+      <div class="v num in">+${coins(st.earned24h, 2)}<small>today</small></div></div>` : '';
+  $('feed').innerHTML = summary + (items.length ? items.map((t) => `
+    <div class="item" data-tx="${t.txid}">
+      <div class="ico ${t.kind === 'carry' ? 'self' : t.kind}">${icons[t.kind]}</div>
+      <div><div class="t">${titles[t.kind]}${t.height === null ? '<span class="tag c">PENDING</span>' : ''}</div>
+        <div class="d">${t.kind === 'carry' ? 'same coins, fresh chain' : t.kind === 'mint' ? `block #${t.height}` : t.kind === 'send' ? 'to ' + esc(who(t.to, 8)) : t.kind === 'recv' ? 'from ' + esc(who(t.from, 8)) : 'fee only'}${t.memo ? ' · “' + esc(t.memo) + '”' : ''}</div></div>
+      <div class="v num ${t.delta >= 0 ? 'in' : 'out'}">${t.delta >= 0 ? '+' : '−'}${coins(Math.abs(t.delta), 4)}<small>${t.time ? ago(t.time) : 'waiting for a block'}</small></div>
+    </div>`).join('') : (summary ? '' : '<div class="empty">No activity yet — start mining!</div>'));
+}
+
+function blockRow(b) {
+  return `<tr data-block="${b.height}"><td><b>#${b.height.toLocaleString()}</b></td><td class="muted">${ago(b.time)}</td><td>${b.txCount}</td>
+    <td>${coins(b.reward, 4)}</td><td class="muted">${num(b.difficulty)}</td>
+    <td class="mono">${b.height ? esc(who(b.miner, 6)) : 'genesis'}${S.my.has(b.miner) ? '<span class="tag">YOU</span>' : ''}</td>
+    <td class="mono muted">${short(b.hash, 8)}</td></tr>`;
+}
+function renderExplorer() { $('xBlocks').innerHTML = [...S.blocks, ...S.older].map(blockRow).join(''); }
+$('moreBlocks').addEventListener('click', async () => {
+  const lowest = [...S.blocks, ...S.older].at(-1)?.height ?? 0;
+  if (lowest <= 0) return;
+  S.older.push(...(await api(`/api/blocks?from=${lowest - 1}&limit=50`)));
+  renderExplorer();
+});
+async function renderMempool() {
+  const mp = await api('/api/mempool');
+  $('xMempool').innerHTML = mp.length ? txTable(mp) : '<div class="empty">Empty — every transaction has been mined.</div>';
+}
+
+// ---------- internet ----------
+async function loadInternet() {
+  try { S.inet = await api('/api/network'); } catch { return; }
+  const n = S.inet, r = n.router || { state: 'off' };
+  document.querySelectorAll('#inetSwitch button').forEach((b) => b.classList.toggle('on', (b.dataset.inet === 'on') === !!n.openToInternet));
+  let cls = '', ic = '🏠', head = 'Home network only', sub = "Friends outside your home can't connect yet.";
+  let help = '';
+  if (n.reach?.reachable) { cls = 'good'; ic = '🌍'; head = 'Open to the internet'; sub = 'Checked by ' + esc(n.reach.checkedBy) + ': people anywhere can connect.'; }
+  else if (n.openToInternet && n.ipv6?.length && (r.state === 'failed' || r.cgnat)) {
+    cls = ''; ic = '🛰️'; head = 'Open over IPv6, waiting for a friend to confirm';
+    sub = 'Your provider shares its IPv4 address between customers (Starlink does this), so Hum uses your own IPv6 address instead. It turns fully green when the first friend connects.';
+    help = `<ol class="netsteps"><li>Friends need IPv6 on their internet too (most UK home broadband has it; they can check at test-ipv6.com).</li>
+      <li>Your IPv6 address can change when the Starlink dish restarts: this card always shows the current one.</li>
+      <li>Friend has no IPv6? They open port 7778 on their own router and you add their address under <b>Link another PC</b>.</li></ol>`;
+  }
+  else if (n.openToInternet && r.state === 'opening') { ic = '⏳'; head = 'Asking your router…'; sub = 'This takes a few seconds.'; }
+  else if (n.openToInternet && r.state === 'open' && r.cgnat) {
+    cls = 'warn'; ic = '⚠️'; head = 'Your provider blocks incoming connections';
+    sub = 'Your router got a shared address (CGNAT), so the internet can\'t reach it.';
+    help = '<ol class="netsteps"><li>Ask your internet provider for a public IPv4 address (some charge a small fee), or</li><li>join through a friend whose node is reachable: you can still connect out to them.</li></ol>';
+  } else if (n.openToInternet && r.state === 'open') {
+    cls = 'good'; ic = '🌍'; head = 'Router port open'; sub = 'Public address ' + esc(r.externalIp || '?') + '. Waiting for a peer outside your home to confirm it works.';
+  } else if (n.openToInternet && r.state === 'failed') {
+    cls = 'warn'; ic = '🛠️'; head = "Your router didn't open the port"; sub = esc(r.error || '');
+    help = `<p class="muted" style="font-size:13px;margin:10px 0 4px">Open it by hand instead (about 2 minutes):</p><ol class="netsteps">
+      <li>Open your router's settings page (usually <span class="mono">http://192.168.1.1</span>; the login is often on a sticker on the router).</li>
+      <li>Find <b>Port forwarding</b> (sometimes under NAT, Firewall or Advanced).</li>
+      <li>Add a rule: TCP port <b>${n.port}</b> → this PC, <span class="mono">${esc((n.homeAddresses[0] || '').split(':')[0] || 'this PC')}</span>, port <b>${n.port}</b>. Forward only this port.</li>
+      <li>Or switch on <b>UPnP</b> in the router settings, then flip the switch above again.</li></ol>`;
+  }
+  const st = $('inetState'); st.className = 'net-state ' + cls;
+  st.innerHTML = `<span class="ic">${ic}</span><span><b>${head}</b>${sub}</span>`;
+  $('inetHelp').innerHTML = help;
+  $('inetSub').textContent = n.publicIp ? 'public address ' + n.publicIp : n.openToInternet && n.ipv6?.length ? 'IPv6' : '';
+  const ip = n.publicIp || (r.state === 'open' && !r.cgnat ? r.externalIp : '');
+  const v4 = ip && !ip.includes(':') ? `${ip}:${n.port}` : '';
+  const target = n.openToInternet ? (v4 || n.ipv6?.[0] || '') : '';
+  const cmd = target;
+  $('inviteCmd').textContent = cmd || 'Open to the internet first to get your invite.';
+  $('inviteCopy').disabled = !cmd; $('inviteCopy').dataset.cmd = cmd;
+}
+
+function renderNetworkSide() {
+  const i = S.info;
+  const addr = i.p2pAddresses[0] || (i.p2pEnabled ? '—' : 'networking off');
+  $('myP2p').textContent = addr; $('myP2pCmd').textContent = addr;
+  const c = S.peers.filter((p) => p.connected).length;
+  $('netSub').textContent = `${c} connected · ${S.peers.length} known`;
+  $('peerList').innerHTML = S.peers.length ? S.peers.map((p) => `
+    <div class="peer-row"><span class="row"><span class="dot ${p.connected ? 'on' : ''}"></span><span class="mono">${esc(p.address)}</span>${p.banned ? '<span class="tag">BANNED</span>' : ''}</span>
+      <span class="row"><span class="muted num">${p.connected ? '#' + p.height : 'offline'}</span><button class="btn ghost sm" data-unpeer="${esc(p.address)}">Remove</button></span></div>`).join('')
+    : '<div class="empty" style="padding:12px 0">No peers yet</div>';
+}
+
+// ================= DETAILS =================
+function openModal(html) { $('modalBox').innerHTML = html; $('modal').classList.add('on'); }
+const closeBtn = '<button class="btn ghost sm" data-close>Close</button>';
+const addrLink = (a) => a === 'coinbase' ? '<span class="muted">new coins</span>' : `<a class="mono" data-go="${esc(a)}">${esc(who(a, 10))}</a>${S.my.has(a) ? '<span class="tag">YOU</span>' : ''}`;
+function txTable(txs, focus) {
+  return `<div class="scroll"><table><thead><tr><th>Tx</th><th>From</th><th>To</th><th>Amount</th><th>Fee</th><th>Block</th></tr></thead><tbody>` +
+    txs.map((t) => {
+      const dir = focus ? (t.to === focus && t.from !== focus ? 'in' : t.from === focus ? 'out' : '') : '';
+      return `<tr data-tx="${t.txid}"><td class="mono">${short(t.txid, 6)}</td><td>${addrLink(t.from)}</td><td>${addrLink(t.to)}</td>
+        <td class="${dir}">${dir === 'out' ? '−' : dir === 'in' ? '+' : ''}${coins(t.amount)}</td><td class="muted">${coins(t.fee)}</td>
+        <td>${t.height === null ? '<span class="tag c">PENDING</span>' : '#' + t.height}</td></tr>`;
+    }).join('') + '</tbody></table></div>';
+}
+async function showBlock(id) {
+  const b = await api('/api/block/' + id);
+  openModal(`<h3>Block #${b.height.toLocaleString()} ${closeBtn}</h3><dl>
+    <dt>Hash</dt><dd class="mono">${b.hash}</dd>
+    <dt>Previous</dt><dd class="mono">${b.height ? `<a data-block="${b.height - 1}">${b.header.prevHash}</a>` : b.header.prevHash}</dd>
+    <dt>Mined</dt><dd>${when(b.time)} · ${ago(b.time)}</dd>
+    <dt>Confirmations</dt><dd>${b.confirmations.toLocaleString()}</dd>
+    <dt>Miner</dt><dd>${addrLink(b.miner)}</dd>
+    <dt>Reward + fees</dt><dd>${coins(b.reward)} ${TK}</dd>
+    <dt>Difficulty</dt><dd>${num(b.difficulty)} <span class="muted">· bits 0x${b.header.bits.toString(16)}</span></dd>
+    <dt>Target</dt><dd class="mono">${b.header.target}</dd>
+    <dt>Nonce</dt><dd>${b.header.nonce.toLocaleString()}</dd>
+    <dt>Merkle root</dt><dd class="mono">${b.header.merkleRoot}</dd>
+    ${b.height === 0 ? `<dt>Genesis message</dt><dd>${esc(b.txs[0].memo)}</dd>` : ''}
+  </dl><h3 style="font-size:15px">Transactions (${b.txs.length})</h3>${txTable(b.txs)}`);
+}
+async function showTx(id) {
+  const t = await api('/api/tx/' + id);
+  openModal(`<h3>Transaction ${closeBtn}</h3><dl>
+    <dt>Tx id</dt><dd class="mono">${t.txid}</dd>
+    <dt>Status</dt><dd>${t.height === null ? '<span class="tag c">PENDING</span> waiting in the mempool' : `<span class="in">Confirmed</span> in <a data-block="${t.height}">block #${t.height}</a> · ${t.confirmations} confirmations`}</dd>
+    <dt>From</dt><dd>${addrLink(t.from)}</dd><dt>To</dt><dd>${addrLink(t.to)}</dd>
+    <dt>Amount</dt><dd><b>${coins(t.amount)} ${TK}</b></dd><dt>Fee</dt><dd>${coins(t.fee)} ${TK}</dd><dt>Nonce</dt><dd>${t.nonce}</dd>
+    <dt>Signature</dt><dd>${t.signature ? `<span class="qs">⚛ ${t.signature.scheme}</span> <span class="muted">post-quantum · ${t.signature.bytes.toLocaleString()} bytes</span>` : '<span class="muted">none (new coins)</span>'}</dd>
+    ${t.memo ? `<dt>Memo</dt><dd>${esc(t.memo)}</dd>` : ''}${t.time ? `<dt>Time</dt><dd>${when(t.time)}</dd>` : ''}
+  </dl>`);
+}
+async function showAddress(a) {
+  const d = await api('/api/address/' + a);
+  openModal(`<h3>Address ${closeBtn}</h3><dl>
+    <dt>Address</dt><dd class="mono">${d.address}${d.mine ? '<span class="tag">YOUR WALLET</span>' : ''}</dd>
+    <dt>Balance</dt><dd><b style="font-size:18px">${coins(d.balance)} ${TK}</b></dd><dt>Transactions sent</dt><dd>${d.nonce}</dd>
+  </dl>${d.pending.length ? `<h3 style="font-size:15px">Pending</h3>${txTable(d.pending, a)}` : ''}
+  <h3 style="font-size:15px">History <span class="muted" style="font-size:12px;font-weight:500">latest 100</span></h3>${d.history.length ? txTable(d.history, a) : '<div class="empty">No transactions</div>'}`);
+}
+async function search(q) {
+  q = q.trim().toLowerCase(); if (!q) return;
+  try {
+    if (/^#?\d+$/.test(q)) return await showBlock(q.replace('#', ''));
+    if (q.startsWith(S.info?.addressPrefix ?? 'hum')) return await showAddress(q);
+    if (/^[0-9a-f]{64}$/.test(q)) { try { return await showBlock(q); } catch { return await showTx(q); } }
+    throw new Error('Enter a block height, block hash, tx id or address');
+  } catch (e) { openModal(`<h3>Nothing found ${closeBtn}</h3><p class="muted">${esc(e.message)}</p>`); }
+}
+
+// ================= EVENTS =================
+document.addEventListener('click', async (e) => {
+  if (e.target === $('modal')) return $('modal').classList.remove('on');
+  const el = e.target.closest('[data-go],[data-block],[data-tx],[data-copy],[data-close],[data-unpeer],[data-nav],[data-power]');
+  if (!el) return;
+  const d = el.dataset;
+  if (d.power !== undefined) {
+    await api('/api/settings', { miningPower: Number(d.power) });
+    S.info = await api('/api/info');
+    return renderStats();
+  }
+  if (d.nav) return show(d.nav);
+  if (d.close !== undefined) return $('modal').classList.remove('on');
+  if (d.copy) { navigator.clipboard.writeText(d.copy); const t = el.textContent; el.textContent = 'Copied'; setTimeout(() => (el.textContent = t), 1200); return; }
+  if (d.unpeer) { await api('/api/peers/remove', { address: d.unpeer }); S.peers = await api('/api/peers'); return renderNetworkSide(); }
+  if (d.go) return showAddress(d.go);
+  if (d.block) return showBlock(d.block);
+  if (d.tx) return showTx(d.tx);
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') $('modal').classList.remove('on');
+  if (e.key === '/' && document.activeElement.tagName !== 'INPUT') { e.preventDefault(); $('q').focus(); }
+});
+$('searchForm').addEventListener('submit', (e) => { e.preventDefault(); search($('q').value); });
+$('copyMain').addEventListener('click', (e) => {
+  if (!S.wallet[0]) return;
+  navigator.clipboard.writeText(S.wallet[0].address);
+  e.target.textContent = 'Copied!'; setTimeout(() => (e.target.textContent = 'Copy address'), 1200);
+});
+$('newAddr').addEventListener('click', async () => {
+  const label = prompt('Name for the new address', 'Savings');
+  if (label === null) return;
+  await api('/api/wallet/new', { label });
+  await loadWallet();
+});
+$('maxBtn').addEventListener('click', () => {
+  const k = S.wallet.find((w) => w.address === $('fFrom').value);
+  const fee = Math.round(parseFloat($('fFee').value || '0') * COIN);
+  if (k) $('fAmount').value = coins(Math.max(0, k.balance - fee)).replace(/,/g, '');
+});
+$('sendForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = $('sendMsg'); msg.className = 'msg'; msg.textContent = 'Signing…';
+  try {
+    const r = await api('/api/wallet/send', { from: $('fFrom').value, to: $('fTo').value.trim(), amount: $('fAmount').value.trim(), fee: $('fFee').value.trim(), memo: $('fMemo').value });
+    msg.className = 'msg ok'; msg.innerHTML = `Sent ${esc(r.amount)} ${TK} — <a data-tx="${r.txid}">${short(r.txid, 8)}</a> confirms in the next block.`;
+    toast('Transaction sent', `${r.amount} ${TK} to ${who(r.to, 8)} · waiting for a block`, 'recv', '↑');
+    sound.play('send');
+    $('fAmount').value = ''; $('fMemo').value = '';
+    await loadWallet();
+  } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
+});
+document.querySelectorAll('#inetSwitch button').forEach((b) => b.addEventListener('click', async () => {
+  const on = b.dataset.inet === 'on';
+  if (on === !!S.inet?.openToInternet) return;
+  const msg = $('inetMsg'); msg.className = 'msg'; msg.textContent = on ? 'Asking your router to open port 7778…' : 'Closing…';
+  try {
+    await api('/api/network/internet', { on });
+    msg.textContent = '';
+  } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
+  loadInternet();
+}));
+$('shareBtn').addEventListener('click', async () => {
+  const msg = $('shareMsg'); msg.className = 'msg'; msg.textContent = 'Packing…';
+  try {
+    const r = await api('/api/share', {});
+    msg.className = 'msg ok';
+    msg.innerHTML = `Saved to your Desktop: <b>${esc(r.path.split(/[\\/]/).pop())}</b> (${(r.bytes / 1e6).toFixed(1)} MB)${r.seeds.length ? ' with your address built in' : ''}. <a id="shareShow" href="#">Show in folder</a>`;
+    $('shareShow').addEventListener('click', (e) => { e.preventDefault(); api('/api/share/show', {}); });
+    toast('Package ready', 'Hum-for-friends.zip is on your Desktop', '', '📦');
+  } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
+});
+$('inviteCopy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('inviteCopy').dataset.cmd); toast('Address copied', 'Send it to a friend with the Hum package', '', '🌍'); }
+  catch { $('inetMsg').className = 'msg err'; $('inetMsg').textContent = 'Copy blocked by the browser: select the text and copy it.'; }
+});
+$('peerForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = $('peerMsg');
+  try {
+    const r = await api('/api/peers', { address: $('peerAddr').value });
+    msg.className = 'msg ok'; msg.textContent = `Added ${r.address} — connecting…`; $('peerAddr').value = ''; $('peerBtn').disabled = true;
+    S.peers = await api('/api/peers'); renderNetworkSide();
+  } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
+});
+
+new ResizeObserver(() => { reactor.resize(); drawCharts(); net.resize(); }).observe(document.body);
+reactor.resize(); reactor.frame(); net.resize(); net.frame();
+// Installable app: Chrome/Edge offer an install prompt; the service worker needs a secure origin
+// (127.0.0.1 counts; a phone on http://<PC IP> uses "Add to Home screen" instead).
+let installEvent = null;
+addEventListener('beforeinstallprompt', (e) => { e.preventDefault(); installEvent = e; $('installBtn').hidden = false; });
+$('installBtn').addEventListener('click', async () => {
+  if (!installEvent) return;
+  installEvent.prompt();
+  await installEvent.userChoice;
+  installEvent = null;
+  $('installBtn').hidden = true;
+});
+addEventListener('appinstalled', () => { $('installBtn').hidden = true; toast('App installed', 'Open it from your Start menu or home screen', 'recv', '✓'); });
+if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
+
+show(['dash', 'wallet', 'explorer', 'network', 'me'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dash');
+// ================= PHONE PAIRING =================
+// The phone dashboard runs on its own port; the PC one on 127.0.0.1 only.
+if (location.hostname !== '127.0.0.1' && location.hostname !== 'localhost') document.body.classList.add('on-phone');
+let pairTimer = null;
+async function showPairing() {
+  let r;
+  try { r = await api('/api/phone/pair', {}); } catch (err) { return openModal(`<h3>Can't make a code</h3><p class="muted">${esc(err.message)}</p><button class="btn ghost" data-close>Close</button>`); }
+  let left = r.expiresIn;
+  openModal(`<h3 style="text-align:center">📱 Open ${esc(S.info?.coin ?? 'Hum')} on your phone</h3>
+    <div class="qr">${r.svg}</div>
+    <ol class="steps">
+      <li>Join <b>the same Wi-Fi</b> as this PC.</li>
+      <li>Point your <b>camera</b> at the code and tap the link.</li>
+      <li>Then <b>Share → Add to Home Screen</b> (iPhone) or <b>⋮ → Add to Home screen</b> (Android) to get the app icon.</li>
+    </ol>
+    <p class="muted" style="font-size:12px;text-align:center">Works once · expires in <b id="pairLeft">10:00</b><br>
+      No camera? Open <span class="mono">${esc(r.url.split('/pair')[0])}</span> and enter the password <span class="mono">${esc(r.password)}</span></p>
+    <div style="display:flex;gap:10px"><button class="btn ghost" id="pairNew" style="flex:1">New code</button><button class="btn primary" data-close style="flex:1">Done</button></div>`);
+  $('pairNew').onclick = showPairing;
+  clearInterval(pairTimer);
+  pairTimer = setInterval(() => {
+    left--;
+    const el = $('pairLeft');
+    if (!el || !$('modal').classList.contains('on')) return clearInterval(pairTimer);
+    el.textContent = left > 0 ? `${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}` : 'expired';
+  }, 1000);
+}
+$('pairBtn').addEventListener('click', showPairing);
+$('phoneBtn').addEventListener('click', showPairing);
+$('peerAddr').addEventListener('input', () => { $('peerBtn').disabled = !$('peerAddr').value.trim(); });
+
+// ================= ME: profile, @name, achievements, style =================
+const AVATARS = ['🦊', '🐸', '🐼', '🐙', '🦄', '🐲', '👾', '🤖', '👻', '😎', '🍕', '🎧', '🚀', '⚡', '🌈', '🔥', '💎', '🛹'];
+let chosenAvatar = AVATARS[0];
+let PROFILE = null;
+$('cEmojis').innerHTML = AVATARS.map((e) => `<button type="button" data-av="${e}">${e}</button>`).join('');
+$('memoChips').innerHTML = ['🔥', '🎉', '🍕', '🎮', '💸', '🙏', '🫶', '🚀', '😂', '👀'].map((e) => `<button type="button" data-memo="${e}">${e}</button>`).join('');
+$('themes').innerHTML = Object.entries(THEMES).map(([id, t]) =>
+  `<button type="button" class="theme${store.get('hum.theme', 'ember') === id ? ' on' : ''}" data-theme="${id}"><i style="background:linear-gradient(135deg,rgb(${t.acc}),rgb(${t.sec}))"></i>${t.name}</button>`).join('');
+const pickAvatar = (e) => { chosenAvatar = e; document.querySelectorAll('#cEmojis button').forEach((b) => b.classList.toggle('on', b.dataset.av === e)); };
+pickAvatar(chosenAvatar);
+$('sfxTog').checked = sound.sfx();
+$('humTog').checked = sound.humOn();
+
+document.addEventListener('click', (e) => {
+  const b = e.target.closest('[data-av],[data-memo],[data-theme]');
+  if (!b) return;
+  if (b.dataset.av) pickAvatar(b.dataset.av);
+  if (b.dataset.memo) { const m = $('fMemo'); m.value = (m.value + b.dataset.memo).slice(0, 80); m.focus(); }
+  if (b.dataset.theme) applyTheme(b.dataset.theme);
+});
+$('sfxTog').addEventListener('change', (e) => { store.set('hum.sfx', e.target.checked ? 1 : 0); if (e.target.checked) { sound.ensure(); sound.play('coin'); } });
+$('humTog').addEventListener('change', (e) => { store.set('hum.hum', e.target.checked ? 1 : 0); sound.ensure(); sound.hum(reactor.rate > 0); });
+
+function nameHint() {
+  const v = $('cName').value.toLowerCase().replace(/[^a-z0-9_]/g, '').slice(0, 15);
+  if ($('cName').value !== v) $('cName').value = v;
+  const h = $('cHint'), taken = NAMES.byName.get(v);
+  if (!v) { h.className = 'hint'; h.textContent = '3–15 letters, numbers or _'; }
+  else if (v.length < 3) { h.className = 'hint bad'; h.textContent = 'At least 3 characters'; }
+  else if (taken && !S.my.has(taken.address)) { h.className = 'hint bad'; h.textContent = `@${v} is taken by ${taken.avatar} — try another`; }
+  else if (taken) { h.className = 'hint ok'; h.textContent = `@${v} is yours: claim it again to change your avatar`; }
+  else { h.className = 'hint ok'; h.textContent = `@${v} is free ✨`; }
+}
+$('cName').addEventListener('input', nameHint);
+$('claimForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = $('claimMsg');
+  msg.className = 'msg'; msg.textContent = 'Signing…';
+  try {
+    const r = await api('/api/names/claim', { name: $('cName').value, avatar: chosenAvatar });
+    msg.className = 'msg ok'; msg.textContent = `Claiming ${r.avatar} @${r.name}: it's yours as soon as the next block lands (a few seconds).`;
+    sound.play('send');
+    await loadWallet(); loadProfile();
+  } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
+});
+
+$('fTo').addEventListener('input', () => {
+  const v = $('fTo').value.trim(), h = $('toHint');
+  if (!v.startsWith('@')) { h.className = 'hint'; h.textContent = ''; return; }
+  const e = NAMES.byName.get(v.slice(1).toLowerCase());
+  h.className = e ? 'hint ok' : 'hint bad';
+  h.textContent = e ? `→ ${e.avatar} @${e.name}${S.my.has(e.address) ? ' (you)' : ''}` : 'Nobody has that name yet';
+});
+
+function celebrate(p) {
+  const unlocked = p.achievements.filter((a) => a.unlocked).map((a) => a.id);
+  const seenRaw = store.get('hum.ach', null);
+  if (seenRaw === null) {
+    // First visit: no pop-up storm, just one hello.
+    store.set('hum.ach', JSON.stringify(unlocked)); store.set('hum.lvl', p.level);
+    if (unlocked.length) toast(`🏆 ${unlocked.length} achievements already unlocked`, `You're level ${p.level}, ${p.title}. Tap Me to see them.`, 'mine', '🏆');
+    return;
+  }
+  const seen = new Set(JSON.parse(seenRaw));
+  const fresh = p.achievements.filter((a) => a.unlocked && !seen.has(a.id));
+  for (const a of fresh.slice(0, 3)) toast(`Achievement unlocked: ${a.title}`, a.desc, 'mine', a.icon);
+  const lastLevel = Number(store.get('hum.lvl', p.level));
+  if (p.level > lastLevel) toast(`Level up! Lv ${p.level}`, `You're a ${p.title} now`, 'mine', '⬆');
+  if (fresh.length || p.level > lastLevel) { confetti(fresh[0]?.icon ?? '⭐'); sound.play('win'); }
+  store.set('hum.ach', JSON.stringify(unlocked)); store.set('hum.lvl', p.level);
+}
+
+async function loadProfile() {
+  let p;
+  try { p = await api('/api/profile'); } catch { return; }
+  const firstLoad = !PROFILE;
+  PROFILE = p;
+  const avatar = p.avatar ?? p.pendingName?.avatar ?? '🙂';
+  $('meAvatar').textContent = avatar;
+  $('chipAv').textContent = avatar;
+  $('chipName').textContent = p.name ? '@' + p.name : 'Me';
+  $('chipLv').textContent = 'Lv ' + p.level;
+  $('meName').textContent = p.name ? '@' + p.name : p.pendingName ? `@${p.pendingName.name} (confirming…)` : 'Claim your @name';
+  $('meName').classList.toggle('none', !p.name && !p.pendingName);
+  $('meLevel').textContent = 'Lv ' + p.level;
+  $('meTitle').textContent = p.title;
+  const pct = Math.min(100, ((p.xp - p.levelXp) / (p.nextLevelXp - p.levelXp)) * 100);
+  $('meXpBar').style.width = pct + '%';
+  $('avRing').style.setProperty('--p', pct.toFixed(1));
+  $('meXpText').textContent = `${p.xp.toLocaleString()} XP · ${(p.nextLevelXp - p.xp).toLocaleString()} to level ${p.level + 1}`;
+  $('meStats').innerHTML = [[p.stats.blocks, 'blocks mined'], [p.stats.bestStreak, 'best streak'], [p.stats.sent, 'payments sent'], [p.stats.received, 'payments in']]
+    .map(([v, k]) => `<div><b class="num">${Number(v).toLocaleString()}</b><span>${k}</span></div>`).join('');
+  const on = p.achievements.filter((a) => a.unlocked).length;
+  $('achCount').textContent = `${on} / ${p.achievements.length}`;
+  $('achs').innerHTML = p.achievements.map((a) => `<div class="ach${a.unlocked ? ' on' : ''}" title="${esc(a.desc)}"><div class="i">${a.unlocked ? a.icon : '🔒'}</div><b>${esc(a.title)}</b><span>${esc(a.desc)}</span></div>`).join('');
+  $('claimTitle').textContent = p.name ? 'Change your @name or avatar' : 'Claim your @name';
+  $('claimBtn').textContent = p.name ? 'Update for 1 HUM' : 'Claim for 1 HUM';
+  if (firstLoad && p.name) { $('cName').value = p.name; pickAvatar(p.avatar); nameHint(); }
+  celebrate(p);
+}
+
+loadNames().then(loadProfile);
+poll(); pollHistory();
+setInterval(poll, 2000);
+setInterval(pollHistory, 10000);
+setInterval(() => { if (S.info) renderStats(); }, 1000);
+</script>
+</body>
+</html>

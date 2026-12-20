@@ -1,0 +1,593 @@
+// Peer-to-peer networking, safe to expose to the internet. Nodes talk JSON over HTTP on a
+// separate port (7778 by default) that exposes only public chain data, never the wallet.
+//
+//   GET  /p2p/status        height, tip, total work, genesis (to spot other chains)
+//   GET  /p2p/peers         peers we know, so nodes can discover each other
+//   POST /p2p/locate        given a peer's block locator, the last block we share
+//   GET  /p2p/blocks        full blocks from a height, for syncing
+//   POST /p2p/block         announce a newly mined block
+//   POST /p2p/tx            announce a new transaction
+//   GET  /p2p/reach?port=N  "can you reach me?": dials the asker's own IP back (never anywhere else)
+//
+// Every request carries x-hum-chain (requests for another chain are refused), x-hum-node
+// (random node id, to detect connecting to ourselves) and x-hum-port (the sender's P2P port,
+// so it can be dialled back).
+//
+// Internet hardening (see netguard.ts):
+//   - per-IP rate limits, connection caps, request size caps and timeouts, capped replies
+//   - misbehaviour points: invalid blocks or bad signatures get an IP banned for a day
+//   - addresses learned from the network are only dialled if they are public IPs on ports >= 1024,
+//     so nobody can use your node to reach your router or other devices at home
+//   - at most 2 peers per network (/24), and junk peers are evicted, so one attacker can't take
+//     every slot (an "eclipse" attack)
+//   - syncing checks every block's proof of work in batches before downloading more, so a peer
+//     that lies about having a longer chain wastes at most one batch of our time before it's banned
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { randomBytes } from 'node:crypto';
+import { execFile } from 'node:child_process';
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { networkInterfaces } from 'node:os';
+import { join } from 'node:path';
+import { CHAIN_ID, MAX_PEERS } from './config.ts';
+import { Chain } from './chain.ts';
+import { meetsTarget, powHashAsync, type Block } from './block.ts';
+import { txId, type Tx } from './tx.ts';
+import { BanList, cleanIp, dialable, isLoopback, isPrivateIp, isPublicIp, RateLimiter, splitHostPort, subnetKey } from './netguard.ts';
+
+export interface PeerState {
+  address: string;
+  height: number;
+  tipHash: string;
+  lastSeen: number;
+  failures: number;
+  nextTry: number;
+  inbound: boolean;
+  /** added by you (dashboard, --peers or seeds.json): never evicted */
+  manual: boolean;
+}
+
+interface Options {
+  host: string;
+  port: number;
+  dataDir: string;
+  seeds: string[];
+}
+
+const PEER_RE = /^(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
+const SYNC_BATCH = 500;
+const MAX_SYNC_BLOCKS = 5_000; // per sync round; the next tick carries on
+const PER_SUBNET = 2;
+/** Request body caps by route: a block can be ~3.6 MB, everything else is small. */
+const BODY_LIMIT: Record<string, number> = { '/p2p/block': 4_500_000, '/p2p/tx': 32_000, '/p2p/locate': 16_000 };
+const REPLY_LIMIT = { blocks: 8_000_000, other: 1_000_000 };
+/** Rate-limit cost of each route (bucket: 30/s, burst 120). Sending blocks is the expensive one. */
+const COST: Record<string, number> = { '/p2p/blocks': 20, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30 };
+
+export function normalizePeer(address: unknown): string | null {
+  const a = String(address ?? '').trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
+  return PEER_RE.test(a) ? a : null;
+}
+
+export class P2P {
+  readonly nodeId = randomBytes(8).toString('hex');
+  readonly peers = new Map<string, PeerState>();
+  readonly bans = new BanList();
+  private readonly limiter = new RateLimiter(30, 120);
+  private readonly chain: Chain;
+  private readonly opts: Options;
+  private readonly peersFile: string;
+  private readonly seen = new Set<string>(); // recently relayed block/tx ids
+  private readonly selfAddresses = new Set<string>();
+  private server?: Server;
+  private syncing = false;
+  private ticks = 0;
+  /** "Open to the internet" switch: when off, connections from outside your home network are refused. */
+  allowInternet = false;
+  private stableV6: string[] = [];
+  /** Our public IP as peers on the internet see it (learned from their replies, no outside service). */
+  publicIp: string | null = null;
+  /** Last answer to "can peers on the internet reach us?" */
+  reach: { reachable: boolean; checkedBy: string; at: number } | null = null;
+  log: (msg: string) => void = (m) => console.log(`[p2p] ${m}`);
+
+  constructor(chain: Chain, opts: Options) {
+    this.chain = chain;
+    this.opts = opts;
+    this.peersFile = join(opts.dataDir, 'peers.json');
+    this.bans.onBan = (ip, reason) => {
+      this.log(`banned ${ip} for 24 hours: ${reason}`);
+      for (const p of [...this.peers.values()]) if (!p.manual && splitHostPort(p.address).host === ip) this.peers.delete(p.address);
+    };
+  }
+
+  get enabled() {
+    return this.opts.port > 0;
+  }
+
+  get port() {
+    return this.opts.port;
+  }
+
+  /** LAN addresses another PC can use to connect to this node. */
+  publicAddresses(): string[] {
+    if (!this.enabled) return [];
+    if (!['0.0.0.0', '::'].includes(this.opts.host)) return [`${this.opts.host}:${this.opts.port}`];
+    const out: string[] = [];
+    for (const list of Object.values(networkInterfaces())) {
+      for (const n of list ?? []) if (n.family === 'IPv4' && !n.internal) out.push(`${n.address}:${this.opts.port}`);
+    }
+    return out;
+  }
+
+  /**
+   * Public IPv6 addresses people on the internet can dial (as "[addr]:port"). Many providers (Starlink,
+   * mobile networks) share one IPv4 address between customers, but give every device its own IPv6 address.
+   * Only stable addresses are listed: Windows also makes short-lived "temporary" ones for privacy.
+   */
+  ipv6Addresses(): string[] {
+    if (!this.enabled || this.opts.host !== '::') return [];
+    const all: string[] = [];
+    for (const list of Object.values(networkInterfaces())) {
+      for (const n of list ?? []) if (n.family === 'IPv6' && !n.internal && isPublicIp(n.address)) all.push(n.address);
+    }
+    const stable = all.filter((a) => this.stableV6.includes(a));
+    return (stable.length ? stable : process.platform === 'win32' ? [] : all).map((a) => `[${a}]:${this.opts.port}`);
+  }
+
+  /** Resolves once this PC's stable IPv6 addresses are known (a moment after start on Windows). */
+  v6Ready: Promise<void> = Promise.resolve();
+
+  private refreshStableV6(): Promise<void> {
+    if (process.platform !== 'win32') return Promise.resolve();
+    return new Promise((done) => execFile('powershell.exe', ['-NoProfile', '-Command',
+      "Get-NetIPAddress -AddressFamily IPv6 -PrefixOrigin RouterAdvertisement -SuffixOrigin Link -ErrorAction SilentlyContinue | ForEach-Object IPAddress"],
+      { windowsHide: true, timeout: 15_000 }, (err, out) => {
+        if (!err) this.stableV6 = String(out).split(/\s+/).filter(Boolean).map((a) => a.toLowerCase());
+        done();
+      }));
+  }
+
+  start() {
+    if (!this.enabled) return;
+    if (existsSync(this.peersFile)) {
+      try {
+        for (const e of JSON.parse(readFileSync(this.peersFile, 'utf8'))) {
+          // older files were a plain list of addresses (all added by you)
+          const entry = typeof e === 'string' ? { address: e, manual: true } : e;
+          this.addPeer(entry.address, entry.manual ? { source: 'manual' } : { source: 'network', sourceIp: '127.0.0.1' });
+        }
+      } catch { /* corrupt file: start without saved peers */ }
+    }
+    for (const s of this.opts.seeds) this.addPeer(s, { source: 'manual' });
+    this.v6Ready = this.refreshStableV6();
+    setInterval(() => this.refreshStableV6(), 10 * 60_000).unref();
+    this.server = createServer({ connectionsCheckingInterval: 2_000, headersTimeout: 10_000, requestTimeout: 60_000, keepAliveTimeout: 5_000 }, (req, res) => this.handle(req, res).catch((e) => reply(res, 500, { error: String(e?.message ?? e) })));
+    // Slow or idle connections are dropped instead of piling up.
+    this.server.maxConnections = 128;
+    this.server.on('error', (e) => this.log(`cannot listen on ${this.opts.host}:${this.opts.port}: ${e.message}`));
+    this.server.listen(this.opts.port, this.opts.host, () => this.log(`listening on ${this.opts.host}:${this.opts.port}`));
+    setInterval(() => this.tick(), 5_000);
+    setTimeout(() => this.tick(), 500);
+  }
+
+  /**
+   * Remembers a peer. `source` says who told us about it: you (manual) or the network, in which
+   * case only safe addresses are accepted (see dialable) and the peer may be evicted later.
+   */
+  addPeer(address: unknown, opts: { source: 'manual' | 'network'; sourceIp?: string; inbound?: boolean }): string | null {
+    const a = normalizePeer(address);
+    if (!a || this.selfAddresses.has(a)) return null;
+    const known = this.peers.get(a);
+    if (known) {
+      if (opts.source === 'manual' && !known.manual) { known.manual = true; this.savePeers(); }
+      return a;
+    }
+    if (!dialable(a, opts.source, opts.sourceIp)) return null;
+    const host = splitHostPort(a).host;
+    if (opts.source === 'network') {
+      if (this.bans.isBanned(host)) return null;
+      if (isPublicIp(host)) {
+        const net = subnetKey(host);
+        const same = [...this.peers.values()].filter((p) => !p.manual && subnetKey(splitHostPort(p.address).host) === net).length;
+        if (same >= PER_SUBNET) return null;
+      }
+    }
+    if (this.peers.size >= MAX_PEERS && !this.evictOne()) return null;
+    this.peers.set(a, { address: a, height: 0, tipHash: '', lastSeen: 0, failures: 0, nextTry: 0, inbound: !!opts.inbound, manual: opts.source === 'manual' });
+    this.savePeers();
+    return a;
+  }
+
+  /** Makes room by dropping the least useful peer we learned from the network. */
+  private evictOne(): boolean {
+    const victims = [...this.peers.values()].filter((p) => !p.manual)
+      .sort((x, y) => y.failures - x.failures || x.lastSeen - y.lastSeen);
+    if (!victims.length) return false;
+    this.peers.delete(victims[0].address);
+    return true;
+  }
+
+  removePeer(address: string) {
+    this.peers.delete(address);
+    this.savePeers();
+  }
+
+  private savePeers() {
+    try {
+      writeFileSync(this.peersFile, JSON.stringify([...this.peers.values()].map((p) => ({ address: p.address, manual: p.manual })), null, 2));
+    } catch { /* not fatal */ }
+  }
+
+  list() {
+    const now = Date.now();
+    return [...this.peers.values()].map((p) => ({
+      address: p.address,
+      height: p.height,
+      connected: now - p.lastSeen < 20_000 && p.failures === 0,
+      lastSeen: p.lastSeen,
+      inbound: p.inbound,
+      manual: p.manual,
+      banned: this.bans.isBanned(splitHostPort(p.address).host),
+    }));
+  }
+
+  // ---- outgoing -----------------------------------------------------------------
+
+  private async request(address: string, path: string, body?: unknown): Promise<any> {
+    const res = await fetch(`http://${address}${path}`, {
+      method: body === undefined ? 'GET' : 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'x-hum-chain': CHAIN_ID,
+        'x-hum-node': this.nodeId,
+        'x-hum-port': String(this.opts.port),
+      },
+      body: body === undefined ? undefined : JSON.stringify(body),
+      redirect: 'error',
+      signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : 5_000),
+    });
+    // Never trust a peer to send a sensible amount of data.
+    const json: any = await readCapped(res, path.startsWith('/p2p/blocks') ? REPLY_LIMIT.blocks : REPLY_LIMIT.other);
+    if (res.status === 409 && json?.error === 'self') {
+      this.selfAddresses.add(address); // we dialled our own node; never add it again
+      this.removePeer(address);
+      throw new Error('connected to self');
+    }
+    if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
+    return json;
+  }
+
+  private usable(p: PeerState) {
+    return p.nextTry <= Date.now() && !this.bans.isBanned(splitHostPort(p.address).host);
+  }
+
+  private markFailure(p: PeerState) {
+    p.failures++;
+    p.nextTry = Date.now() + Math.min(5 * 60_000, 2_000 * 2 ** Math.min(p.failures, 8));
+  }
+
+  private markAlive(p: PeerState, status: any) {
+    p.failures = 0;
+    p.nextTry = 0;
+    p.lastSeen = Date.now();
+    if (Number.isSafeInteger(status?.height)) p.height = status.height;
+    if (typeof status?.tipHash === 'string') p.tipHash = status.tipHash.slice(0, 64);
+  }
+
+  /** Punishes a peer we dialled (by its IP). Peers you added yourself are only warned about, never banned outright. */
+  private punishPeer(p: PeerState, points: number, reason: string) {
+    if (p.manual) this.log(`${p.address}: ${reason}`);
+    this.bans.punish(splitHostPort(p.address).host, p.manual ? Math.min(points, 50) : points, reason);
+  }
+
+  broadcastBlock(block: Block, except?: string) {
+    this.remember(block.hash);
+    this.relay('/p2p/block', { block }, except);
+  }
+
+  broadcastTx(tx: Tx, except?: string) {
+    this.remember(txId(tx));
+    this.relay('/p2p/tx', { tx }, except);
+  }
+
+  private relay(path: string, body: unknown, except?: string) {
+    if (!this.enabled) return;
+    for (const p of this.peers.values()) {
+      if (p.address === except || !this.usable(p)) continue;
+      this.request(p.address, path, body).then(() => (p.lastSeen = Date.now())).catch(() => this.markFailure(p));
+    }
+  }
+
+  private remember(id: string) {
+    this.seen.add(id);
+    if (this.seen.size > 5_000) this.seen.delete(this.seen.values().next().value!);
+  }
+
+  /** Every 5s: ping peers, sync from anyone with more work, swap peer lists now and then, drop dead peers. */
+  private async tick() {
+    this.ticks++;
+    const now = Date.now();
+    for (const p of [...this.peers.values()]) {
+      // Learned peers that haven't answered for half an hour are forgotten.
+      if (!p.manual && p.failures >= 6 && now - p.lastSeen > 30 * 60_000) this.peers.delete(p.address);
+    }
+    const peers = [...this.peers.values()].filter((p) => this.usable(p));
+    await Promise.all(
+      peers.map(async (p) => {
+        try {
+          const st = await this.request(p.address, '/p2p/status');
+          if (st.chainId !== CHAIN_ID || st.genesis !== this.chain.blocks[0].hash) {
+            this.log(`${p.address} is on a different chain (other genesis or rules) — removing`);
+            this.removePeer(p.address);
+            return;
+          }
+          this.markAlive(p, st);
+          if (typeof st.yourIp === 'string' && isPublicIp(st.yourIp) && isPublicIp(splitHostPort(p.address).host)) this.publicIp = st.yourIp;
+          if (typeof st.work === 'string' && /^\d{1,80}$/.test(st.work) && BigInt(st.work) > this.chain.totalWork) await this.syncFrom(p);
+          if (this.ticks % 120 === 2 || (!this.reach && this.ticks % 12 === 2)) void this.checkReach();
+          if (this.ticks % 12 === 1) {
+            const list = await this.request(p.address, '/p2p/peers');
+            if (Array.isArray(list)) for (const a of list.slice(0, 32)) this.addPeer(a, { source: 'network', sourceIp: splitHostPort(p.address).host });
+          }
+        } catch {
+          this.markFailure(p);
+        }
+      }),
+    );
+  }
+
+  /** Asks a peer on the internet to dial us back. Only an outside peer can tell us this. */
+  async checkReach(): Promise<P2P['reach']> {
+    const now = Date.now();
+    const outside = [...this.peers.values()].filter((p) => now - p.lastSeen < 60_000 && isPublicIp(splitHostPort(p.address).host));
+    for (const p of outside) {
+      try {
+        const r = await this.request(p.address, `/p2p/reach?port=${this.opts.port}`);
+        if (typeof r?.reachable === 'boolean') {
+          this.reach = { reachable: r.reachable, checkedBy: p.address, at: Date.now() };
+          if (typeof r.ip === 'string' && isPublicIp(r.ip)) this.publicIp = r.ip;
+          return this.reach;
+        }
+      } catch { /* try another peer */ }
+    }
+    return this.reach;
+  }
+
+  /**
+   * Download the peer's branch from where our chains split and switch to it if it has more work.
+   * Each batch is checked (links + proof of work, in parallel) before the next is requested.
+   */
+  async syncFrom(p: PeerState) {
+    if (this.syncing) return;
+    this.syncing = true;
+    try {
+      const st = await this.request(p.address, '/p2p/status');
+      if (BigInt(st.work) <= this.chain.totalWork) return;
+      const { height: fork } = await this.request(p.address, '/p2p/locate', { locator: this.chain.locator() });
+      if (!Number.isSafeInteger(fork) || fork < 0 || fork > this.chain.height) throw new Error('bad locate reply');
+      const blocks: any[] = [];
+      let prevHash = this.chain.blocks[fork].hash;
+      for (let from = fork + 1; from <= st.height && blocks.length < MAX_SYNC_BLOCKS; ) {
+        const batch = await this.request(p.address, `/p2p/blocks?from=${from}&limit=${SYNC_BATCH}`);
+        if (!Array.isArray(batch) || batch.length === 0) break;
+        const problem = await checkBatch(batch, prevHash);
+        if (problem) {
+          this.punishPeer(p, 100, `sent an invalid block while syncing (${problem})`);
+          return;
+        }
+        blocks.push(...batch);
+        prevHash = Chain.hashOf(batch.at(-1))!;
+        from += batch.length;
+      }
+      if (blocks.length === 0) {
+        this.punishPeer(p, 20, 'claimed a longer chain but sent no blocks');
+        return;
+      }
+      const before = this.chain.height;
+      const r = this.chain.tryReorg(blocks, true);
+      if (r.error) {
+        if (r.invalid) this.punishPeer(p, 100, r.error);
+        else if (/more work/.test(r.error) && blocks.length < MAX_SYNC_BLOCKS) this.punishPeer(p, 20, 'claimed more work than it delivered');
+        return;
+      }
+      this.markAlive(p, st);
+      const reorg = r.disconnected ? `, replaced our last ${r.disconnected} block(s)` : '';
+      const back = r.restored?.length ? `, ${r.restored.length} tx back in mempool` : '';
+      this.log(`synced from ${p.address}: height ${before} → ${this.chain.height}${reorg}${back}`);
+      this.broadcastBlock(this.chain.tip, p.address);
+      for (const tx of r.restored ?? []) this.broadcastTx(tx);
+    } catch {
+      this.markFailure(p);
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  // ---- incoming -----------------------------------------------------------------
+
+  private async handle(req: IncomingMessage, res: ServerResponse) {
+    const ip = cleanIp(req.socket.remoteAddress ?? '');
+    // "Home only": strangers can't even open a conversation. (Peers you dial yourself still work: we pull from them.)
+    if (!this.allowInternet && isPublicIp(ip)) {
+      req.socket.destroy();
+      return;
+    }
+    if (this.bans.isBanned(ip)) return reply(res, 403, { error: 'banned' }, true);
+    const url = new URL(req.url ?? '/', 'http://p2p');
+    if (!this.limiter.take(ip, COST[url.pathname] ?? 1)) {
+      this.bans.punish(ip, 1, 'too many requests');
+      return reply(res, 429, { error: 'slow down' }, true);
+    }
+    if (req.headers['x-hum-node'] === this.nodeId) return reply(res, 409, { error: 'self' });
+    // Old nodes don't send x-hum-chain; anything else must match.
+    const chainHeader = req.headers['x-hum-chain'];
+    if (chainHeader !== undefined && chainHeader !== CHAIN_ID) return reply(res, 400, { error: `this node runs ${CHAIN_ID}` }, true);
+
+    let body: any;
+    if (req.method === 'POST') {
+      const limit = BODY_LIMIT[url.pathname];
+      if (!limit) return reply(res, 404, { error: 'not found' }, true);
+      body = await readJson(req, limit).catch(() => null);
+      if (body === null) {
+        this.bans.punish(ip, 20, 'oversized or malformed request');
+        return reply(res, 400, { error: 'bad request' }, true);
+      }
+    }
+    const sender = chainHeader === CHAIN_ID ? this.registerInbound(req, ip) : undefined;
+    const chain = this.chain;
+
+    switch (`${req.method} ${url.pathname}`) {
+      case 'GET /p2p/status':
+        return reply(res, 200, {
+          chainId: CHAIN_ID, genesis: chain.blocks[0].hash, height: chain.height,
+          tipHash: chain.tip.hash, work: chain.totalWork.toString(), nodeId: this.nodeId, yourIp: ip,
+        });
+      case 'GET /p2p/reach': {
+        // Dial the asker's own address back: tells it whether the internet can reach it.
+        // Only ever the IP this request came from, so nobody can aim us at someone else.
+        const port = Number(url.searchParams.get('port'));
+        if (!Number.isInteger(port) || port < 1024 || port > 65535) return reply(res, 400, { error: 'bad port' });
+        const target = ip.includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`;
+        let reachable = false;
+        try {
+          const r = await fetch(`http://${target}/p2p/status`, { headers: { 'x-hum-chain': CHAIN_ID }, redirect: 'error', signal: AbortSignal.timeout(5_000) });
+          reachable = (await readCapped(r, 10_000))?.chainId === CHAIN_ID;
+        } catch { /* not reachable */ }
+        return reply(res, 200, { ip, port, reachable });
+      }
+      case 'GET /p2p/peers': {
+        // Share peers that answered recently. Home-network addresses only go to home-network askers.
+        const now = Date.now();
+        const local = isPrivateIp(ip) || isLoopback(ip);
+        return reply(res, 200, [...this.peers.values()]
+          .filter((p) => now - p.lastSeen < 60_000 && (local || isPublicIp(splitHostPort(p.address).host)))
+          .map((p) => p.address).slice(0, 32));
+      }
+      case 'POST /p2p/locate':
+        return reply(res, 200, { height: chain.locate(body?.locator) });
+      case 'GET /p2p/blocks': {
+        const from = Math.max(0, Number(url.searchParams.get('from')) || 0);
+        const limit = Math.min(SYNC_BATCH, Math.max(1, Number(url.searchParams.get('limit')) || SYNC_BATCH));
+        // Cap each reply at ~4 MB: full post-quantum blocks are up to ~3.6 MB each.
+        const out: Block[] = [];
+        let bytes = 0;
+        for (let h = from; h < chain.blocks.length && out.length < limit && bytes < 4_000_000; h++) {
+          out.push(chain.blocks[h]);
+          bytes += 300 + chain.blocks[h].txs.length * 7_200;
+        }
+        return reply(res, 200, out);
+      }
+      case 'POST /p2p/block': {
+        const block = body?.block;
+        const hash = Chain.hashOf(block);
+        if (!hash) {
+          this.bans.punish(ip, 50, 'malformed block');
+          return reply(res, 400, { error: 'malformed block' });
+        }
+        if (this.seen.has(hash) || chain.heightOf.has(hash)) return reply(res, 200, { status: 'known' });
+        this.remember(hash);
+        if (block.header.prevHash === chain.tip.hash) {
+          const err = chain.addBlock(block);
+          if (err) {
+            // A block built on our tip with a clock a bit ahead is an honest mistake; anything else is not.
+            this.bans.punish(ip, /future/.test(err) ? 10 : 100, `invalid block: ${err}`);
+            return reply(res, 400, { error: err });
+          }
+          this.log(`block #${chain.height} from ${sender ?? ip}`);
+          this.broadcastBlock(chain.tip, sender);
+          return reply(res, 200, { status: 'accepted' });
+        }
+        // Doesn't build on our tip: we're behind or on a fork. Pull the peer's chain.
+        const p = sender ? this.peers.get(sender) : undefined;
+        if (p) void this.syncFrom(p);
+        return reply(res, 200, { status: 'syncing' });
+      }
+      case 'POST /p2p/tx': {
+        let id = '';
+        try { id = body?.tx ? txId(body.tx) : ''; } catch { /* malformed */ }
+        if (!id) {
+          this.bans.punish(ip, 50, 'malformed transaction');
+          return reply(res, 400, { error: 'malformed transaction' });
+        }
+        if (this.seen.has(id)) return reply(res, 200, { status: 'known' });
+        this.remember(id);
+        const r = chain.submitTx(body.tx);
+        if ('error' in r) {
+          // Bad signatures are deliberate; "already spent" or "mempool full" happen to honest nodes too.
+          this.bans.punish(ip, /signature|malformed|invalid|public key/i.test(r.error) ? 50 : 2, `bad transaction: ${r.error}`);
+          return reply(res, 400, r);
+        }
+        this.broadcastTx(chain.mempool.get(r.txid)!, sender);
+        return reply(res, 200, { status: 'accepted' });
+      }
+      default:
+        return reply(res, 404, { error: 'not found' }, true);
+    }
+  }
+
+  /** Learns the dial-back address of whoever is talking to us (same rules as gossip). */
+  private registerInbound(req: IncomingMessage, ip: string): string | undefined {
+    const port = Number(req.headers['x-hum-port']);
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !ip) return undefined;
+    const address = ip.includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`;
+    const known = this.peers.get(address);
+    if (known) {
+      // It's reachable again: drop any retry backoff so the next tick refreshes its height.
+      known.lastSeen = Date.now();
+      known.failures = 0;
+      known.nextTry = 0;
+      return address;
+    }
+    return this.addPeer(address, { source: 'network', sourceIp: ip, inbound: true }) ?? undefined;
+  }
+}
+
+/** Links each block to the one before and checks its proof of work (in parallel). Returns a problem or null. */
+async function checkBatch(batch: any[], prevHash: string): Promise<string | null> {
+  for (const b of batch) {
+    const hash = Chain.hashOf(b);
+    if (!hash) return 'malformed block';
+    if (b.header.prevHash !== prevHash) return 'blocks out of order';
+    prevHash = hash;
+  }
+  const pow = await Promise.all(batch.map((b) => powHashAsync(b.header)));
+  for (const [i, h] of pow.entries()) if (!meetsTarget(h.toString('hex'), batch[i].header.bits)) return 'proof of work does not meet the target';
+  return null;
+}
+
+function reply(res: ServerResponse, status: number, body: unknown, close = false) {
+  res.writeHead(status, { 'content-type': 'application/json', ...(close ? { connection: 'close' } : {}) });
+  res.end(JSON.stringify(body));
+}
+
+async function readJson(req: IncomingMessage, limit: number): Promise<any> {
+  if (Number(req.headers['content-length'] ?? 0) > limit) throw new Error('body too large');
+  const chunks: Buffer[] = [];
+  let size = 0;
+  for await (const c of req) {
+    size += c.length;
+    if (size > limit) throw new Error('body too large');
+    chunks.push(c);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+}
+
+/** Reads a peer's reply, giving up past `limit` bytes. */
+async function readCapped(res: Response, limit: number): Promise<any> {
+  if (Number(res.headers.get('content-length') ?? 0) > limit) throw new Error('reply too large');
+  const reader = res.body?.getReader();
+  if (!reader) return null;
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > limit) {
+      await reader.cancel();
+      throw new Error('reply too large');
+    }
+    chunks.push(value);
+  }
+  return JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null');
+}

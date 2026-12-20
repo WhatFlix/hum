@@ -1,0 +1,180 @@
+// The fun layer: @usernames with emoji avatars, levels and achievements.
+//
+// @names live on the chain, so every node agrees who owns which name:
+//   claim = a payment of at least NAME_PRICE to the burn address with the memo "@name 🦊"
+//   - the first claim of a name in chain order wins; later claims of a taken name are ignored
+//   - an address holds one name: claiming a new one releases the old one
+//   - re-claiming your own name just changes its avatar
+// Burning the coins (nobody can spend them) is what stops people grabbing every name.
+// None of this changes what makes a block valid, so it needs no new chain.
+import type { Block } from './block.ts';
+import type { Chain } from './chain.ts';
+import { COIN } from './config.ts';
+import { addressFromPublicKey, BURN_ADDRESS } from './crypto.ts';
+import { COINBASE, txId, type Tx } from './tx.ts';
+
+export const NAME_PRICE = 1 * COIN;
+export const NAME_RE = /^[a-z0-9_]{3,15}$/;
+const graphemes = new Intl.Segmenter('en', { granularity: 'grapheme' });
+
+/** Exactly one emoji (flags, skin tones and ZWJ sequences count as one). */
+export function isAvatar(s: string): boolean {
+  const g = [...graphemes.segment(s)];
+  return g.length === 1 && s.length <= 16 && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(s);
+}
+
+export function claimMemo(name: string, avatar: string): string {
+  return `@${name} ${avatar}`;
+}
+
+function parseClaim(tx: Tx): { name: string; avatar: string } | null {
+  if (tx.from === COINBASE || tx.to !== BURN_ADDRESS || tx.amount < NAME_PRICE) return null;
+  const m = /^@([a-z0-9_]{3,15})(?: (.+))?$/.exec(tx.memo);
+  if (!m) return null;
+  const avatar = m[2] && isAvatar(m[2]) ? m[2] : '🙂';
+  return { name: m[1], avatar };
+}
+
+export interface NameEntry { name: string; address: string; avatar: string; height: number; txid: string }
+
+/** Names claimed on the chain, kept in step with the tip (rebuilt after a reorg). */
+export class NameIndex {
+  private byName = new Map<string, NameEntry>();
+  private byAddress = new Map<string, string>();
+  private hashes: string[] = [];
+  private readonly chain: Chain;
+
+  constructor(chain: Chain) {
+    this.chain = chain;
+  }
+
+  private sync() {
+    const blocks = this.chain.blocks;
+    let h = this.hashes.length - 1;
+    if (h >= 0 && blocks[h]?.hash !== this.hashes[h]) {
+      this.byName.clear();
+      this.byAddress.clear();
+      this.hashes = [];
+    }
+    for (let i = this.hashes.length; i < blocks.length; i++) {
+      this.apply(blocks[i]);
+      this.hashes.push(blocks[i].hash);
+    }
+  }
+
+  private apply(block: Block) {
+    for (const tx of block.txs) {
+      const claim = parseClaim(tx);
+      if (!claim) continue;
+      const owner = addressFromPublicKey(tx.from);
+      const taken = this.byName.get(claim.name);
+      if (taken && taken.address !== owner) continue;
+      const old = this.byAddress.get(owner);
+      if (old && old !== claim.name) this.byName.delete(old);
+      this.byName.set(claim.name, { name: claim.name, address: owner, avatar: claim.avatar, height: block.height, txid: txId(tx) });
+      this.byAddress.set(owner, claim.name);
+    }
+  }
+
+  all(): NameEntry[] {
+    this.sync();
+    return [...this.byName.values()].sort((a, b) => a.height - b.height);
+  }
+
+  lookup(name: string): NameEntry | undefined {
+    this.sync();
+    return this.byName.get(name.replace(/^@/, '').toLowerCase());
+  }
+
+  nameOf(address: string): NameEntry | undefined {
+    this.sync();
+    const n = this.byAddress.get(address);
+    return n ? this.byName.get(n) : undefined;
+  }
+
+  /** A name claim waiting in the mempool from one of `addresses`. */
+  pendingClaim(addresses: Set<string>): { name: string; avatar: string } | null {
+    for (const tx of this.chain.mempool.values()) {
+      const c = parseClaim(tx);
+      if (c && addresses.has(addressFromPublicKey(tx.from))) return c;
+    }
+    return null;
+  }
+}
+
+// ---- levels & achievements ------------------------------------------------------------
+
+interface Stats {
+  blocks: number; bestStreak: number; nightBlock: boolean; ogBlock: boolean;
+  sent: number; paidPeople: number; received: number; balance: number; named: boolean;
+}
+
+const ACHIEVEMENTS: { id: string; icon: string; title: string; desc: string; done: (s: Stats) => boolean }[] = [
+  { id: 'first_block', icon: '⛏️', title: 'First block', desc: 'Mine your first block', done: (s) => s.blocks >= 1 },
+  { id: 'og', icon: '🌱', title: 'OG', desc: 'Mine one of the first 100 blocks', done: (s) => s.ogBlock },
+  { id: 'streak', icon: '🔥', title: 'On fire', desc: 'Mine 10 blocks in a row', done: (s) => s.bestStreak >= 10 },
+  { id: 'party', icon: '🎉', title: 'Block party', desc: 'Mine 100 blocks', done: (s) => s.blocks >= 100 },
+  { id: 'night', icon: '🦉', title: 'Night owl', desc: 'Mine a block between midnight and 5 am', done: (s) => s.nightBlock },
+  { id: 'thousand', icon: '⚡', title: 'Thousand club', desc: 'Mine 1,000 blocks', done: (s) => s.blocks >= 1000 },
+  { id: 'named', icon: '🏷️', title: 'Known', desc: 'Claim your @name', done: (s) => s.named },
+  { id: 'first_send', icon: '💸', title: 'First send', desc: 'Send a payment', done: (s) => s.sent >= 1 },
+  { id: 'got_paid', icon: '📬', title: 'Got paid', desc: 'Get paid by someone else', done: (s) => s.received >= 1 },
+  { id: 'generous', icon: '🎁', title: 'Generous', desc: 'Pay 5 different people', done: (s) => s.paidPeople >= 5 },
+  { id: 'hundred', icon: '💯', title: 'Hum-dred', desc: 'Hold 100 HUM', done: (s) => s.balance >= 100 * COIN },
+  { id: 'whale', icon: '🐋', title: 'Whale', desc: 'Hold 10,000 HUM', done: (s) => s.balance >= 10_000 * COIN },
+  { id: 'ten_k', icon: '🏔️', title: 'Summit', desc: 'Mine 10,000 blocks', done: (s) => s.blocks >= 10_000 },
+];
+
+const TITLES: [number, string][] = [[1, 'Spark'], [5, 'Hummer'], [10, 'Buzz'], [20, 'Resonator'], [35, 'Thunder'], [50, 'Legend']];
+
+/** Level n needs 100·(n-1)² XP: quick early levels, slower later. */
+const levelFor = (xp: number) => Math.floor(Math.sqrt(xp / 100)) + 1;
+const xpFor = (level: number) => 100 * (level - 1) ** 2;
+
+export function profile(chain: Chain, names: NameIndex, addresses: string[], balance: number) {
+  const mine = new Set(addresses);
+  const s: Stats = { blocks: 0, bestStreak: 0, nightBlock: false, ogBlock: false, sent: 0, paidPeople: 0, received: 0, balance, named: false };
+  const paid = new Set<string>();
+  let streak = 0;
+  for (const b of chain.blocks) {
+    if (b.height === 0) continue;
+    const cb = b.txs[0];
+    if (cb && mine.has(cb.to)) {
+      s.blocks++;
+      streak++;
+      s.bestStreak = Math.max(s.bestStreak, streak);
+      if (b.height <= 100) s.ogBlock = true;
+      if (new Date(b.header.time * 1000).getHours() < 5) s.nightBlock = true;
+    } else {
+      streak = 0;
+    }
+    for (const tx of b.txs.slice(1)) {
+      const from = addressFromPublicKey(tx.from);
+      if (mine.has(from)) {
+        s.sent++;
+        if (!mine.has(tx.to) && tx.to !== BURN_ADDRESS) paid.add(tx.to);
+      } else if (mine.has(tx.to)) {
+        s.received++;
+      }
+    }
+  }
+  s.paidPeople = paid.size;
+  const owned = addresses.map((a) => names.nameOf(a)).find(Boolean);
+  s.named = !!owned;
+
+  const achievements = ACHIEVEMENTS.map(({ done, ...a }) => ({ ...a, unlocked: done(s) }));
+  const xp = s.blocks * 10 + s.sent * 25 + achievements.filter((a) => a.unlocked).length * 100;
+  const level = levelFor(xp);
+  return {
+    name: owned?.name ?? null,
+    avatar: owned?.avatar ?? null,
+    address: owned?.address ?? addresses[0],
+    pendingName: names.pendingClaim(mine),
+    namePrice: NAME_PRICE,
+    xp, level,
+    title: [...TITLES].reverse().find(([l]) => level >= l)![1],
+    levelXp: xpFor(level), nextLevelXp: xpFor(level + 1),
+    achievements,
+    stats: { blocks: s.blocks, bestStreak: s.bestStreak, sent: s.sent, received: s.received },
+  };
+}

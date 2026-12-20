@@ -1,0 +1,24 @@
+{
+  "name": "hum",
+  "version": "0.3.0",
+  "description": "Hum: a personal post-quantum cryptocurrency with fair, memory-hard CPU mining, a wallet app and block explorer",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24.7"
+  },
+  "scripts": {
+    "start": "node --no-warnings src/server.ts",
+    "mine": "node --no-warnings src/miner.ts",
+    "selftest": "node --no-warnings src/miner.ts --selftest",
+    "up": "node --no-warnings src/daemon.ts up",
+    "down": "node --no-warnings src/daemon.ts down",
+    "status": "node --no-warnings src/daemon.ts status",
+    "autostart": "node --no-warnings src/daemon.ts autostart",
+    "icons": "node --no-warnings src/icons.ts",
+    "share": "node --no-warnings src/share.ts"
+  },
+  "dependencies": {
+    "qrcode": "^1.5.4"
+  }
+}

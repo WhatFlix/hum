@@ -1,0 +1,502 @@
+import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { BLOCK_VERSION,
+  CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
+  MAX_MEMPOOL, MAX_TARGET, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME,
+} from './config.ts';
+import { addressFromPublicKey, BURN_ADDRESS, isValidAddress } from './crypto.ts';
+import {
+  bitsToTarget, hashHeader, meetsTarget, powHash, merkleRoot, serializeHeader, targetHex, targetToBits, workForBits, ZERO_HASH,
+  type Block, type BlockHeader,
+} from './block.ts';
+import { checkTx, COINBASE, normalizeTx, txId, type Tx } from './tx.ts';
+
+export interface Account {
+  balance: number;
+  nonce: number;
+}
+
+type Overlay = Map<string, Account>;
+
+export const MAX_BITS = targetToBits(MAX_TARGET);
+/** Difficulty of the genesis block and the first retarget window. */
+export const START_BITS = targetToBits(MAX_TARGET / BigInt(START_DIFFICULTY));
+
+const isU32 = (n: unknown): n is number => typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= 0xffffffff;
+const isHash = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
+const now = () => Math.floor(Date.now() / 1000);
+
+export function blockReward(height: number): number {
+  const halvings = Math.floor(height / HALVING_INTERVAL);
+  return halvings >= 52 ? 0 : Math.floor(INITIAL_REWARD / 2 ** halvings);
+}
+
+// ---- genesis ------------------------------------------------------------------
+// genesis.json (next to package.json) defines the first block, including balances carried
+// over from the v1 chain. It is part of the consensus rules: every node on the network
+// needs the identical file, or it will be on a different chain.
+
+export interface GenesisSpec {
+  chainId: string;
+  time: number;
+  message: string;
+  allocations: { to: string; amount: number; memo?: string }[];
+}
+
+export const GENESIS_FILE = join(dirname(fileURLToPath(import.meta.url)), '..', 'genesis.json');
+
+function loadGenesisSpec(): GenesisSpec {
+  if (!existsSync(GENESIS_FILE)) return { chainId: CHAIN_ID, time: GENESIS_TIME, message: GENESIS_MESSAGE, allocations: [] };
+  const spec = JSON.parse(readFileSync(GENESIS_FILE, 'utf8')) as GenesisSpec;
+  if (spec.chainId !== CHAIN_ID) throw new Error(`genesis.json is for chain "${spec.chainId}", but this code runs "${CHAIN_ID}"`);
+  if (!isU32(spec.time) || typeof spec.message !== 'string' || !Array.isArray(spec.allocations)) throw new Error('genesis.json is malformed');
+  for (const a of spec.allocations) {
+    if (!isValidAddress(a?.to) || !Number.isSafeInteger(a?.amount) || a.amount <= 0) throw new Error('genesis.json has a bad allocation');
+  }
+  return spec;
+}
+
+function makeGenesis(spec: GenesisSpec): { block: Block; overlay: Overlay } {
+  const txs: Tx[] = [
+    { from: COINBASE, to: BURN_ADDRESS, amount: 0, fee: 0, nonce: 0, memo: spec.message, sig: '' },
+    ...spec.allocations.map((a, i) => ({ from: COINBASE, to: a.to, amount: a.amount, fee: 0, nonce: i + 1, memo: a.memo ?? '', sig: '' })),
+  ];
+  const overlay: Overlay = new Map();
+  for (const tx of txs.slice(1)) {
+    const prev = overlay.get(tx.to)?.balance ?? 0;
+    overlay.set(tx.to, { balance: prev + tx.amount, nonce: 0 });
+  }
+  const header: BlockHeader = {
+    version: BLOCK_VERSION,
+    prevHash: ZERO_HASH,
+    merkleRoot: merkleRoot(txs.map(txId)),
+    time: spec.time,
+    bits: START_BITS,
+    nonce: 0,
+  };
+  return { block: { height: 0, hash: hashHeader(header), header, txs }, overlay };
+}
+
+export interface MiningTemplate {
+  id: string;
+  height: number;
+  prevHash: string;
+  header: string; // 80-byte header as hex, nonce = 0
+  bits: number;
+  target: string;
+  reward: number;
+  txCount: number;
+}
+
+interface MinerReport {
+  device: string;
+  hashrate: number;
+  address: string;
+  updated: number;
+}
+
+export class Chain {
+  readonly blocks: Block[] = [];
+  readonly accounts = new Map<string, Account>();
+  readonly mempool = new Map<string, Tx>();
+  /** txid → where it was mined */
+  readonly txIndex = new Map<string, { height: number; index: number }>();
+  /** address → txs that touch it */
+  readonly addressIndex = new Map<string, { height: number; index: number }[]>();
+  /** block hash → height, for blocks on the current chain */
+  readonly heightOf = new Map<string, number>();
+  /** cumulative expected hashes up to each height; the chain with the most work wins */
+  readonly work: bigint[] = [];
+  /** per block: the accounts it changed and their values before it, so it can be undone */
+  private readonly undo: Map<string, Account | null>[] = [];
+  supply = 0;
+
+  private readonly templates = new Map<string, { block: Block; created: number }>();
+  private readonly minerReports = new Map<string, MinerReport>();
+  private readonly blocksFile: string;
+  /** Transactions whose signature already checked out. Signature checks dominate validation cost. */
+  private readonly verified = new WeakSet<Tx>();
+
+  constructor(dataDir: string) {
+    mkdirSync(dataDir, { recursive: true });
+    this.blocksFile = join(dataDir, 'blocks.jsonl');
+    const genesis = makeGenesis(loadGenesisSpec());
+    this.commit(genesis.block, genesis.overlay, false);
+    this.load();
+  }
+
+  get tip(): Block {
+    return this.blocks[this.blocks.length - 1];
+  }
+
+  get height(): number {
+    return this.tip.height;
+  }
+
+  // ---- loading & persistence -------------------------------------------------
+
+  private load() {
+    if (!existsSync(this.blocksFile)) return;
+    const lines = readFileSync(this.blocksFile, 'utf8').split('\n').filter((l) => l.trim());
+    for (const [i, line] of lines.entries()) {
+      // Replaying re-checks every link, difficulty, balance and signature. Proof of work was checked
+      // when this node accepted the block, so it is skipped here to keep start-up fast.
+      const err = this.addBlock(JSON.parse(line), { persist: false, checkClock: false, checkPow: false });
+      if (err) throw new Error(`blocks.jsonl line ${i + 1} is invalid: ${err}`);
+    }
+  }
+
+  // ---- consensus rules --------------------------------------------------------
+
+  /** The bits a block at `height` must carry. */
+  expectedBits(height: number): number {
+    const prev = this.blocks[height - 1];
+    if (height % RETARGET_INTERVAL !== 0 || height < 2 * RETARGET_INTERVAL) return prev.header.bits;
+    // Time the last RETARGET_INTERVAL blocks took (skips genesis, whose timestamp is arbitrary).
+    const first = this.blocks[height - RETARGET_INTERVAL];
+    const expected = (RETARGET_INTERVAL - 1) * TARGET_BLOCK_TIME;
+    let actual = prev.header.time - first.header.time;
+    actual = Math.max(Math.floor(expected / MAX_ADJUST), Math.min(expected * MAX_ADJUST, actual));
+    let target = (bitsToTarget(prev.header.bits) * BigInt(actual)) / BigInt(expected);
+    if (target > MAX_TARGET) target = MAX_TARGET;
+    return targetToBits(target);
+  }
+
+  /** Median timestamp of the last 11 blocks; a new block must be later than this. */
+  medianTimePast(): number {
+    const times = this.blocks.slice(-11).map((b) => b.header.time).sort((a, b) => a - b);
+    return times[Math.floor(times.length / 2)];
+  }
+
+  private account(address: string, overlay: Overlay): Account {
+    return overlay.get(address) ?? this.accounts.get(address) ?? { balance: 0, nonce: 0 };
+  }
+
+  /** Applies a normal (non-coinbase) tx to the overlay. Returns an error or null. */
+  private applyTx(tx: Tx, overlay: Overlay): string | null {
+    if (tx.from === COINBASE) return 'coinbase not allowed here';
+    if (!this.verified.has(tx)) {
+      const err = checkTx(tx);
+      if (err) return err;
+      this.verified.add(tx);
+    }
+    const fromAddr = addressFromPublicKey(tx.from);
+    const sender = { ...this.account(fromAddr, overlay) };
+    if (tx.nonce !== sender.nonce) return `bad nonce (expected ${sender.nonce}, got ${tx.nonce})`;
+    const cost = tx.amount + tx.fee;
+    if (!Number.isSafeInteger(cost) || sender.balance < cost) return 'insufficient funds';
+    sender.balance -= cost;
+    sender.nonce += 1;
+    overlay.set(fromAddr, sender);
+    const recipient = { ...this.account(tx.to, overlay) };
+    recipient.balance += tx.amount;
+    overlay.set(tx.to, recipient);
+    return null;
+  }
+
+  /** Validates `block` against the current tip and appends it. Returns an error message or null. */
+  addBlock(raw: any, opts: { persist: boolean; checkClock: boolean; checkPow?: boolean } = { persist: true, checkClock: true }): string | null {
+    const h = raw?.header;
+    if (!h || !Array.isArray(raw.txs)) return 'malformed block';
+    const header: BlockHeader = {
+      version: h.version, prevHash: h.prevHash, merkleRoot: h.merkleRoot, time: h.time, bits: h.bits, nonce: h.nonce,
+    };
+    if (header.version !== BLOCK_VERSION) return 'unsupported version';
+    if (!isHash(header.prevHash) || !isHash(header.merkleRoot)) return 'malformed header hashes';
+    if (![header.time, header.bits, header.nonce].every(isU32)) return 'malformed header fields';
+
+    const height = this.height + 1;
+    if (header.prevHash !== this.tip.hash) return 'block does not build on the current tip (stale)';
+    if (header.bits !== this.expectedBits(height)) return 'wrong difficulty';
+    const hash = hashHeader(header);
+    if (opts.checkPow !== false && !meetsTarget(powHash(header), header.bits)) return 'proof of work does not meet the target';
+    if (header.time <= this.medianTimePast()) return 'timestamp too early';
+    if (opts.checkClock && header.time > now() + MAX_FUTURE_DRIFT) return 'timestamp too far in the future';
+
+    const txs: Tx[] = raw.txs.map(normalizeTx);
+    if (txs.length < 1 || txs.length > MAX_TXS_PER_BLOCK) return 'bad transaction count';
+    const ids = txs.map(txId);
+    if (new Set(ids).size !== ids.length) return 'duplicate transaction';
+    if (merkleRoot(ids) !== header.merkleRoot) return 'merkle root mismatch';
+
+    const [coinbase, ...rest] = txs;
+    if (coinbase.from !== COINBASE || checkTx(coinbase)) return 'first transaction must be a valid coinbase';
+    if (coinbase.nonce !== height) return 'coinbase nonce must equal block height';
+
+    const overlay: Overlay = new Map();
+    let fees = 0;
+    for (const [i, tx] of rest.entries()) {
+      const err = this.applyTx(tx, overlay);
+      if (err) return `transaction ${i + 1}: ${err}`;
+      fees += tx.fee;
+    }
+    if (coinbase.amount !== blockReward(height) + fees) return 'coinbase pays the wrong amount';
+    const miner = { ...this.account(coinbase.to, overlay) };
+    miner.balance += coinbase.amount;
+    overlay.set(coinbase.to, miner);
+
+    this.commit({ height, hash, header, txs }, overlay, opts.persist);
+    return null;
+  }
+
+  private commit(block: Block, overlay: Overlay, persist: boolean) {
+    const undo = new Map<string, Account | null>();
+    for (const [address, account] of overlay) {
+      undo.set(address, this.accounts.get(address) ?? null);
+      this.accounts.set(address, account);
+    }
+    this.undo.push(undo);
+    this.work.push((this.work.at(-1) ?? 0n) + workForBits(block.header.bits));
+    this.heightOf.set(block.hash, block.height);
+    this.blocks.push(block);
+    this.supply += block.height === 0 ? block.txs.reduce((s, tx) => s + tx.amount, 0) : blockReward(block.height);
+    block.txs.forEach((tx, index) => {
+      const id = txId(tx);
+      this.txIndex.set(id, { height: block.height, index });
+      this.mempool.delete(id);
+      const touched = new Set([tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from)]);
+      for (const a of touched) {
+        if (!a) continue;
+        if (!this.addressIndex.has(a)) this.addressIndex.set(a, []);
+        this.addressIndex.get(a)!.push({ height: block.height, index });
+      }
+    });
+    if (persist) appendFileSync(this.blocksFile, JSON.stringify(block) + '\n');
+    this.pruneMempool();
+  }
+
+  // ---- forks ------------------------------------------------------------------
+
+  get totalWork(): bigint {
+    return this.work[this.height];
+  }
+
+  /** Removes the tip block and restores the accounts it changed. */
+  private disconnectTip(): Block {
+    if (this.height === 0) throw new Error('cannot disconnect genesis');
+    const block = this.blocks.pop()!;
+    const undo = this.undo.pop()!;
+    this.work.pop();
+    this.heightOf.delete(block.hash);
+    for (const [address, previous] of undo) {
+      if (previous) this.accounts.set(address, previous);
+      else this.accounts.delete(address);
+    }
+    this.supply -= blockReward(block.height);
+    for (const tx of block.txs) {
+      this.txIndex.delete(txId(tx));
+      for (const a of [tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from)]) {
+        const list = a ? this.addressIndex.get(a) : undefined;
+        if (!list) continue;
+        while (list.length && list[list.length - 1].height === block.height) list.pop();
+        if (!list.length) this.addressIndex.delete(a!);
+      }
+    }
+    return block;
+  }
+
+  /**
+   * Switches to a competing branch if it has more total work than ours.
+   * `blocks` must start right after a block on our chain. If any block is
+   * invalid, our original chain is put back exactly as it was.
+   */
+  /** `powChecked`: the caller already verified every block's proof of work (p2p sync does, in parallel). */
+  tryReorg(blocks: any[], powChecked = false): { error?: string; invalid?: boolean; disconnected?: number; restored?: Tx[] } {
+    if (!Array.isArray(blocks) || blocks.length === 0) return { error: 'no blocks' };
+    const fork = this.heightOf.get(blocks[0]?.header?.prevHash);
+    if (fork === undefined) return { error: 'branch does not attach to our chain' };
+    let branchWork = this.work[fork];
+    for (const b of blocks) {
+      const bits = b?.header?.bits;
+      if (typeof bits !== 'number' || !isU32(bits)) return { error: 'malformed block', invalid: true };
+      branchWork += workForBits(bits);
+    }
+    if (branchWork <= this.totalWork) return { error: 'branch does not have more work than our chain' };
+
+    const old: Block[] = [];
+    while (this.height > fork) old.unshift(this.disconnectTip());
+    for (const [i, b] of blocks.entries()) {
+      const err = this.addBlock(b, { persist: old.length === 0, checkClock: true, checkPow: !powChecked });
+      if (err) {
+        while (this.height > fork) this.disconnectTip();
+        for (const o of old) this.addBlock(o, { persist: false, checkClock: false, checkPow: false });
+        if (old.length === 0 && i > 0) this.rewriteFile();
+        return { error: `block ${fork + 1 + i}: ${err}`, invalid: true };
+      }
+    }
+    const restored: Tx[] = [];
+    if (old.length > 0) {
+      this.rewriteFile();
+      // Payments from the abandoned branch go back to the mempool to be mined again.
+      for (const o of old) for (const tx of o.txs.slice(1)) {
+        if (!this.txIndex.has(txId(tx)) && 'txid' in this.submitTx(tx)) restored.push(tx);
+      }
+    }
+    return { disconnected: old.length, restored };
+  }
+
+  private rewriteFile() {
+    const tmp = this.blocksFile + '.tmp';
+    writeFileSync(tmp, this.blocks.slice(1).map((b) => JSON.stringify(b) + '\n').join(''));
+    renameSync(tmp, this.blocksFile);
+  }
+
+  /** Hashes at heights tip, tip-1 … tip-9, then exponentially further back, then genesis. */
+  locator(): string[] {
+    const out: string[] = [];
+    let step = 1;
+    for (let h = this.height; h > 0; h -= step) {
+      out.push(this.blocks[h].hash);
+      if (out.length >= 10) step *= 2;
+    }
+    out.push(this.blocks[0].hash);
+    return out;
+  }
+
+  /** Highest height whose hash appears in a peer's locator (0 = only genesis in common). */
+  locate(locator: unknown): number {
+    if (Array.isArray(locator)) for (const hash of locator.slice(0, 64)) {
+      const h = this.heightOf.get(hash);
+      if (h !== undefined) return h;
+    }
+    return 0;
+  }
+
+  /** Hash of a block received from outside, or null if its header is malformed. */
+  static hashOf(raw: any): string | null {
+    try {
+      const h = raw.header;
+      if (!isHash(h.prevHash) || !isHash(h.merkleRoot) || ![h.version, h.time, h.bits, h.nonce].every(isU32)) return null;
+      return hashHeader(h);
+    } catch {
+      return null;
+    }
+  }
+
+  /** Drops mempool txs that no longer apply (spent nonce, not enough funds). */
+  private pruneMempool() {
+    const overlay: Overlay = new Map();
+    for (const [id, tx] of this.mempool) {
+      if (this.applyTx(tx, overlay)) this.mempool.delete(id);
+    }
+  }
+
+  // ---- mempool ----------------------------------------------------------------
+
+  submitTx(raw: unknown): { txid: string } | { error: string } {
+    const tx = normalizeTx(raw);
+    if (tx.from === COINBASE) return { error: 'cannot submit a coinbase transaction' };
+    const id = txId(tx);
+    if (this.mempool.has(id) || this.txIndex.has(id)) return { error: 'transaction already known' };
+    if (this.mempool.size >= MAX_MEMPOOL) return { error: 'mempool is full' };
+    const overlay: Overlay = new Map();
+    for (const pending of this.mempool.values()) this.applyTx(pending, overlay);
+    const err = this.applyTx(tx, overlay);
+    if (err) return { error: err };
+    this.mempool.set(id, tx);
+    return { txid: id };
+  }
+
+  /** Next nonce to use for `address`, counting its transactions already waiting in the mempool. */
+  pendingNonce(address: string): number {
+    let nonce = this.account(address, new Map()).nonce;
+    for (const tx of this.mempool.values()) if (addressFromPublicKey(tx.from) === address) nonce++;
+    return nonce;
+  }
+
+  // ---- mining -----------------------------------------------------------------
+
+  createTemplate(minerAddress: string): MiningTemplate | { error: string } {
+    if (!isValidAddress(minerAddress)) return { error: 'invalid miner address' };
+    const height = this.height + 1;
+    const overlay: Overlay = new Map();
+    const included: Tx[] = [];
+    let fees = 0;
+    for (const tx of this.mempool.values()) {
+      if (included.length >= MAX_TXS_PER_BLOCK - 1) break;
+      if (!this.applyTx(tx, overlay)) {
+        included.push(tx);
+        fees += tx.fee;
+      }
+    }
+    const reward = blockReward(height) + fees;
+    const coinbase: Tx = { from: COINBASE, to: minerAddress, amount: reward, fee: 0, nonce: height, memo: '', sig: '' };
+    const txs = [coinbase, ...included];
+    const bits = this.expectedBits(height);
+    const header: BlockHeader = {
+      version: BLOCK_VERSION,
+      prevHash: this.tip.hash,
+      merkleRoot: merkleRoot(txs.map(txId)),
+      time: Math.max(now(), this.medianTimePast() + 1),
+      bits,
+      nonce: 0,
+    };
+    const id = randomBytes(8).toString('hex');
+    this.templates.set(id, { block: { height, hash: '', header, txs }, created: Date.now() });
+    for (const [tid, t] of this.templates) {
+      if (Date.now() - t.created > 10 * 60_000 || this.templates.size > 100) this.templates.delete(tid);
+      else break;
+    }
+    return {
+      id, height, prevHash: header.prevHash, header: serializeHeader(header).toString('hex'),
+      bits, target: targetHex(bits), reward, txCount: txs.length,
+    };
+  }
+
+  /** A miner found a nonce for a template. */
+  submitWork(id: unknown, time: unknown, nonce: unknown): { height: number; hash: string } | { error: string } {
+    const t = typeof id === 'string' ? this.templates.get(id) : undefined;
+    if (!t) return { error: 'unknown or expired template' };
+    if (!isU32(time) || !isU32(nonce)) return { error: 'time and nonce must be 32-bit unsigned integers' };
+    const block = structuredClone(t.block);
+    block.header.time = time;
+    block.header.nonce = nonce;
+    const err = this.addBlock(block);
+    if (err) return { error: err };
+    this.templates.delete(id as string);
+    return { height: this.tip.height, hash: this.tip.hash };
+  }
+
+  reportMiner(id: string, report: Omit<MinerReport, 'updated'>) {
+    this.minerReports.set(id, { ...report, updated: Date.now() });
+  }
+
+  activeMiners(): MinerReport[] {
+    return [...this.minerReports.values()].filter((r) => Date.now() - r.updated < 15_000);
+  }
+
+  // ---- stats ------------------------------------------------------------------
+
+  /** Blocks mined by any of `addresses` since unix time `since`, and the coins they earned. */
+  minedSince(addresses: Set<string>, since: number): { blocks: number; earned: number } {
+    let blocks = 0;
+    let earned = 0;
+    for (let h = this.height; h > 0 && this.blocks[h].header.time >= since; h--) {
+      const cb = this.blocks[h].txs[0];
+      if (addresses.has(cb.to)) {
+        blocks++;
+        earned += cb.amount;
+      }
+    }
+    return { blocks, earned };
+  }
+
+  /** Hashes/second implied by the last `window` blocks' difficulty and timing. */
+  networkHashrate(window = 60): number {
+    const n = Math.min(window, this.height - 1);
+    if (n < 1) return 0;
+    const last = this.tip;
+    const first = this.blocks[this.height - n];
+    let work = 0n;
+    for (let i = this.height - n + 1; i <= this.height; i++) work += workForBits(this.blocks[i].header.bits);
+    return Number(work) / Math.max(1, last.header.time - first.header.time);
+  }
+
+  averageBlockTime(window = 60): number {
+    const n = Math.min(window, this.height - 1);
+    if (n < 1) return 0;
+    return (this.tip.header.time - this.blocks[this.height - n].header.time) / n;
+  }
+}
