@@ -197,6 +197,25 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
   signed payments go through the normal `POST /p2p/tx`. See [src/pocket.ts](src/pocket.ts) and
   [public/pocket/app.js](public/pocket/app.js).
 
+## Shop: take payments and run perks
+
+The **Shop** tab turns the dashboard into a till for your main address (a PC, or a tablet signed in as a phone).
+
+- **Take a payment:** type the amount and what it's for, then show the QR code. The customer scans it with the
+  pocket wallet, which fills in everything. The till says *paying…* within a second or two and turns green with
+  **✓ Paid** when the payment is in a block (about 5 seconds). Each request carries a short reference (like `#K7Q2`)
+  in its note; a payment typed in by hand is matched by its exact amount instead.
+- **Today:** sales in the last 24 hours. Mining rewards and perk notes don't count as sales.
+- **Perks** are stamp cards on the chain, e.g. *5 stamps, 1 GROAT or more each, reward "Free coffee"*. Every
+  payment of at least the minimum gives the customer a stamp, shown as a card in their pocket wallet (and on the pay
+  screen: *Earns a stamp*). With a full card they tap **Use**; the till shows *Give @name: Free coffee* once it's
+  confirmed. A use without enough stamps shows as *Not valid* and doesn't count. Up to 5 perks run at once; ending
+  one stops it being used.
+- **How it works:** perks are ordinary payments with notes, so every node works out the same cards and the chain
+  rules don't change: the shop pays itself 0.00000001 with `perk new 5 1 Free coffee` (or `perk end <id>`), and a
+  customer pays the shop 0.00000001 with `perk use <id>`. Each costs the 0.0001 network fee. Like every payment,
+  stamps and uses are public. See [src/perks.ts](src/perks.ts).
+
 ## Connect a second PC
 
 1. Copy this folder to the other PC (without any data folders, but **with** `genesis.json`), then `npm install`.

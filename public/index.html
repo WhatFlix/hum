@@ -331,6 +331,21 @@
   body.on-phone .phone-only { display: block; } body.on-phone .pc-only { display: none !important; }
   .qr { background: #fff; border-radius: 18px; padding: 14px; width: min(280px, 70vw); margin: 6px auto 14px; box-shadow: 0 0 60px -10px rgba(var(--acc),.8); }
   .qr svg { display: block; width: 100%; height: auto; }
+  .till { text-align: center; }
+  .till .qr { width: min(320px, 80vw); transition: box-shadow .3s; }
+  .till .due { font-size: 34px; font-weight: 800; margin: 4px 0 2px; }
+  .till .state { font-size: 15px; min-height: 24px; margin-bottom: 12px; }
+  .till.paid .qr { box-shadow: 0 0 70px -6px rgba(74,222,128,.95); }
+  .till.paid .state { color: var(--good); font-weight: 700; font-size: 20px; }
+  .till .state.short { color: var(--bad); }
+  .perk { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; padding: 12px 4px; border-bottom: 1px solid var(--line); }
+  .perk .t { font-weight: 700; } .perk .d { font-size: 12px; color: var(--muted); }
+  .perk.ended { opacity: .5; }
+  .give { padding: 14px; border-radius: 14px; margin-bottom: 10px; font-weight: 700; }
+  .give.ok { background: rgba(74,222,128,.14); color: var(--good); }
+  .give.wait { background: rgba(255,255,255,.05); }
+  .give.bad { background: rgba(251,113,133,.12); color: var(--bad); }
+  .give small { display: block; font-weight: 500; color: var(--muted); margin-top: 3px; }
   .steps { margin: 0 0 14px; padding-left: 20px; color: var(--muted); font-size: 14px; }
   .steps li { margin: 4px 0; } .steps b { color: var(--text); }
   @media (max-width: 700px) {
@@ -364,6 +379,7 @@
   <nav id="nav">
     <button data-view="dash" class="on"><span class="full">Dashboard</span><span class="short">Home</span></button>
     <button data-view="wallet">Wallet</button>
+    <button data-view="shop">Shop</button>
     <button data-view="explorer">Explorer</button>
     <button data-view="network">Network</button>
     <button data-view="me">Me</button>
@@ -491,6 +507,53 @@
       <div class="card c12">
         <h2>Activity</h2>
         <div class="feed" id="feed"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ SHOP ============ -->
+  <section class="view" id="v-shop">
+    <div class="grid">
+      <div class="card c7">
+        <h2>🧾 Take a payment</h2>
+        <div id="tillForm">
+          <p class="muted" style="font-size:13px;margin:0 0 12px">Type the amount, show the customer the code, and it turns green when they've paid from their pocket wallet.</p>
+          <div class="two">
+            <label>Amount (GROAT)<input id="tAmount" inputmode="decimal" placeholder="2.50" autocomplete="off"></label>
+            <label>What for (optional)<input id="tNote" maxlength="60" placeholder="Flat white" autocomplete="off"></label>
+          </div>
+          <button class="btn primary" id="tGo" type="button" style="width:100%">Show QR code</button>
+          <div class="msg" id="tMsg"></div>
+        </div>
+        <div class="till" id="till" hidden>
+          <div class="due num" id="tDue"></div>
+          <div class="muted" id="tFor" style="font-size:13px"></div>
+          <div class="qr" id="tQr"></div>
+          <div class="state" id="tState"></div>
+          <div style="display:flex;gap:10px"><button class="btn ghost" id="tCancel" type="button" style="flex:1">Cancel</button><button class="btn primary" id="tNext" type="button" style="flex:1">Next sale</button></div>
+        </div>
+      </div>
+      <div class="card c5">
+        <h2>Today <span class="r muted" id="shopWho"></span></h2>
+        <div class="bal-big num" id="shopToday">—<small class="tk">GROAT</small></div>
+        <div class="muted" id="shopCount" style="font-size:13px;margin-bottom:8px"></div>
+        <div class="feed" id="shopSales"></div>
+      </div>
+      <div class="card c7">
+        <h2>🎟️ Perks</h2>
+        <p class="muted" style="font-size:13px;margin:0 0 10px">A stamp card on the chain: each time a customer pays you at least the minimum, they get a stamp in their pocket wallet. With a full card they tap <b>Use</b>, and the perk shows up here for you to hand over.</p>
+        <div id="perkList"></div>
+        <div class="two" style="margin-top:14px">
+          <label>Stamps to fill a card<input id="pStamps" inputmode="numeric" value="5" autocomplete="off"></label>
+          <label>Minimum spend (GROAT)<input id="pMin" inputmode="decimal" value="1" autocomplete="off"></label>
+        </div>
+        <label>Reward<input id="pReward" maxlength="40" placeholder="Free coffee" autocomplete="off"></label>
+        <button class="btn primary" id="pGo" type="button" style="width:100%">Start this perk</button>
+        <div class="msg" id="pMsg"></div>
+      </div>
+      <div class="card c5">
+        <h2>Perks to hand over</h2>
+        <div id="perkUses"><div class="empty">When a customer uses a perk, it appears here.</div></div>
       </div>
     </div>
   </section>
@@ -776,7 +839,7 @@ function show(view) {
 document.querySelectorAll('#nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
 addEventListener('hashchange', () => {
   const v = location.hash.slice(1);
-  if (['dash', 'wallet', 'explorer', 'network', 'me'].includes(v)) show(v);
+  if (['dash', 'wallet', 'shop', 'explorer', 'network', 'me'].includes(v)) show(v);
 });
 
 // ---------- count-up numbers ----------
@@ -1468,7 +1531,7 @@ $('installBtn').addEventListener('click', async () => {
 addEventListener('appinstalled', () => { $('installBtn').hidden = true; toast('App installed', 'Open it from your Start menu or home screen', 'recv', '✓'); });
 if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
-show(['dash', 'wallet', 'explorer', 'network', 'me'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dash');
+show(['dash', 'wallet', 'shop', 'explorer', 'network', 'me'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dash');
 // ================= BACKUP & RESTORE =================
 const units = (n) => `${Math.floor(n / 1e8)}.${String(n % 1e8).padStart(8, '0')}`;
 const FEE = 10000; // 0.0001 GROAT
@@ -1656,6 +1719,96 @@ async function showPocket() {
     <button class="btn primary" data-close style="width:100%">Done</button>`);
 }
 $('pocketBtn').addEventListener('click', showPocket);
+
+// ---------- shop: the till and perks ----------
+const SHOP = { req: null, timer: null, shop: null, seenUses: new Set(), firstLoad: true };
+const showTill = (on) => { $('tillForm').hidden = on; $('till').hidden = !on; };
+function stopTill() { clearInterval(SHOP.timer); SHOP.timer = null; SHOP.req = null; $('till').classList.remove('paid'); showTill(false); }
+$('tGo').addEventListener('click', async () => {
+  $('tMsg').textContent = ''; $('tMsg').className = 'msg';
+  try {
+    const r = await api('/api/shop/request', { amount: $('tAmount').value.trim(), note: $('tNote').value });
+    SHOP.req = r;
+    $('tDue').innerHTML = `${coins(r.amount)} <small class="tk">GROAT</small>`;
+    $('tFor').textContent = r.memo;
+    $('tQr').innerHTML = r.svg;
+    $('tState').className = 'state'; $('tState').textContent = 'Waiting for the customer to scan and pay…';
+    showTill(true);
+    clearInterval(SHOP.timer);
+    SHOP.timer = setInterval(watchTill, 1500);
+  } catch (err) { $('tMsg').className = 'msg err'; $('tMsg').textContent = err.message; }
+});
+async function watchTill() {
+  const r = SHOP.req;
+  if (!r) return;
+  let w;
+  try { w = await api(`/api/shop/watch?ref=${r.ref}&amount=${r.amount}&since=${r.since}`); } catch { return; }
+  if (SHOP.req !== r) return;
+  const who = w.payment ? (w.payment.fromName ? '@' + w.payment.fromName : short(w.payment.from, 6)) : '';
+  const st = $('tState');
+  if (w.status === 'arriving') { st.className = 'state'; st.textContent = `${who} is paying… confirming in a few seconds`; }
+  if (w.status === 'short') { st.className = 'state short'; st.textContent = `${who} paid only ${coins(w.payment.amount)} GROAT`; clearInterval(SHOP.timer); }
+  if (w.status === 'paid') {
+    clearInterval(SHOP.timer);
+    $('till').classList.add('paid');
+    st.className = 'state'; st.textContent = `✓ Paid by ${who}`;
+    toast('Paid', `${coins(w.payment.amount)} GROAT from ${who}`, 'recv', '✓'); sound.play('coin');
+    pollShop();
+  }
+}
+$('tCancel').addEventListener('click', stopTill);
+$('tNext').addEventListener('click', () => { stopTill(); $('tAmount').value = ''; $('tNote').value = ''; $('tAmount').focus(); });
+$('tAmount').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('tGo').click(); });
+
+$('pGo').addEventListener('click', async () => {
+  const m = $('pMsg'); m.className = 'msg'; m.textContent = '';
+  try {
+    await api('/api/shop/perk', { stamps: Number($('pStamps').value), min: $('pMin').value.trim() || '0', reward: $('pReward').value.trim() });
+    m.className = 'msg ok'; m.textContent = 'Perk started. It goes live with the next block (about 5 seconds).';
+    $('pReward').value = '';
+    setTimeout(pollShop, 6000);
+  } catch (err) { m.className = 'msg err'; m.textContent = err.message; }
+});
+$('perkList').addEventListener('click', async (e) => {
+  const b = e.target.closest('[data-end]');
+  if (!b || !confirm('End this perk? Customers keep the stamps they have, but can no longer use them.')) return;
+  try { await api('/api/shop/perk/end', { id: b.dataset.end }); toast('Ending perk', 'It ends with the next block.'); setTimeout(pollShop, 6000); }
+  catch (err) { toast('Could not end it', err.message); }
+});
+
+async function pollShop() {
+  if (!document.getElementById('v-shop').classList.contains('on') && !SHOP.firstLoad) return;
+  let r;
+  try { r = await api('/api/shop'); } catch { return; }
+  SHOP.shop = r;
+  $('shopWho').textContent = r.name ? '@' + r.name : short(r.address, 6);
+  $('shopToday').innerHTML = `${coins(r.todayTotal, 4)}<small class="tk">GROAT</small>`;
+  $('shopCount').textContent = `${r.todayCount} sale${r.todayCount === 1 ? '' : 's'} in the last 24 hours`;
+  $('shopSales').innerHTML = r.sales.length ? r.sales.slice(0, 12).map((t) => `
+    <div class="item" data-tx="${t.txid}"><div class="ico recv">↓</div>
+      <div><div class="t">${esc(t.fromName ? '@' + t.fromName : short(t.from, 6))}${t.height === null ? '<span class="tag c">PENDING</span>' : ''}</div><div class="d">${esc(t.memo || '')}</div></div>
+      <div class="v num in">+${coins(t.amount, 4)}<small>${t.time ? ago(t.time) : 'confirming'}</small></div></div>`).join('')
+    : '<div class="empty">No sales yet.</div>';
+  $('perkList').innerHTML = r.perks.length ? r.perks.map((p) => `
+    <div class="perk ${p.ended !== null ? 'ended' : ''}">
+      <div><div class="t">${esc(p.reward)}</div>
+        <div class="d">${p.stamps} stamps · each needs ${coins(p.min)} GROAT or more · ${p.stampsGiven} stamp${p.stampsGiven === 1 ? '' : 's'} given · used ${p.uses}×${p.ended !== null ? ' · ended' : ''}</div></div>
+      ${p.ended === null ? `<button class="btn ghost sm" type="button" data-end="${p.id}">End</button>` : ''}
+    </div>`).join('') : '<div class="empty" style="padding:12px 0">No perks yet. Start one below.</div>';
+  const rows = [
+    ...r.pendingUses.map((u) => ({ cls: u.ok ? 'wait' : 'bad', who: u.fromName ? '@' + u.fromName : short(u.from, 6), reward: u.reward, sub: u.ok ? 'Checking… confirms in a few seconds' : `Not valid: ${u.reason}`, txid: u.txid })),
+    ...r.uses.map((u) => ({ cls: 'ok', who: u.customerName ? '@' + u.customerName : short(u.customer, 6), reward: u.reward, sub: `✓ Confirmed · ${ago(u.time)}`, txid: u.txid, done: true })),
+  ];
+  $('perkUses').innerHTML = rows.length ? rows.slice(0, 10).map((x) => `<div class="give ${x.cls}">${x.cls === 'ok' ? 'Give ' : ''}${esc(x.who)}: ${esc(x.reward)}<small>${esc(x.sub)}</small></div>`).join('')
+    : '<div class="empty">When a customer uses a perk, it appears here.</div>';
+  for (const x of rows) if (x.done && !SHOP.seenUses.has(x.txid)) {
+    if (!SHOP.firstLoad) { toast('Perk used', `Give ${x.who}: ${x.reward}`, 'recv', '🎟️'); sound.play('coin'); }
+    SHOP.seenUses.add(x.txid);
+  }
+  SHOP.firstLoad = false;
+}
+setInterval(pollShop, 3000);
+document.querySelector('#nav button[data-view="shop"]').addEventListener('click', pollShop);
 $('signoutBtn').addEventListener('click', async () => {
   try { const r = await api('/api/phone/signout', {}); toast(r.signedOut ? `Signed out ${r.signedOut} phone session${r.signedOut === 1 ? '' : 's'}. Phones need a new QR code or the password.` : 'No phones were signed in.'); }
   catch (err) { toast(err.message); }

@@ -13,6 +13,7 @@
 //   /wallet/api/account?a=...    balance, next nonce, recent payments of one address
 //   /wallet/api/name?n=...       the address behind an @name
 //   /wallet/api/qr?d=...         a QR code (SVG) for a payment request or address
+//   /wallet/api/perks?shop=&a=   a shop's running perks, and how many stamps one customer has
 
 import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
@@ -23,6 +24,7 @@ import type { Chain } from './chain.ts';
 import { ADDRESS_PREFIX, CHAIN_ID, COIN, COIN_NAME, MAX_MEMO_LENGTH, MIN_RELAY_FEE, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { addressFromPublicKey, isValidAddress } from './crypto.ts';
 import type { NameIndex } from './social.ts';
+import type { Perk, PerkIndex } from './perks.ts';
 import { COINBASE, txId, type Tx } from './tx.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -88,7 +90,10 @@ export class Pocket {
   private readonly chain: Chain;
   private readonly names: NameIndex;
 
-  constructor(chain: Chain, names: NameIndex) {
+  private readonly perks: PerkIndex;
+
+  constructor(chain: Chain, names: NameIndex, perks: PerkIndex) {
+    this.perks = perks;
     this.chain = chain;
     this.names = names;
   }
@@ -140,7 +145,14 @@ export class Pocket {
         const pending = [...chain.mempool.values()]
           .filter((tx) => tx.to === a || addressFromPublicKey(tx.from) === a)
           .map((tx) => this.view(tx));
-        return { address: a, name: this.names.nameOf(a)?.name ?? null, balance: acct.balance, nonce: chain.pendingNonce(a), height: chain.height, pending, history };
+        const cards = this.perks.cardsFor(a).map(({ perk, have }) => this.perkView(perk, have));
+        return { address: a, name: this.names.nameOf(a)?.name ?? null, balance: acct.balance, nonce: chain.pendingNonce(a), height: chain.height, pending, history, cards };
+      }
+      case 'perks': {
+        const shop = url.searchParams.get('shop') ?? '';
+        const a = url.searchParams.get('a') ?? '';
+        if (!isValidAddress(shop) || (a && !isValidAddress(a))) throw new ApiError(400, 'not a valid address');
+        return { shop, shopName: this.names.nameOf(shop)?.name ?? null, perks: this.perks.forShop(shop, true).map((p) => this.perkView(p, a ? this.perks.stampsOf(p.id, a) : 0)) };
       }
       case 'name': {
         const n = (url.searchParams.get('n') ?? '').replace(/^@/, '').toLowerCase();
@@ -157,6 +169,11 @@ export class Pocket {
       default:
         throw new ApiError(404, 'not found');
     }
+  }
+
+  private perkView(p: Perk, have: number) {
+    const shop = this.names.nameOf(p.shop);
+    return { id: p.id, shop: p.shop, shopName: shop?.name ?? null, shopAvatar: shop?.avatar ?? null, stamps: p.stamps, min: p.min, reward: p.reward, have };
   }
 
   private view(tx: Tx, height?: number) {

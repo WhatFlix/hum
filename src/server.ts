@@ -20,6 +20,7 @@ import { makeSharePackage } from './share.ts';
 import { execFile } from 'node:child_process';
 import { DEFAULT_DATA_DIR, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
+import { checkOffer, endMemo, isPerkMemo, offerMemo, PerkIndex } from './perks.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({
@@ -93,6 +94,18 @@ function resolveRecipient(to: unknown): string {
   return t;
 }
 
+const MIN_FEE = 10_000; // 0.0001
+
+/** A payment into the shop from someone else (not a perk note, not a mining reward). */
+function isSale(tx: Tx, shop: string): boolean {
+  return tx.to === shop && tx.from !== COINBASE && !isPerkMemo(tx.memo) && addressFromPublicKey(tx.from) !== shop;
+}
+
+function shopView(tx: Tx, height?: number) {
+  const from = addressFromPublicKey(tx.from);
+  return { txid: txId(tx), height: height ?? null, time: height === undefined ? null : chain.blocks[height].header.time, from, fromName: names.nameOf(from)?.name ?? null, amount: tx.amount, memo: tx.memo };
+}
+
 function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string) {
   const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
   const r = chain.submitTx(tx);
@@ -112,7 +125,8 @@ function loadSeeds(): string[] {
     return [];
   }
 }
-const pocket = new Pocket(chain, names);
+const perks = new PerkIndex(chain);
+const pocket = new Pocket(chain, names, perks);
 const p2p = new P2P(chain, {
   pages: pocket,
   host: args['p2p-host']!,
@@ -375,6 +389,73 @@ const routes: Record<string, Handler> = {
     if (fee === null) throw new HttpError(400, 'enter a fee like 0.0001');
     const txid = sendFrom(key, to, amount, fee, String(body?.memo ?? ''));
     return { txid, amount: formatCoins(amount), fee: formatCoins(fee), to };
+  },
+
+  // ---- shop: payment requests at the till, and perks (see perks.ts) ----
+  'GET /api/shop': () => {
+    const shop = wallet.main.address;
+    const since = Date.now() / 1000 - 86400;
+    const sales: unknown[] = [];
+    let todayTotal = 0, todayCount = 0;
+    const locs = chain.addressIndex.get(shop) ?? [];
+    for (let i = locs.length - 1, scanned = 0; i >= 0 && scanned < 5000; i--, scanned++) {
+      const { height, index } = locs[i];
+      const tx = chain.blocks[height].txs[index];
+      if (!isSale(tx, shop)) continue;
+      const time = chain.blocks[height].header.time;
+      if (time >= since) { todayTotal += tx.amount; todayCount++; }
+      if (sales.length < 30) sales.push(shopView(tx, height));
+      else if (time < since) break;
+    }
+    const pendingUses = [...chain.mempool.values()].filter((tx) => tx.to === shop)
+      .map((tx) => ({ tx, v: perks.pendingUse(tx) })).filter((x) => x.v)
+      .map(({ tx, v }) => ({ ...shopView(tx), perk: v!.perk.id, reward: v!.perk.reward, ok: v!.ok, reason: v!.reason ?? null }));
+    const uses = perks.usesAt(shop, 15).map((u) => ({ ...u, customerName: names.nameOf(u.customer)?.name ?? null, time: chain.blocks[u.height].header.time }));
+    return { address: shop, name: names.nameOf(shop)?.name ?? null, balance: chain.accounts.get(shop)?.balance ?? 0, todayTotal, todayCount, sales, perks: perks.forShop(shop), uses, pendingUses };
+  },
+  /** A payment request for the till: amount, note and a short reference, as a QR code the pocket wallet can scan. */
+  'POST /api/shop/request': async (body) => {
+    const amount = parseCoins(body?.amount);
+    if (amount === null || amount <= 0) throw new HttpError(400, 'enter an amount like 2.5');
+    const ref = Array.from(randomBytes(4), (b) => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[b % 31]).join('');
+    const note = String(body?.note ?? '').trim().slice(0, MAX_MEMO_LENGTH - 6);
+    const memo = note ? `${note} #${ref}` : `#${ref}`;
+    const uri = `groat:${wallet.main.address}?amount=${formatCoins(amount)}&memo=${encodeURIComponent(memo)}`;
+    const svg = await QRCode.toString(uri, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#06070b', light: '#ffffff' } });
+    return { ref, amount, memo, uri, svg, since: Math.floor(Date.now() / 1000) };
+  },
+  /** Has the till's request been paid? Matches the reference in the note, or failing that the exact amount. */
+  'GET /api/shop/watch': (_b, url) => {
+    const shop = wallet.main.address;
+    const ref = String(url.searchParams.get('ref') ?? '');
+    const amount = Number(url.searchParams.get('amount'));
+    const since = Number(url.searchParams.get('since') ?? 0) - 60;
+    if (!/^[A-Z0-9]{4}$/.test(ref) || !Number.isSafeInteger(amount)) throw new HttpError(400, 'bad request');
+    const byRef = (tx: Tx) => tx.memo.endsWith(`#${ref}`);
+    const byAmount = (tx: Tx) => tx.amount === amount && !/#[A-Z0-9]{4}$/.test(tx.memo);
+    for (const match of [byRef, byAmount]) {
+      for (let h = chain.height; h > 0 && chain.blocks[h].header.time >= since; h--) {
+        const tx = chain.blocks[h].txs.find((t) => isSale(t, shop) && match(t));
+        if (tx) return { status: tx.amount >= amount ? 'paid' : 'short', payment: shopView(tx, h) };
+      }
+      const tx = [...chain.mempool.values()].find((t) => isSale(t, shop) && match(t));
+      if (tx) return { status: 'arriving', payment: shopView(tx) };
+    }
+    return { status: 'waiting' };
+  },
+  'POST /api/shop/perk': (body) => {
+    const stamps = Number(body?.stamps);
+    const min = parseCoins(String(body?.min ?? '0') || '0');
+    const reward = String(body?.reward ?? '').trim();
+    const err = checkOffer(stamps, min ?? -1, reward);
+    if (err) throw new HttpError(400, err);
+    if (perks.forShop(wallet.main.address, true).length >= 5) throw new HttpError(400, 'a shop can run 5 perks at once: end one first');
+    return { txid: sendFrom(wallet.main, wallet.main.address, 1, MIN_FEE, offerMemo(stamps, min!, reward)) };
+  },
+  'POST /api/shop/perk/end': (body) => {
+    const p = perks.get(String(body?.id ?? ''));
+    if (!p || p.shop !== wallet.main.address || p.ended !== null) throw new HttpError(400, 'no running perk with that id');
+    return { txid: sendFrom(wallet.main, wallet.main.address, 1, MIN_FEE, endMemo(p.id)) };
   },
 
   // @names, levels and achievements (see social.ts)

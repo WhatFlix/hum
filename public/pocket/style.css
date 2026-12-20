@@ -95,3 +95,16 @@ input.pin { font-size: 26px; letter-spacing: .4em; text-align: center; font-fami
 .spin { display: inline-block; width: 18px; height: 18px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .hidden-copy { position: fixed; top: 0; left: 0; opacity: 0; }
+
+/* Perk stamp cards */
+.perkcard { padding: 14px 0; border-top: 1px solid var(--line); }
+.perkcard:first-of-type { border-top: 0; padding-top: 4px; }
+.perkcard .top { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.perkcard .rw { font-weight: 700; }
+.perkcard .stamps { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 6px; }
+.perkcard .stamps i { width: 22px; height: 22px; border-radius: 50%; border: 2px dashed var(--line); }
+.perkcard .stamps i.on { border: 0; background: linear-gradient(135deg, #ff8a4c, #ffb36b); }
+.perkcard.full .stamps i.on { box-shadow: 0 0 10px rgba(255, 150, 80, .6); }
+.btn.sm { padding: 8px 14px; font-size: 14px; width: auto; }
+.stamp-note { background: rgba(255, 150, 80, .1); color: #ffb36b; border-radius: 14px; padding: 10px 14px; font-size: 14px; margin-bottom: 14px; }
+.center { text-align: center; }

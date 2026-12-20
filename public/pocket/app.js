@@ -329,6 +329,10 @@ function renderHome() {
       h('button', { class: 'btn tile', type: 'button', onclick: () => send() }, h('b', {}, '⬆'), 'Send'),
       h('button', { class: 'btn tile primary', type: 'button', onclick: scan }, h('b', {}, '⌗'), 'Scan to pay'),
     ),
+    a?.cards?.length ? h('div', { class: 'card' },
+      h('h2', {}, 'Perks'),
+      a.cards.map((c) => perkCard(c)),
+    ) : null,
     h('div', { class: 'card' },
       h('h2', {}, 'Activity'),
       !a ? h('p', { class: 'muted' }, online ? 'Loading…' : 'Waiting for the node.')
@@ -336,6 +340,30 @@ function renderHome() {
         : list.slice(0, 30).map((t) => txRow(t, s.address)),
     ),
   );
+}
+
+function perkCard(c) {
+  const full = c.have >= c.stamps;
+  const dots = Array.from({ length: c.stamps }, (_, i) => h('i', { class: i < Math.min(c.have, c.stamps) ? 'on' : '' }));
+  return h('div', { class: `perkcard${full ? ' full' : ''}` },
+    h('div', { class: 'top' },
+      h('div', {}, h('div', { class: 'rw' }, c.reward), h('div', { class: 'muted small' }, `${c.shopAvatar ?? '🏪'} ${c.shopName ? '@' + c.shopName : short(c.shop)}`)),
+      full ? h('button', { class: 'btn primary sm', type: 'button', onclick: () => usePerk(c) }, 'Use') : h('div', { class: 'muted small' }, `${c.have}/${c.stamps}`),
+    ),
+    h('div', { class: 'stamps' }, dots),
+    h('div', { class: 'muted small' }, full ? 'Card full: tap Use at the counter.' : `A stamp for each payment of ${fmt(c.min)} ${tk()} or more.`),
+  );
+}
+
+// Using a perk: a tiny payment to the shop with the note "perk use <id>", which its till shows to the staff.
+function usePerk(c) {
+  confirmPay({ to: c.shop, name: c.shopName, amount: 1, memo: `perk use ${c.id}`, perk: c });
+}
+
+function shownMemo(memo) {
+  if (/^perk use /.test(memo)) return '🎟️ Used a perk';
+  if (/^perk (new|end) /.test(memo)) return '🎟️ Perk update';
+  return memo;
 }
 
 function txRow(t, me) {
@@ -347,7 +375,7 @@ function txRow(t, me) {
   const amount = incoming ? t.amount : -(t.amount + t.fee);
   return h('div', { class: 'tx' },
     h('div', { class: 'dot' }, incoming ? '↓' : '↑'),
-    h('div', { class: 'mid' }, h('div', { class: 'who' }, who), h('div', { class: 'memo' }, t.memo || (t.height === null ? 'Confirming…' : ''))),
+    h('div', { class: 'mid' }, h('div', { class: 'who' }, who), h('div', { class: 'memo' }, shownMemo(t.memo) || (t.height === null ? 'Confirming…' : ''))),
     h('div', { class: `val ${incoming ? 'in' : 'out'}` }, `${amount > 0 ? '+' : ''}${fmt(amount)}`, h('small', {}, ago(t.time))),
   );
 }
@@ -503,18 +531,26 @@ function confirmPay(p) {
       done(p, txid);
     } catch (e) {
       pay.disabled = false;
-      pay.textContent = `Pay ${fmt(p.amount)} ${tk()}`;
+      pay.textContent = p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`;
       err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : `Not sent: ${e.message}`;
       if (e.message === 'wrong PIN') { pin.value = ''; pin.focus(); }
     }
-  } }, `Pay ${fmt(p.amount)} ${tk()}`);
+  } }, p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`);
+  const stampNote = h('div', {});
+  if (!p.perk) {
+    get(`/wallet/api/perks?shop=${p.to}&a=${loadStore().address}`).then((r) => {
+      const earns = r.perks.filter((x) => p.amount >= x.min);
+      if (earns.length) stampNote.replaceChildren(h('div', { class: 'stamp-note' }, earns.map((x) => h('div', {}, `🎟️ Earns a stamp: ${x.reward} (${Math.min(x.have + 1, x.stamps)}/${x.stamps})`))));
+    }).catch(() => {});
+  }
   show(
-    back(() => send({ to: p.name ? `@${p.name}` : p.to, amount: fmt(p.amount).replace(/,/g, ''), memo: p.memo })),
-    h('h1', {}, 'Check and pay'),
-    h('div', { class: 'big-total' }, `${fmt(p.amount)} ${tk()}`),
+    p.perk ? back() : back(() => send({ to: p.name ? `@${p.name}` : p.to, amount: fmt(p.amount).replace(/,/g, ''), memo: p.memo })),
+    h('h1', {}, p.perk ? 'Use a perk' : 'Check and pay'),
+    p.perk ? h('div', { class: 'big-total' }, `🎟️ ${p.perk.reward}`) : h('div', { class: 'big-total' }, `${fmt(p.amount)} ${tk()}`),
+    p.perk ? h('p', { class: 'muted small center' }, `Uses your full card at ${p.name ? '@' + p.name : 'this shop'}. Show the next screen at the counter; the till shows it too.`) : stampNote,
     h('div', { class: 'card' },
       h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'To'), h('span', {}, p.name ? `@${p.name}` : '', p.name ? h('br') : null, h('span', { class: 'mono' }, short(p.to)))),
-      p.memo ? h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Note'), h('span', {}, p.memo)) : null,
+      p.memo && !p.perk ? h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Note'), h('span', {}, p.memo)) : null,
       h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Network fee'), h('span', {}, `${fmt(FEE)} ${tk()}`)),
       h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Total'), h('span', {}, h('b', {}, `${fmt(p.amount + FEE)} ${tk()}`))),
     ),
@@ -552,6 +588,17 @@ async function signAndSend(p, pin) {
 
 function done(p, txid) {
   screen = 'done';
+  if (p.perk) {
+    show(
+      h('div', { class: 'hero-ico' }, '🎟️'),
+      h('h1', { class: 'center' }, p.perk.reward),
+      h('p', { class: 'center' }, `Show this to the staff at ${p.name ? '@' + p.name : 'the shop'}. Their till shows it as confirmed in about ${info.blockTime} seconds.`),
+      h('p', { class: 'center mono small muted' }, `Perk ${p.perk.id} · ${txid.slice(0, 12)}…`),
+      h('button', { class: 'btn primary', type: 'button', onclick: home }, 'Done'),
+    );
+    setTimeout(refresh, 1500);
+    return;
+  }
   show(
     h('div', { class: 'hero-ico' }, '✅'),
     h('h1', { class: 'center' }, `Sent ${fmt(p.amount)} ${tk()}`),
