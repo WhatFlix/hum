@@ -223,7 +223,7 @@ function welcome() {
       h('button', { class: 'btn primary', type: 'button', onclick: createStart }, 'Create a new wallet'),
       h('button', { class: 'btn', type: 'button', onclick: restoreStart }, 'I have 24 words'),
     ),
-    h('div', { class: 'warnbox' }, h('b', {}, 'Pocket money only. '), 'This page reaches your node over plain http, so keep larger amounts in the PC wallet.'),
+    location.protocol === 'https:' ? null : h('div', { class: 'warnbox' }, h('b', {}, 'Pocket money only. '), 'This page reaches your node over plain http, so keep larger amounts in the PC wallet.'),
   );
 }
 

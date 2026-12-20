@@ -33,7 +33,7 @@ import { CHAIN_ID, MAX_PEERS, MAX_TARGET, MAX_TXS_PER_BLOCK } from './config.ts'
 import { Chain } from './chain.ts';
 import { bitsToTarget, meetsTarget, powHashAsync, workForBits, type Block } from './block.ts';
 import { normalizeTx, txId, type Tx } from './tx.ts';
-import { BanList, cleanIp, dialable, isLoopback, isPrivateIp, isPublicIp, RateLimiter, senderKey, splitHostPort, subnetKey } from './netguard.ts';
+import { BanList, callerIp, cleanIp, dialable, isLoopback, isPrivateIp, isPublicIp, RateLimiter, senderKey, splitHostPort, subnetKey } from './netguard.ts';
 
 export interface PeerState {
   address: string;
@@ -484,7 +484,7 @@ export class P2P {
   // ---- incoming -----------------------------------------------------------------
 
   private async handle(req: IncomingMessage, res: ServerResponse) {
-    const ip = cleanIp(req.socket.remoteAddress ?? '');
+    const ip = callerIp(req);
     // "Home only": strangers can't even open a conversation. (Peers you dial yourself still work: we pull from them.)
     if (!this.allowInternet && isPublicIp(ip)) {
       req.socket.destroy();

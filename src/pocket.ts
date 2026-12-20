@@ -23,7 +23,7 @@ import QRCode from 'qrcode';
 import type { Chain, MiningTemplate } from './chain.ts';
 import { ADDRESS_PREFIX, CHAIN_ID, COIN, COIN_NAME, MAX_MEMO_LENGTH, MIN_RELAY_FEE, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { addressFromPublicKey, isValidAddress } from './crypto.ts';
-import { senderKey } from './netguard.ts';
+import { senderKey, callerIp } from './netguard.ts';
 import type { NameIndex } from './social.ts';
 import type { Perk, PerkIndex } from './perks.ts';
 import type { Pool } from './pool.ts';
@@ -128,7 +128,7 @@ export class Pocket {
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'GET only' }), true;
     try {
       if (p === '/wallet') return redirect(res, '/wallet/'), true;
-      if (p.startsWith('/wallet/api/')) return send(res, 200, this.api(p.slice('/wallet/api/'.length), url, req.socket.remoteAddress ?? '')), true;
+      if (p.startsWith('/wallet/api/')) return send(res, 200, this.api(p.slice('/wallet/api/'.length), url, callerIp(req))), true;
       if (p.startsWith('/wallet/lib/')) {
         this.libs ??= loadLibs();
         const file = this.libs.get(p.slice('/wallet/lib/'.length));

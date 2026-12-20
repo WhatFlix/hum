@@ -1364,7 +1364,8 @@ async function loadInternet() {
   document.querySelectorAll('#inetSwitch button').forEach((b) => b.classList.toggle('on', (b.dataset.inet === 'on') === !!n.openToInternet));
   let cls = '', ic = '🏠', head = 'Home network only', sub = "Friends outside your home can't connect yet.";
   let help = '';
-  if (n.reach?.reachable) { cls = 'good'; ic = '🌍'; head = 'Open to the internet'; sub = 'Checked by ' + esc(n.reach.checkedBy) + ': people anywhere can connect.'; }
+  if (n.openToInternet && n.tunnel) { cls = 'good'; ic = '🌐'; head = 'Reachable anywhere through Cloudflare'; sub = 'Your router blocks incoming connections, so a Cloudflare tunnel carries phones to your node instead. Use 👛 Pocket wallet for the link. It changes when your PC restarts.'; }
+  else if (n.reach?.reachable) { cls = 'good'; ic = '🌍'; head = 'Open to the internet'; sub = 'Checked by ' + esc(n.reach.checkedBy) + ': people anywhere can connect.'; }
   else if (n.openToInternet && n.ipv6?.length && (r.state === 'failed' || r.cgnat)) {
     cls = ''; ic = '🛰️'; head = 'Open over IPv6, waiting for a friend to confirm';
     sub = 'Your provider shares its IPv4 address between customers (Starlink does this), so Groat uses your own IPv6 address instead. It turns fully green when the first friend connects.';
@@ -1758,11 +1759,13 @@ async function showPocket() {
       <li>Tap <b>⛏ Start mining</b>. Keep the screen on and the charger in: phones pause web pages when they lock.</li>
     </ol>
     ${r.internet && r.home && r.home !== r.internet ? `<details class="muted" style="font-size:12px;text-align:center;margin:-4px 0 10px"><summary>Didn't open? Use the home Wi-Fi code</summary><div class="qr" style="width:min(200px,60vw);margin-top:8px">${r.homeSvg}</div>Home Wi-Fi only. A wallet made from this code is separate from one made from the code above.</details>` : ''}
-    <p class="muted" style="font-size:12px;text-align:center">${r.internet
+    <p class="muted" style="font-size:12px;text-align:center">${r.tunnel
+      ? 'Works anywhere, through a Cloudflare tunnel. Your PC must stay on. <b>This link changes when your PC restarts</b>: then scan the new code and tap <b>I have 24 words</b> to bring the same wallet back.'
+      : r.internet
       ? 'Works away from home if your mobile network has IPv6 (test it with Wi-Fi off). Your node must stay on.'
       : 'Home Wi-Fi only: turn on <b>Open to the internet</b> (Network tab) first if you want it to work away from home.'}<br>
       <span class="mono">${esc(r.url)}</span></p>
-    <p class="muted" style="font-size:12px;text-align:center">Pocket money only: the page travels over plain http, so keep larger amounts here on the PC.</p>
+    ${r.tunnel ? '' : '<p class="muted" style="font-size:12px;text-align:center">Pocket money only: the page travels over plain http, so keep larger amounts here on the PC.</p>'}
     <button class="btn primary" data-close style="width:100%">Done</button>`);
 }
 $('pocketBtn').addEventListener('click', showPocket);

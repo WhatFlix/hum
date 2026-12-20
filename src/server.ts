@@ -101,15 +101,24 @@ const MIN_FEE = 10_000; // 0.0001
 const qrSvg = (text: string, dark = '#06070b') => QRCode.toString(text, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark, light: '#ffffff' } });
 
 /** Where phones open the pocket wallet. The internet (IPv6) address works at home and away. */
+/** The Cloudflare tunnel's public https address, when the background runner has one open (daemon.ts). */
+function tunnelUrl(): string | null {
+  try {
+    const t = JSON.parse(readFileSync(join(args.data!, 'tunnel.json'), 'utf8'));
+    return typeof t?.url === 'string' && /^https:\/\/[a-z0-9-]+\.trycloudflare\.com$/.test(t.url) ? t.url : null;
+  } catch { return null; }
+}
+
 async function pocketLinks() {
   await p2p.v6Ready;
-  if (!p2p.enabled) return { enabled: false, url: null, internet: null, home: null, openToInternet: settings.openToInternet, svg: '' };
+  if (!p2p.enabled) return { enabled: false, url: null, internet: null, home: null, tunnel: false, openToInternet: settings.openToInternet, svg: '' };
+  const tunnel = settings.openToInternet ? tunnelUrl() : null;
   const v6 = settings.openToInternet ? p2p.ipv6Addresses()[0] : undefined;
-  const internet = v6 ? `http://${v6}/wallet/` : null;
+  const internet = tunnel ? `${tunnel}/wallet/` : v6 ? `http://${v6}/wallet/` : null;
   const home = p2p.publicAddresses().map((a) => `http://${a}/wallet/`)[0] ?? null;
   const url = internet ?? home;
   return {
-    enabled: true, url, internet, home, openToInternet: settings.openToInternet,
+    enabled: true, url, internet, home, tunnel: !!tunnel, openToInternet: settings.openToInternet,
     svg: url ? await qrSvg(url) : '', homeSvg: home && home !== url ? await qrSvg(home) : '',
   };
 }
@@ -359,6 +368,7 @@ const routes: Record<string, Handler> = {
     router: mapper.status,
     publicIp: mapper.status.externalIp && !mapper.status.cgnat ? mapper.status.externalIp : p2p.publicIp,
     reach: p2p.reach,
+    tunnel: settings.openToInternet ? tunnelUrl() : null,
     bans: p2p.bans.list().length,
   }),
   // The pocket wallet (pocket.ts) runs on the network port. The phone should always open it from the same

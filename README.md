@@ -1,35 +1,14 @@
 # Groat (GROAT)
 
-A small proof-of-work cryptocurrency that friends run on their own computers: quantum-safe signatures
-(ML-DSA-65), memory-hard Argon2d mining on the graphics card or the processor, 5-second blocks, and a
-wallet app for your PC and phone.
+A community proof-of-work cryptocurrency that runs on ordinary home computers: a blockchain node, a miner for the graphics
+card and the processor (memory-hard Argon2d), and a wallet app with a block explorer for your PC and phone.
 
 **A fair launch.** Groat's first block, on 20 December 2026, gave nobody anything: no founder coins,
-no premine, no sale. Every GROAT is mined, 0.5 per block, halving about every 3 years and 4 months, up
-to 21,000,000. Groat grew out of a test coin called Hum; Hum's balances did not carry over.
-
-> **Groat is an experiment between friends.** It isn't for sale, it may never be worth anything, and it
-> hasn't had an independent security review. Don't put anything into it you can't afford to lose.
+no pre-mine, no sale. Every GROAT that will ever exist is mined, 0.5 per block, halving about every
+3 years and 4 months, up to 21,000,000. Groat grew out of a test coin called Hum; Hum's balances
+did not carry over.
 
 How it works, the numbers behind it and its known limits: [the Groat whitepaper](WHITEPAPER.md).
-
-## Download
-
-**[Download Groat.zip](https://github.com/WhatFlix/hum/releases/latest/download/Groat.zip)** (about 16 MB; Windows, Mac and Linux)
-
-1. Install Node.js 24.7 or newer from [nodejs.org](https://nodejs.org).
-2. Unzip it, then double-click **Start Groat** (`.bat` on Windows, `.command` on Mac and Linux).
-   Your dashboard opens in the browser and your own wallet is created.
-3. **Write down your 24-word recovery phrase** when the dashboard asks. It gets your coins back on any
-   computer if yours is lost.
-4. To join the network, paste the address of a friend's node in **Network → Link another PC**.
-
-**Updating:** unzip the new version anywhere and double-click **Start Groat** there. It stops the old one and
-keeps your wallet, which lives in a separate "Groat Data" folder. **Coming from Hum:** your Hum wallet
-(same keys and recovery phrase) is copied over on the first start; Hum balances don't carry over.
-
-The download carries the graphics-card library for Windows. On Mac and Linux, run `npm install` in the
-folder to mine on the graphics card too; without it, Groat mines on the processor.
 
 ## Keeping your coins safe
 
@@ -55,7 +34,7 @@ folder to mine on the graphics card too; without it, Groat mines on the processo
 - **The chain needs a second home too.** Your phrase rebuilds keys, but balances live in the chain. If yours
   is the only node, keep a copy of Groat Data on a USB stick, or get a friend running Groat.
 
-## Run it from source
+## Run it
 
 Needs Node.js 24.7 or newer (for built-in Argon2). In the project folder:
 
@@ -204,12 +183,37 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
   If the browser won't run the fast WebAssembly engine, the card says so (🐢 slow mode) and mining carries on
   in plain JavaScript. Some phones (iPhones in Lockdown Mode, for example) run WebAssembly without its speed-up compiler and mine
   far slower: that's the phone protecting itself, not a fault.
-- **Pocket money only.** The page reaches your node over plain http, so someone who can tamper with the
-  connection could change the page. The node sends a strict security policy (only its own scripts run, and
+- **Pocket money only.** Without a tunnel (below) the page reaches your node over plain http, so someone who
+  can tamper with the connection could change the page. The node sends a strict security policy (only its own scripts run, and
   the page only talks to the node), but keep larger amounts in the PC wallet.
 - The node serves the wallet at `http://<node>:7778/wallet/` with read-only public data (`/wallet/api/...`);
   signed payments go through the normal `POST /p2p/tx`. See [src/pocket.ts](src/pocket.ts) and
   [public/pocket/app.js](public/pocket/app.js).
+
+## Reach your node from anywhere (Cloudflare tunnel)
+
+Home internet often blocks incoming connections (Starlink and many mobile broadband routers do), so phones away
+from your Wi-Fi can't reach your node. A free Cloudflare quick tunnel gets round that without opening anything on
+your router:
+
+1. Download `cloudflared` for your system from Cloudflare's official releases
+   (https://github.com/cloudflare/cloudflared/releases) and check its checksum against the release notes.
+2. Put it in `Groat Data/tools/` as `cloudflared.exe` (Windows) or `cloudflared` (Mac and Linux).
+3. Switch on **Open to the internet** on the dashboard's Network tab, and restart Groat.
+
+The background runner starts the tunnel with the node, restarts it if it stops, and saves its address in
+`Groat Data/tunnel.json`. The **👛 Pocket wallet** button and the Internet card then show an
+`https://…trycloudflare.com/wallet/` link that works on mobile data, anywhere.
+
+- **Only the public port goes through it**: the phone wallet and block sharing (7778). The PC wallet (7777) and
+  the home phone dashboard (7779) are never reachable through the tunnel.
+- **Real visitor addresses:** behind a tunnel every visitor seems to come from your own PC, so the node uses the
+  address Cloudflare passes on (`CF-Connecting-IP`) for limits and bans. It believes that only on connections
+  from the PC itself, so nobody can fake it.
+- **The link changes** whenever the PC or the tunnel restarts. A phone wallet belongs to the link it was made at:
+  after a change, open the new link and tap **I have 24 words** to bring the same wallet back. Coins live on the
+  chain, so nothing is lost. A link that never changes needs a Cloudflare account and your own domain.
+- **Pages are https** through the tunnel, so the plain-http warning goes away.
 
 ## Phone pool: phones earn from every block
 

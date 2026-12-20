@@ -155,3 +155,17 @@ describe('mempool under spam', () => {
     assert.deepEqual(block.txs.slice(1).map(txId), [b0, a0, a1].map(txId));
   });
 });
+
+test('tunnel: the real visitor address is used only for connections from this PC', async () => {
+  const { callerIp } = await import('../src/netguard.ts');
+  const req = (from: string, cf?: string) => ({ socket: { remoteAddress: from }, headers: cf ? { 'cf-connecting-ip': cf } : {} });
+  assert.equal(callerIp(req('127.0.0.1', '2a00:1:2::5')), '2a00:1:2::5');
+  assert.equal(callerIp(req('::1', '81.2.3.4')), '81.2.3.4');
+  assert.equal(callerIp(req('::ffff:127.0.0.1', '81.2.3.4')), '81.2.3.4');
+  // Anyone else claiming to be someone else is ignored.
+  assert.equal(callerIp(req('81.2.3.4', '192.168.1.5')), '81.2.3.4');
+  assert.equal(callerIp(req('192.168.1.9', '127.0.0.1')), '192.168.1.9');
+  // Junk in the header is ignored too.
+  assert.equal(callerIp(req('127.0.0.1', 'not an ip')), '127.0.0.1');
+  assert.equal(callerIp(req('127.0.0.1')), '127.0.0.1');
+});

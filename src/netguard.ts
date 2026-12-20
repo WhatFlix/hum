@@ -58,6 +58,18 @@ export function isLoopback(raw: string): boolean {
   return ip.startsWith('127.') || ip === '::1' || ip === 'localhost';
 }
 
+/**
+ * Who is really asking. Through the Cloudflare tunnel every visitor reaches the node from this PC itself, and
+ * Cloudflare puts their real address in CF-Connecting-IP (it overwrites any value a visitor sends). That header is
+ * only believed on connections from this PC: anyone else could simply make it up.
+ */
+export function callerIp(req: { socket: { remoteAddress?: string }; headers: Record<string, string | string[] | undefined> }): string {
+  const sock = cleanIp(req.socket.remoteAddress ?? '');
+  const fwd = req.headers['cf-connecting-ip'];
+  if (isLoopback(sock) && typeof fwd === 'string' && isIP(cleanIp(fwd))) return cleanIp(fwd);
+  return sock;
+}
+
 /** Never dial these: "this host", multicast, broadcast, reserved, documentation ranges. */
 function isUnroutable(ip: string): boolean {
   const a = v4(ip);

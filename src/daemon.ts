@@ -16,7 +16,7 @@ import { writeFileAtomic } from './safefile.ts';
 import { homedir, uptime } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { COIN_NAME, DEFAULT_PORT } from './config.ts';
+import { COIN_NAME, DEFAULT_P2P_PORT, DEFAULT_PORT } from './config.ts';
 import { DEFAULT_DATA_DIR } from './paths.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,6 +24,11 @@ const dataDir = DEFAULT_DATA_DIR;
 const logDir = join(dataDir, 'logs');
 const stateFile = join(dataDir, 'daemon.json');
 const MAX_LOG = 5_000_000;
+/** Optional: Cloudflare's tunnel program. When it's here, the runner keeps a tunnel open so phones and friends can
+ *  reach this node's public port from anywhere, even behind a router that blocks incoming connections (Starlink). */
+const tunnelExe = join(dataDir, 'tools', process.platform === 'win32' ? 'cloudflared.exe' : 'cloudflared');
+/** The tunnel's current public address, for the node to show. Quick tunnels get a new address each time they start. */
+const tunnelFile = join(dataDir, 'tunnel.json');
 
 interface State {
   supervisor: number;
@@ -195,19 +200,22 @@ function supervise(withMiner: boolean) {
     return () => stream;
   }
 
-  function run(name: string, script: string, delayMs = 0) {
+  function run(name: string, script: string, delayMs = 0, cmd?: { exe: string; args: string[]; onOutput?: (text: string) => void; onExit?: () => void }) {
     const out = logStream(name);
     let fails = 0;
     const start = () => {
       const startedAt = Date.now();
-      const child: ChildProcess = spawn(process.execPath, ['--no-warnings', join(root, 'src', script)], {
+      const child: ChildProcess = spawn(cmd ? cmd.exe : process.execPath, cmd ? cmd.args : ['--no-warnings', join(root, 'src', script)], {
         cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
       });
-      child.stdout!.on('data', (d) => out().write(d));
-      child.stderr!.on('data', (d) => out().write(d));
+      const seen = (d: Buffer) => { out().write(d); cmd?.onOutput?.(String(d)); };
+      child.stdout!.on('data', seen);
+      child.stderr!.on('data', seen);
+      child.on('error', (e) => out().write(`\n[${new Date().toISOString()}] ${name} could not start: ${e.message}\n`));
       state.pids[name] = child.pid!;
       save();
       child.on('exit', (code) => {
+        cmd?.onExit?.();
         fails = Date.now() - startedAt < 60_000 ? fails + 1 : 0; // crashing straight away? back off
         const wait = Math.min(60_000, 3_000 * 2 ** Math.min(fails, 5));
         out().write(`\n[${new Date().toISOString()}] ${name} exited (code ${code}); restarting in ${wait / 1000}s\n`);
@@ -219,6 +227,19 @@ function supervise(withMiner: boolean) {
 
   run('node', 'server.ts');
   if (withMiner) run('miner', 'miner.ts', 3_000); // the miner retries until the node is up anyway
+  rmSync(tunnelFile, { force: true });
+  if (existsSync(tunnelExe)) {
+    // Only the public port (blocks, phone wallet) goes through the tunnel: never the wallet port or the phone dashboard.
+    run('tunnel', '', 5_000, {
+      exe: tunnelExe,
+      args: ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${DEFAULT_P2P_PORT}`],
+      onOutput: (text) => {
+        const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(text);
+        if (m) writeFileAtomic(tunnelFile, JSON.stringify({ url: m[0], since: new Date().toISOString() }));
+      },
+      onExit: () => rmSync(tunnelFile, { force: true }),
+    });
+  }
 }
 
 // ---- entry -----------------------------------------------------------------------------
