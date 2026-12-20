@@ -25,7 +25,8 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
+import { readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { CHAIN_ID, MAX_PEERS } from './config.ts';
@@ -151,7 +152,7 @@ export class P2P {
     if (!this.enabled) return;
     if (existsSync(this.peersFile)) {
       try {
-        for (const e of JSON.parse(readFileSync(this.peersFile, 'utf8'))) {
+        for (const e of readJsonSafe<any[]>(this.peersFile, []).value) {
           // older files were a plain list of addresses (all added by you)
           const entry = typeof e === 'string' ? { address: e, manual: true } : e;
           this.addPeer(entry.address, entry.manual ? { source: 'manual' } : { source: 'network', sourceIp: '127.0.0.1' });
@@ -214,7 +215,7 @@ export class P2P {
 
   private savePeers() {
     try {
-      writeFileSync(this.peersFile, JSON.stringify([...this.peers.values()].map((p) => ({ address: p.address, manual: p.manual })), null, 2));
+      writeFileAtomic(this.peersFile, JSON.stringify([...this.peers.values()].map((p) => ({ address: p.address, manual: p.manual })), null, 2));
     } catch { /* not fatal */ }
   }
 

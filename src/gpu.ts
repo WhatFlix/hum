@@ -11,8 +11,6 @@ import { execFileSync } from 'node:child_process';
 import { POW } from './config.ts';
 
 const WORDS_PER_BLOCK = 128; // 64-bit words in a 1 KiB Argon2 block
-const BLOCKS = POW.memoryKiB; // 2048 blocks of 1 KiB with one lane
-const BYTES_PER_GUESS = BLOCKS * 1024;
 
 const SIGMA = [
   [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
@@ -40,7 +38,8 @@ function blake2bRounds(): string {
   return lines.join('\n');
 }
 
-const SHADER = /* wgsl */ `
+/** The mining program for a given memory size (Hum uses POW.memoryKiB; other sizes are for experiments). */
+function shader(BLOCKS: number): string { return /* wgsl */ `
 struct Params {
   hdr: array<vec4<u32>, 5>,   // the 80-byte block header as little-endian u32 words (nonce filled in per guess)
   tgt: array<vec4<u32>, 2>,   // target as 8 big-endian u32 words
@@ -120,7 +119,7 @@ fn hdrWord(i: u32, nonce: u32) -> u32 {
 /** Argon2 H0 = Blake2b-512(p, T, m, t, v, y, |P|, P, |S|, S, |K|, |X|): 34 u32 words in two blocks. */
 fn h0(nonce: u32) -> array<vec2<u32>, 8> {
   var w: array<u32, 34>;
-  w[0] = 1u; w[1] = 32u; w[2] = ${POW.memoryKiB}u; w[3] = ${POW.passes}u; w[4] = 0x13u; w[5] = 0u; w[6] = 80u;
+  w[0] = 1u; w[1] = 32u; w[2] = ${BLOCKS}u; w[3] = ${POW.passes}u; w[4] = 0x13u; w[5] = 0u; w[6] = 80u;
   for (var i = 0u; i < 20u; i++) { w[7u + i] = hdrWord(i, nonce); }
   w[27] = 16u;
   w[28] = P.salt.x; w[29] = P.salt.y; w[30] = P.salt.z; w[31] = P.salt.w;
@@ -257,7 +256,7 @@ fn main(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_index) 
     }
   }
 }
-`;
+`; }
 
 export interface GpuBatch { nonces: number[]; tags: Buffer | null; ms: number }
 
@@ -278,7 +277,8 @@ export class GpuMiner {
   private bind: any;
 
   /** Opens the most powerful graphics card, or returns null (with the reason) if there is none usable. */
-  static async open(maxLanes = 1024): Promise<{ gpu: GpuMiner | null; error?: string }> {
+  static async open(maxLanes = 1024, memoryKiB: number = POW.memoryKiB): Promise<{ gpu: GpuMiner | null; error?: string }> {
+    const BYTES_PER_GUESS = memoryKiB * 1024;
     let mod: any;
     try {
       mod = await import('webgpu');
@@ -302,7 +302,7 @@ export class GpuMiner {
       m.instance = navigatorGpu;
       m.adapter = adapter;
       m.device = device;
-      const module = device.createShaderModule({ code: SHADER });
+      const module = device.createShaderModule({ code: shader(memoryKiB) });
       const msgs = (await module.getCompilationInfo?.())?.messages?.filter((x: any) => x.type === 'error') ?? [];
       if (msgs.length) throw new Error(msgs.map((x: any) => `${x.lineNum}:${x.linePos} ${x.message}`).join('; '));
       m.pipeline = await device.createComputePipelineAsync({ layout: 'auto', compute: { module, entryPoint: 'main' } });

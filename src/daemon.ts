@@ -12,6 +12,7 @@
 // Mining power (0 = paused … 100 %) is set from the dashboard, not here.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type WriteStream } from 'node:fs';
+import { writeFileAtomic } from './safefile.ts';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -42,7 +43,7 @@ const alive = (pid?: number) => {
 
 function readState(): State | null {
   try {
-    return JSON.parse(readFileSync(stateFile, 'utf8'));
+    return JSON.parse(readFileSync(stateFile, 'utf8').replace(/\u0000+/g, ''));
   } catch {
     return null;
   }
@@ -115,7 +116,7 @@ function autostart(mode: string | undefined) {
 
 function supervise(withMiner: boolean) {
   const state: State = { supervisor: process.pid, started: new Date().toISOString(), miner: withMiner, pids: {} };
-  const save = () => writeFileSync(stateFile, JSON.stringify(state, null, 2));
+  const save = () => writeFileAtomic(stateFile, JSON.stringify(state, null, 2));
   save();
 
   function logStream(name: string): () => WriteStream {

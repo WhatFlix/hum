@@ -1,0 +1,82 @@
+// Saving files so that a power cut can't leave them half-written.
+//
+// A plain writeFile that is cut off by a power failure can leave a file empty, cut short or full of
+// zero bytes. Here every save goes to a temporary file first, is forced onto the disk (fsync), and only
+// then replaces the real file in one step (rename). After a power cut you get either the old version or
+// the new one, never a mix. Important files also keep a backup copy that loading falls back to.
+import { appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+
+/** Replaces `file` with `data` in one step, after the new contents are safely on the disk. */
+export function writeFileAtomic(file: string, data: string | Buffer, opts: { mode?: number; backup?: boolean } = {}) {
+  const tmp = `${file}.tmp`;
+  const fd = openSync(tmp, 'w', opts.mode ?? 0o644);
+  try {
+    writeSync(fd, typeof data === 'string' ? Buffer.from(data) : data);
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+  // Keep the previous good version as a backup before replacing it.
+  if (opts.backup && existsSync(file) && isReadable(file)) copyDurable(file, `${file}.bak`);
+  renameSync(tmp, file);
+}
+
+/** Appends `data` and waits until it is on the disk (so a power cut loses at most what was being written). */
+export function appendDurable(file: string, data: string) {
+  const fd = openSync(file, 'a');
+  try {
+    writeSync(fd, Buffer.from(data));
+    fsyncSync(fd);
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Reads a JSON file, falling back to its backup (and then its unfinished temporary copy) if the file is
+ * missing or damaged. Returns `fallback` when none of them can be read. `restored` says which copy was used.
+ */
+export function readJsonSafe<T>(file: string, fallback: T): { value: T; restored: string | null } {
+  for (const candidate of [file, `${file}.bak`, `${file}.tmp`]) {
+    if (!existsSync(candidate)) continue;
+    try {
+      const value = JSON.parse(cleanText(readFileSync(candidate, 'utf8'))) as T;
+      return { value, restored: candidate === file ? null : candidate };
+    } catch { /* damaged: try the next copy */ }
+  }
+  return { value: fallback, restored: null };
+}
+
+/** Power cuts on Windows often leave a run of zero bytes where the unfinished write was. */
+export function cleanText(s: string): string {
+  return s.replace(/\u0000+/g, '').trim();
+}
+
+function isReadable(file: string): boolean {
+  try {
+    JSON.parse(cleanText(readFileSync(file, 'utf8')));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function copyDurable(from: string, to: string) {
+  const tmp = `${to}.tmp`;
+  copyFileSync(from, tmp);
+  const fd = openSync(tmp, 'r+');
+  try { fsyncSync(fd); } finally { closeSync(fd); }
+  renameSync(tmp, to);
+}
+
+/** Moves a damaged file aside (kept for inspection) instead of deleting it. */
+export function setAside(file: string, why: string): string {
+  const to = `${file}.damaged-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+  renameSync(file, to);
+  appendFileSync(`${to}.txt`, `${why}\n`);
+  return to;
+}
+
+export function removeQuietly(file: string) {
+  try { rmSync(file, { force: true }); } catch { /* ignore */ }
+}

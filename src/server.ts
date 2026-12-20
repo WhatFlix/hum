@@ -1,6 +1,7 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHmac, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
+import { readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -84,9 +85,12 @@ const settings = {
   miningDevice: 'gpu' as 'cpu' | 'gpu' | 'both', // what mines: the processor, the graphics card (if there is one), or both
   openToInternet: false, // ask the router (UPnP) to forward the P2P port so internet peers can connect
 };
-try {
-  Object.assign(settings, JSON.parse(readFileSync(settingsFile, 'utf8')));
-} catch { /* first run: defaults */ }
+{
+  const { value, restored } = readJsonSafe<Partial<typeof settings>>(settingsFile, {});
+  Object.assign(settings, value);
+  if (restored) console.log(`Settings file was damaged (probably a power cut); restored from ${restored}`);
+}
+const saveSettings = () => writeFileAtomic(settingsFile, JSON.stringify(settings, null, 2), { backup: true });
 
 // Router port forwarding: only ever the P2P port, only while switched on.
 const mapper = new PortMapper(Number(args['p2p-port']));
@@ -221,7 +225,7 @@ const routes: Record<string, Handler> = {
       settings.miningDevice = body.miningDevice;
       console.log(`Mining with: ${{ cpu: 'processor', gpu: 'graphics card', both: 'processor + graphics card' }[settings.miningDevice]}`);
     }
-    writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+    saveSettings();
     return settings;
   },
   'GET /api/network': () => ({
@@ -239,7 +243,7 @@ const routes: Record<string, Handler> = {
     if (!p2p.enabled) throw new HttpError(400, 'networking is off (node started with --p2p-port 0)');
     settings.openToInternet = body?.on === true;
     p2p.allowInternet = settings.openToInternet;
-    writeFileSync(settingsFile, JSON.stringify(settings, null, 2));
+    saveSettings();
     console.log(settings.openToInternet ? 'Opening to the internet (router port forward)...' : 'Closing to the internet');
     const router = settings.openToInternet ? await mapper.open() : await mapper.close();
     if (settings.openToInternet) setTimeout(() => void p2p.checkReach(), 3000);
@@ -470,13 +474,13 @@ const passwordFile = join(args.data!, 'phone-password.txt');
 
 function loadPhonePassword(): string {
   if (existsSync(passwordFile)) {
-    const saved = readFileSync(passwordFile, 'utf8').trim();
+    const saved = readFileSync(passwordFile, 'utf8').replace(/\u0000+/g, '').trim();
     if (saved.length >= 8) return saved;
   }
   const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'; // no look-alikes such as 1/l or 0/o
   let p = '';
   for (let i = 0; i < 12; i++) p += (i && i % 4 === 0 ? '-' : '') + alphabet[randomInt(alphabet.length)];
-  writeFileSync(passwordFile, p + '\n', { mode: 0o600 });
+  writeFileAtomic(passwordFile, p + '\n', { mode: 0o600 });
   return p;
 }
 

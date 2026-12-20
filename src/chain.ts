@@ -1,4 +1,5 @@
-import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { appendDurable, writeFileAtomic } from './safefile.ts';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -140,12 +141,27 @@ export class Chain {
 
   private load() {
     if (!existsSync(this.blocksFile)) return;
-    const lines = readFileSync(this.blocksFile, 'utf8').split('\n').filter((l) => l.trim());
+    const lines = readFileSync(this.blocksFile, 'utf8').split('\n');
+    let problem = '';
+    let badLine = 0;
     for (const [i, line] of lines.entries()) {
+      if (line === '') continue;
+      // A power cut while a block was being saved leaves a cut-off line or a run of zero bytes.
+      if (!line.replace(/\u0000+/g, '').trim()) { problem = 'blank (zero bytes)'; badLine = i + 1; break; }
+      let block: Block;
+      try { block = JSON.parse(line); } catch { problem = 'cut off or garbled'; badLine = i + 1; break; }
       // Replaying re-checks every link, difficulty, balance and signature. Proof of work was checked
       // when this node accepted the block, so it is skipped here to keep start-up fast.
-      const err = this.addBlock(JSON.parse(line), { persist: false, checkClock: false, checkPow: false });
-      if (err) throw new Error(`blocks.jsonl line ${i + 1} is invalid: ${err}`);
+      const err = this.addBlock(block, { persist: false, checkClock: false, checkPow: false });
+      if (err) { problem = err; badLine = i + 1; break; }
+    }
+    if (problem) {
+      // Keep every block before the damage and carry on: the rest is downloaded again from other
+      // nodes, or mined again. The damaged file is kept next to it, untouched, just in case.
+      const kept = `${this.blocksFile}.damaged-${new Date().toISOString().replace(/[:.]/g, '-')}`;
+      copyFileSync(this.blocksFile, kept);
+      this.rewriteFile();
+      console.log(`Chain file was damaged at line ${badLine} (${problem}), probably by a power cut. Kept blocks up to #${this.height}; the damaged file is saved as ${kept}`);
     }
   }
 
@@ -264,7 +280,7 @@ export class Chain {
         this.addressIndex.get(a)!.push({ height: block.height, index });
       }
     });
-    if (persist) appendFileSync(this.blocksFile, JSON.stringify(block) + '\n');
+    if (persist) appendDurable(this.blocksFile, JSON.stringify(block) + '\n');
     this.pruneMempool();
   }
 
@@ -339,9 +355,7 @@ export class Chain {
   }
 
   private rewriteFile() {
-    const tmp = this.blocksFile + '.tmp';
-    writeFileSync(tmp, this.blocks.slice(1).map((b) => JSON.stringify(b) + '\n').join(''));
-    renameSync(tmp, this.blocksFile);
+    writeFileAtomic(this.blocksFile, this.blocks.slice(1).map((b) => JSON.stringify(b) + '\n').join(''));
   }
 
   /** Hashes at heights tip, tip-1 … tip-9, then exponentially further back, then genesis. */

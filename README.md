@@ -187,6 +187,23 @@ difficulty, reorgs), [src/p2p.ts](src/p2p.ts) (networking), [src/netguard.ts](sr
 [src/server.ts](src/server.ts) (HTTP API), [src/daemon.ts](src/daemon.ts) (background runner), [public/index.html](public/index.html) (UI),
 [public/sw.js](public/sw.js) (offline app shell), [src/icons.ts](src/icons.ts) (draws the app icons: `npm run icons`).
 
+## Power cuts
+
+Hum is built to survive the power going off at any moment:
+
+- Blocks are forced onto the disk as each one is saved. If a power cut leaves the last one half-written,
+  the node keeps every good block on its next start, saves the damaged file next to it
+  (`blocks.jsonl.damaged-...`) and downloads or mines the rest again.
+- The wallet, settings, peers and phone password are saved in one step (a new copy is written and forced
+  onto the disk before it replaces the old one), so a power cut leaves the old or the new version, never a
+  broken one. The wallet also keeps a backup copy, `data/wallet.json.bak`, used automatically if
+  `wallet.json` is damaged. If both are damaged, the node stops and changes nothing rather than start a
+  new, empty wallet.
+- With start-at-login on, Hum starts again as soon as Windows signs in. For the PC to switch itself back on
+  when the power returns, turn on the motherboard's "power on after AC loss" option in its BIOS/UEFI setup.
+- Still copy `data/wallet.json` to a USB stick now and then: a backup on the same disk doesn't help if the
+  disk itself fails.
+
 ## Things to know
 
 - **`data/wallet.json` holds your private keys unencrypted** (quantum-safe doesn't help if someone copies the file). Back it up; anyone with a copy can spend the coins.
