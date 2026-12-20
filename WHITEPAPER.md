@@ -25,7 +25,7 @@ Groat uses an **account model**, as Ethereum does, rather than Bitcoin's unspent
 - **Replay protection.** A payment is valid only if its nonce equals the number of payments the sender has already made. The same signed payment can therefore be included at most once.
 - **Transaction id.** The id is SHA-256 of the signed fields, not of the signature, so nobody can change a payment's id by tweaking its signature.
 
-A payment is about 7 KB, roughly 30 times the size of a Bitcoin payment. That is the price of post-quantum signatures, and it is the main reason blocks are capped at 500 payments.
+A payment is about 7 KB, roughly 30 times the size of a Bitcoin payment. That is the price of post-quantum signatures, and it is the main reason blocks are capped at 64 payments (about 0.45 MB): some 13 payments a second, plenty for a town, while a chain stuffed with junk can grow by at most about 320 MB an hour.
 
 ## 3. Blocks
 
@@ -45,7 +45,7 @@ Two hashes are taken of the header, for two different jobs:
 - **The block id** is SHA-256(header). It is cheap and is used to link blocks together.
 - **The proof of work** is Argon2d(header), described in section 4. It must be at or below the target.
 
-The first payment of every block is the **coinbase**, which pays the block reward plus all fees to the miner. A block holds 1 to 500 payments.
+The first payment of every block is the **coinbase**, which pays the block reward plus all fees to the miner. A block holds 1 to 64 payments. (Up to version 1.0 the cap was 500; no block before then held more than 2, so lowering it changed nothing that had happened.)
 
 ## 4. Proof of work
 
@@ -91,7 +91,10 @@ Five-second blocks make payments feel instant, but they also mean two miners oft
 Nodes talk to each other over HTTP with JSON messages, by default on port 7778. They exchange known peers, new payments and new blocks, and a new node downloads the whole chain from its peers and checks every block itself.
 
 - **Most-work rule.** Each block's work is the expected number of guesses its target requires. A node follows the chain whose blocks add up to the most work. When a heavier branch appears, the node undoes blocks back to the fork, applies the new branch, and puts the losing branch's payments back into its queue.
-- **Protection.** Nodes limit how fast each peer may send, cap message sizes, cut off slow connections, and ban for 24 hours any peer that sends blocks without valid work or with forged signatures. A node will only connect to public addresses that peers suggest, never to the private addresses of the home network it is in, and keeps at most 2 peers per network block.
+- **Checkpoints.** Each release carries the hashes of a few blocks of the real chain (from version 1.0: every 1,000th block up to 5,000). A node refuses any chain that disagrees at one of those heights, however much work it claims, so nobody can hand a new node a made-up history or rewrite old history with a stronger machine. Later releases add newer checkpoints; old ones never change.
+- **Rewrite limit.** A node never undoes more than 17,280 of its own blocks (one day) to follow another branch. This is node policy, not a block rule: splits shorter than a day heal by themselves, and nothing older than a day can be rewritten from outside, even between releases.
+- **Weighing a branch first.** Before downloading a branch that would replace some of its own blocks, a node fetches only the branch's headers, checks that each carries exactly the difficulty the rules give, and adds up their work. A branch that turns out lighter is refused without a single block being downloaded, and the peer that claimed otherwise is blamed. Every downloaded block's difficulty and clock are checked again before its proof of work is computed.
+- **Protection.** Nodes limit how fast each peer may send, cap message sizes, cut off slow connections, and ban for 24 hours any peer that sends blocks without valid work or with forged signatures. A block that doesn't build on a node's chain must carry real proof of work before it can make the node look for the rest of its branch, and a peer that keeps stalling a download is banned too. A node will only connect to public addresses that peers suggest, never to the private addresses of the home network it is in, and keeps at most 2 peers per network block.
 - **Home use.** Many home connections (Starlink among them) share one IPv4 address between customers, so nodes cannot be reached over IPv4. Groat listens on IPv6 as well, which reaches such homes directly.
 - **Spam.** Nodes only pass on payments with a fee of at least 0.00001 GROAT, and hold at most 25 unconfirmed payments per sender. These are node policies, not block rules.
 - **Wallet separation.** The wallet and its keys are reachable only from the computer itself. A phone on the same home network can use the dashboard after entering a password or scanning a pairing code.
@@ -111,10 +114,10 @@ Groat is built to be run on home computers whose power may go off at any moment.
 We would rather list these than have someone discover them the hard way.
 
 1. **No independent security review.** Groat is a small project and its code has been checked only by its authors. Do not store anything valuable in it.
-2. **Concentrated mining.** As section 4 shows, graphics cards dominate. Anyone with more mining power than everyone else together can rewrite recent history (a "51% attack"). Small proof-of-work networks are the easiest to attack in this way.
+2. **Concentrated mining.** As section 4 shows, graphics cards dominate. Anyone with more mining power than everyone else together can rewrite recent history (a "51% attack"). Small proof-of-work networks are the easiest to attack in this way. Checkpoints and the one-day rewrite limit (section 7) cap the damage to the most recent day; within it, wait for more blocks before trusting a large payment.
 3. **Fast blocks, more forks.** Five-second blocks mean recent payments can be reversed by an ordinary fork. A payment several dozen blocks deep is much safer.
-4. **Large payments.** Post-quantum signatures make each payment about 7 KB, so the chain grows quickly and throughput is capped near 100 payments per second.
-5. **Long splits.** A node checks at most 5,000 blocks of a competing branch per round. If the network splits for more than about 7 hours, the two halves may not rejoin without help.
+4. **Large payments.** Post-quantum signatures make each payment about 7 KB, so the chain grows quickly. Blocks hold at most 64 payments, about 13 a second: fine for a town, not for a country. Nodes keep old blocks' payments on disk rather than in memory, but every node still stores the whole chain.
+5. **Long splits.** A node never undoes more than a day of its own blocks. If the network splits for longer than that, the two halves won't rejoin by themselves: the smaller side must be pointed back at the main chain by hand (restart it from a copy of the main chain).
 6. **No coinbase maturity.** Freshly mined coins can be spent at once. If their block is later replaced, payments that spent them disappear too.
 7. **The chain is only as safe as its copies.** The recovery phrase rebuilds keys, not balances: those live in the chain. While few people run nodes, losing every copy of the chain would lose everyone's coins.
 8. **Wallet keys are not encrypted** on disk. Anyone who copies the `data` folder can spend its coins.

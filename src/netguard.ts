@@ -66,7 +66,10 @@ export function isLoopback(raw: string): boolean {
 export function callerIp(req: { socket: { remoteAddress?: string }; headers: Record<string, string | string[] | undefined> }): string {
   const sock = cleanIp(req.socket.remoteAddress ?? '');
   const fwd = req.headers['cf-connecting-ip'];
-  if (isLoopback(sock) && typeof fwd === 'string' && isIP(cleanIp(fwd))) return cleanIp(fwd);
+  // The tunnel asks for its own name: a web page that tricks this PC's browser into calling the node ("DNS
+  // rebinding") arrives under its own name instead, so it can't pass someone else's address off as the caller.
+  const viaTunnel = /^[a-z0-9-]+\.trycloudflare\.com$/i.test(String(req.headers.host ?? ''));
+  if (isLoopback(sock) && viaTunnel && typeof fwd === 'string' && isIP(cleanIp(fwd))) return cleanIp(fwd);
   return sock;
 }
 

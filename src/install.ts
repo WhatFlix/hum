@@ -31,7 +31,9 @@ prepareDataDir(DEFAULT_DATA_DIR);
 mkdirSync(target, { recursive: true });
 
 // Program files only: never data folders, logs or old snapshots.
-for (const dir of ['src', 'public', 'node_modules']) {
+// "licenses" carries Node.js's licence, without which friend packages leave the built-in Node.js out.
+for (const dir of ['src', 'public', 'node_modules', 'licenses']) {
+  if (!existsSync(join(PROGRAM_DIR, dir))) continue;
   rmSync(join(target, dir), { recursive: true, force: true });
   cpSync(join(PROGRAM_DIR, dir), join(target, dir), { recursive: true });
 }

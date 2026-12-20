@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { after, describe, test } from 'node:test';
 import { COIN } from '../src/config.ts';
 import { BURN_ADDRESS } from '../src/crypto.ts';
-import { checkOffer, endMemo, offerMemo, PerkIndex, useMemo } from '../src/perks.ts';
+import { checkOffer, confirmationsFor, endMemo, MIN_STAMP_SPEND, offerMemo, PerkIndex, useMemo } from '../src/perks.ts';
 import { claimMemo, NAME_PRICE, NameIndex } from '../src/social.ts';
 import { add, cleanupAll, grow, makeBlock, pay, tempChain, who, type Who } from './helpers.ts';
 
@@ -82,6 +82,27 @@ describe('perks', () => {
     assert.notEqual(checkOffer(21, COIN, 'x'), null);
     assert.notEqual(checkOffer(2, COIN, ''), null);
     assert.notEqual(checkOffer(2, COIN, 'x'.repeat(41)), null);
+    assert.notEqual(checkOffer(2, 0, 'Free coffee'), null, 'a minimum of 0 would let stamps be farmed with dust');
+    assert.equal(checkOffer(2, MIN_STAMP_SPEND, 'Free coffee'), null);
+  });
+
+  test('a perk made with no minimum still gives stamps only from 0.01', () => {
+    const { c, s, cust, perks } = shop();
+    offer(c, s, 0, 2, 0); // as an older version could have made it
+    const p = perks.forShop(s.addr, true)[0];
+    mine(c, pay(cust, s.addr, 1, 0));
+    mine(c, pay(cust, s.addr, MIN_STAMP_SPEND - 1, 1));
+    assert.equal(perks.stampsOf(p.id, cust.addr), 0);
+    mine(c, pay(cust, s.addr, MIN_STAMP_SPEND, 2));
+    assert.equal(perks.stampsOf(p.id, cust.addr), 1);
+  });
+
+  test('the till waits longer for bigger payments', () => {
+    assert.equal(confirmationsFor(COIN / 2), 1);
+    assert.equal(confirmationsFor(COIN), 1);
+    assert.equal(confirmationsFor(COIN + 1), 6);
+    assert.equal(confirmationsFor(10 * COIN), 6);
+    assert.equal(confirmationsFor(10 * COIN + 1), 30);
   });
 
   test('payments at or above the minimum earn stamps; a full card can be used once', () => {

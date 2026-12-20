@@ -6,8 +6,10 @@
 //   - each phone gets its own share difficulty, set so it sends one about every 20 seconds.
 //   - this PC's own miners count too, by the speed they report (they're the owner's, so they're trusted).
 //   - every block the pool mines is split by everyone's work in the 10 minutes before it.
-//   - a split only counts once the block has 12 confirmations (so a block lost in a fork pays nobody), and a
-//     phone is paid in an ordinary payment from the mining address once it's owed at least PAYOUT_MIN.
+//   - a split only counts once the block has CONFIRMS confirmations (half an hour, so a block lost in a fork pays
+//     nobody), and a phone is paid in an ordinary payment from the mining address once it's owed PAYOUT_MIN.
+//   - a share only counts on recent work (the last few blocks), and each one only once: phones' templates all pay
+//     the pool, so two templates can be byte-for-byte the same, and shares are told apart by the header itself.
 // The owner's own share simply stays at the mining address. Everything is saved so a power cut loses nothing.
 import { powHashAsync, bitsToTarget, type BlockHeader } from './block.ts';
 import { COIN } from './config.ts';
@@ -15,12 +17,22 @@ import type { Chain } from './chain.ts';
 import { readJsonSafe, writeFileAtomic } from './safefile.ts';
 
 export const WINDOW_MS = 10 * 60_000;
-export const CONFIRMS = 12;
+export const CONFIRMS = 360; // 30 minutes: deep enough that a fork can't take back a block the pool paid out for
 export const PAYOUT_MIN = COIN / 20; // 0.05
 export const PAYOUT_FEE = 10_000; // 0.0001, taken from the payout
 export const SHARE_SECONDS = 20;
 export const MIN_SHARE_WORK = 32; // easiest share: about 32 hashes (each check costs the node one hash)
 const MAX_PAYOUTS_PER_ROUND = 10;
+/** Most members one block is split between (the biggest contributors); the rest of the work stays with the owner. */
+export const MAX_SPLIT_MEMBERS = 50;
+/** Shares on work from the tip or the few blocks before it count; older work is stale. Phones fetch work every 4 s. */
+export const STALE_TIPS = 4;
+/** A new phone's assumed speed. What phones report isn't used: anyone can ask for work in anyone's name. */
+const DEFAULT_SHARE_RATE = 30;
+const MAX_SHARE_WORK = 2 ** 52;
+const MAX_SEEN_SHARES = 500_000;
+/** Saves are spaced out (pool.json can be large); payouts are always saved at once, so nobody is paid twice. */
+const SAVE_EVERY_MS = 20_000;
 const TWO_256 = 1n << 256n;
 
 interface Pending { hash: string; height: number; split: Record<string, number> }
@@ -47,11 +59,20 @@ export interface PoolDeps {
 export class Pool {
   readonly state: State;
   private readonly d: PoolDeps;
+  /** The 10-minute window of work, oldest first from `head`, with running totals so reading it is cheap. */
   private work: { address: string; work: number; at: number }[] = [];
+  private head = 0;
+  private newest = 0;
+  private totals = new Map<string, number>();
+  private all = 0;
   private diff = new Map<string, { work: number; since: number; shares: number }>();
-  private seenShares = new Set<string>();
+  /** Shares already counted, by the block they build on. Shares on blocks no longer recent are refused as stale. */
+  private seen = new Map<string, { keys: Set<string>; lastRecent: number }>();
+  private seenCount = 0;
   private lastTip = '';
   private lastTick = Date.now();
+  private lastSave = 0;
+  private unsaved = false;
 
   constructor(d: PoolDeps) {
     this.d = d;
@@ -69,48 +90,84 @@ export class Pool {
     this.save();
   }
 
-  private save() {
+  /** Saves now if `now` is set or it's been a while; otherwise marks the state for the next save. */
+  private save(now = true) {
+    this.unsaved = true;
+    if (!now && Date.now() - this.lastSave < SAVE_EVERY_MS) return;
     writeFileAtomic(this.d.file, JSON.stringify(this.state), { backup: true });
+    this.lastSave = Date.now();
+    this.unsaved = false;
+  }
+
+  /** Writes anything not yet saved (call before shutting down). */
+  flush() {
+    if (this.unsaved) this.save();
   }
 
   /** Adds `work` (expected hashes) for `address` to the 10-minute window. */
   credit(address: string, work: number, at = Date.now()) {
-    if (!(work > 0)) return;
+    if (!(work > 0) || !Number.isFinite(work)) return;
+    this.newest = Math.max(this.newest, at);
+    if (at < this.newest - WINDOW_MS) return; // already outside the window
     this.work.push({ address, work, at });
-    while (this.work.length && this.work[0].at < at - WINDOW_MS) this.work.shift();
-    if (this.work.length > 200_000) this.work.splice(0, this.work.length - 200_000);
+    this.totals.set(address, (this.totals.get(address) ?? 0) + work);
+    this.all += work;
+    this.prune(at);
+    while (this.work.length - this.head > 200_000) this.drop();
   }
 
-  /** Each address's part of the work in the window, as fractions that add up to 1. */
-  shares(at = Date.now()): Map<string, number> {
-    const totals = new Map<string, number>();
-    let all = 0;
-    for (const w of this.work) if (w.at >= at - WINDOW_MS && w.at <= at) {
-      totals.set(w.address, (totals.get(w.address) ?? 0) + w.work);
-      all += w.work;
+  private drop() {
+    const w = this.work[this.head++];
+    const left = (this.totals.get(w.address) ?? 0) - w.work;
+    if (left > 1e-9) this.totals.set(w.address, left);
+    else this.totals.delete(w.address);
+    this.all = Math.max(0, this.all - w.work);
+  }
+
+  /** Forgets work older than the window. */
+  private prune(at: number) {
+    while (this.head < this.work.length && this.work[this.head].at < at - WINDOW_MS) this.drop();
+    if (this.head > 50_000 || (this.head && this.head === this.work.length)) {
+      this.work = this.work.slice(this.head);
+      this.head = 0;
+      // Start the running totals afresh now and then, so rounding can't build up.
+      this.totals.clear();
+      this.all = 0;
+      for (const w of this.work) {
+        this.totals.set(w.address, (this.totals.get(w.address) ?? 0) + w.work);
+        this.all += w.work;
+      }
     }
-    for (const [a, v] of totals) totals.set(a, v / all);
-    return totals;
+  }
+
+  /** Each address's part of the work in the window ending `at` (now), as fractions that add up to 1. */
+  shares(at = Date.now()): Map<string, number> {
+    this.prune(at);
+    const out = new Map<string, number>();
+    if (this.all > 0) for (const [a, v] of this.totals) out.set(a, v / this.all);
+    return out;
   }
 
   // ---- shares from phones --------------------------------------------------------------
 
-  /** The share target for a phone mining at about `rate` hashes a second (hex, 64 chars), never harder than a block. */
-  shareTarget(address: string, rate: number, blockBits: number): string {
+  /**
+   * The share target for a phone (hex, 64 chars), never harder than a block. It starts at a slow phone's and is
+   * retuned from the shares that actually arrive. The speed a phone reports is ignored: anyone can ask for work in
+   * anyone's name, and a made-up speed could otherwise lock a phone out with an impossible target.
+   */
+  shareTarget(address: string, _reportedRate: number, blockBits: number): string {
     const now = Date.now();
     let d = this.diff.get(address);
     if (!d) {
       if (this.diff.size >= 5000) this.diff.delete(this.diff.keys().next().value!);
-      // Before a phone has measured its speed, guess a slow phone's (most are 20-300 guesses a second).
-      const guess = Number.isFinite(rate) && rate > 0 ? rate : 30;
-      d = { work: Math.max(MIN_SHARE_WORK, Math.round(guess * SHARE_SECONDS)), since: now, shares: 0 };
+      d = { work: Math.max(MIN_SHARE_WORK, DEFAULT_SHARE_RATE * SHARE_SECONDS), since: now, shares: 0 };
       this.diff.set(address, d);
     } else if (now - d.since >= 60_000 || (now - d.since >= 10_000 && d.shares >= 6)) {
       // Every minute, or sooner when shares pour in much faster than planned.
       // Retune from what actually arrived: aim for one share every SHARE_SECONDS.
       const elapsed = (now - d.since) / 1000;
       const measured = (d.shares * d.work) / elapsed;
-      d.work = Math.max(MIN_SHARE_WORK, Math.round(d.shares ? measured * SHARE_SECONDS : d.work / 2));
+      d.work = Math.min(MAX_SHARE_WORK, Math.max(MIN_SHARE_WORK, Math.round(d.shares ? measured * SHARE_SECONDS : d.work / 2)));
       d.since = now;
       d.shares = 0;
     }
@@ -124,15 +181,32 @@ export class Pool {
    * Checks a share a phone found for `header` (time and nonce filled in). Credits the phone if it meets the
    * target it was given. Returns 'share', 'block' (also meets the block target) or an error.
    */
-  async share(address: string, header: BlockHeader, target: string): Promise<'share' | 'block' | { error: string }> {
-    const key = `${header.prevHash}${header.merkleRoot}${header.time}:${header.nonce}`;
-    if (this.seenShares.has(key)) return { error: 'share already counted' };
+  async share(address: string, header: BlockHeader, target: string): Promise<'share' | 'block' | { stale: true } | { error: string }> {
+    const chain = this.d.chain;
+    const recent = new Set<string>();
+    for (let h = chain.height; h >= 0 && h > chain.height - STALE_TIPS; h--) recent.add(chain.blocks[h].hash);
+    if (!recent.has(header.prevHash)) return { stale: true };
+    const now = Date.now();
+    for (const [prev, s] of this.seen) {
+      if (recent.has(prev)) s.lastRecent = now;
+      // Kept a while after it stops being recent, in case a fork brings that block back.
+      else if (now - s.lastRecent > 15 * 60_000) { this.seenCount -= s.keys.size; this.seen.delete(prev); }
+    }
+    let seen = this.seen.get(header.prevHash);
+    if (!seen) this.seen.set(header.prevHash, (seen = { keys: new Set(), lastRecent: now }));
+    const key = `${header.merkleRoot}${header.time}:${header.nonce}`;
+    if (seen.keys.has(key)) return { error: 'share already counted' };
+    if (this.seenCount >= MAX_SEEN_SHARES) return { error: 'too many shares right now; try again in a minute' };
+    // Claim it before checking, so the same share sent twice at once is only counted once.
+    seen.keys.add(key);
+    this.seenCount++;
     const h = await powHashAsync(header);
     const value = BigInt('0x' + h.toString('hex'));
     const t = BigInt('0x' + target);
-    if (value > t) return { error: 'share does not meet its target' };
-    if (this.seenShares.size >= 20_000) this.seenShares.clear();
-    this.seenShares.add(key);
+    if (value > t) {
+      if (seen.keys.delete(key)) this.seenCount--;
+      return { error: 'share does not meet its target' };
+    }
     const work = Number(TWO_256 / (t + 1n));
     this.credit(address, work);
     const d = this.diff.get(address);
@@ -160,7 +234,8 @@ export class Pool {
         const b = chain.blocks[h];
         if (b.txs[0].to !== pool || counted.has(b.hash)) continue;
         const split: Record<string, number> = {};
-        for (const [a, f] of this.shares(now)) if (a !== pool) {
+        const members = [...this.shares(now)].filter(([a]) => a !== pool).sort((x, y) => y[1] - x[1]).slice(0, MAX_SPLIT_MEMBERS);
+        for (const [a, f] of members) {
           const units = Math.floor(b.txs[0].amount * f);
           if (units > 0) split[a] = units;
         }
@@ -180,9 +255,10 @@ export class Pool {
       for (const [a, units] of Object.entries(p.split)) this.state.owed[a] = (this.state.owed[a] ?? 0) + units;
     }
     this.state.pending = keep;
-    if (this.watchPayouts(now)) changed = true;
-    if (this.payOut(now)) changed = true;
-    if (changed) this.save();
+    // Payouts sent or settled are saved at once (they're rare); the rest can wait a few seconds.
+    const settled = this.watchPayouts(now);
+    const paid = this.payOut(now);
+    if (changed || settled || paid || this.unsaved) this.save(settled || paid);
   }
 
   /** Confirms payouts that made it into the chain; puts back what was owed if one vanished. */
@@ -226,7 +302,7 @@ export class Pool {
       const amount = owed - PAYOUT_FEE;
       try {
         const txid = this.d.pay(to, amount, PAYOUT_FEE, 'pool payout');
-        this.state.owed[to] = 0;
+        delete this.state.owed[to];
         this.state.payouts.push({ txid, to, amount, at: now, status: 'sent' });
         sent++;
         changed = true;

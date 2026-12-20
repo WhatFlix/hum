@@ -6,7 +6,7 @@
 // The memory-filling core runs in hash-wasm's WebAssembly engine, created ONCE per thread and reused for
 // every guess (creating one per guess runs the browser out of memory). The BLAKE2b steps around it come
 // from argon2d.js, which also has a plain-JavaScript Argon2d for browsers without WebAssembly.
-importScripts('/wallet/argon2d.js');
+importScripts('argon2d.js'); // next to this file, wherever the wallet is served from
 
 const M = 2048; // KiB
 const TAG = 32;
@@ -19,7 +19,7 @@ let running = false;
 
 async function makeHasher() {
   try {
-    const bytes = await (await fetch('/wallet/lib/argon2.wasm')).arrayBuffer();
+    const bytes = await (await fetch('lib/argon2.wasm')).arrayBuffer();
     const { instance } = await WebAssembly.instantiate(bytes, {});
     const x = instance.exports;
     x.Hash_GetBuffer(); // sets up the engine's own buffer first, as hash-wasm does

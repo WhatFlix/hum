@@ -163,16 +163,27 @@ describe('pool', () => {
   });
 });
 
+/** Finds a share for template `t` (or the first nonce from `from`), checking hashes on this side. */
+function findShare(c: any, t: any, target: string, from = 0) {
+  const time = Buffer.from(t.header, 'hex').readUInt32BE(68);
+  for (let nonce = from; ; nonce++) {
+    const h = c.workHeader(t.id, time, nonce)!;
+    if (BigInt('0x' + powHashBytes(serializeHeader(h)).toString('hex')) <= BigInt('0x' + target)) return { time, nonce, h };
+  }
+}
+
 describe('pool shares', () => {
-  test('share targets follow the phone\'s speed but are never easier than the minimum or harder than a block', () => {
+  test('a phone\'s reported speed is ignored: targets start at a slow phone\'s and stay between a share and a block', () => {
     const { pool, c } = setup();
     const bits = c.expectedBits(1);
-    const slow = BigInt('0x' + pool.shareTarget('slow', 1, bits));
-    const fast = BigInt('0x' + pool.shareTarget('fast', 100, bits));
-    assert.ok(fast < slow, 'a faster phone gets a harder target');
-    assert.equal(BigInt('0x' + pool.shareTarget('tiny', 0.5, bits)), (1n << 256n) / BigInt(MIN_SHARE_WORK) - 1n);
-    const huge = BigInt('0x' + pool.shareTarget('gpu', 1e9, bits));
-    assert.equal(huge, BigInt('0x' + c.createTemplate(who().addr, true).target ?? '0'));
+    const block = BigInt('0x' + (c.createTemplate(who().addr, true) as any).target);
+    const easiest = (1n << 256n) / BigInt(MIN_SHARE_WORK) - 1n;
+    const start = BigInt('0x' + pool.shareTarget('honest', 30, bits));
+    for (const rate of [0, 0.5, 100, 1e9, 1e300, 1e308, Infinity, NaN, -5]) {
+      const t = BigInt('0x' + pool.shareTarget('phone-' + rate, rate, bits)); // never throws, whatever is claimed
+      assert.equal(t, start, `rate ${rate} changes nothing`);
+      assert.ok(t <= easiest && t >= block);
+    }
   });
 
   test('a real share is credited once; a replay or a miss is refused', async () => {
@@ -193,5 +204,44 @@ describe('pool shares', () => {
     assert.ok((pool.shares().get(phone) ?? 0) > 0);
     assert.deepEqual(await pool.share(phone, c.workHeader(t.id, time, nonce)!, target), { error: 'share already counted' });
     assert.deepEqual(await pool.share(phone, c.workHeader(t.id, time, miss)!, target), { error: 'share does not meet its target' });
+  });
+
+  test('the same share can\'t be counted twice through two identical templates, or twice at once', async () => {
+    const { pool, c, owner } = setup();
+    const phone = who().addr;
+    // Phones' templates all pay the pool: two made on the same tip are the same block apart from their ids.
+    const t1 = c.createTemplate(owner.addr, true) as any;
+    const t2 = c.createTemplate(owner.addr, true) as any;
+    assert.equal(t1.header.slice(0, 136), t2.header.slice(0, 136));
+    const target = pool.shareTarget(phone, 0, t1.bits);
+    const { time, nonce } = findShare(c, t1, target);
+    const both = await Promise.all([pool.share(phone, c.workHeader(t1.id, time, nonce)!, target), pool.share(phone, c.workHeader(t1.id, time, nonce)!, target)]);
+    assert.equal(both.filter((r) => typeof r === 'string').length, 1, 'sent twice at once, counted once');
+    assert.deepEqual(await pool.share(phone, c.workHeader(t2.id, time, nonce)!, target), { error: 'share already counted' });
+  });
+
+  test('shares stay counted however many arrive, and work from older blocks is stale', async () => {
+    const { pool, c, owner } = setup();
+    const phone = who().addr;
+    const t = c.createTemplate(owner.addr, true) as any;
+    const target = pool.shareTarget(phone, 0, t.bits);
+    const first = findShare(c, t, target);
+    assert.equal(typeof (await pool.share(phone, c.workHeader(t.id, first.time, first.nonce)!, target)), 'string');
+    // Many more shares (the old pool forgot everything after 20,000): the first is still known.
+    let from = first.nonce + 1;
+    for (let i = 0; i < 40; i++) { const s2 = findShare(c, t, target, from); from = s2.nonce + 1; await pool.share(phone, s2.h, target); }
+    assert.deepEqual(await pool.share(phone, c.workHeader(t.id, first.time, first.nonce)!, target), { error: 'share already counted' });
+    // A few blocks later the template's work is stale: shares on it aren't counted at all.
+    for (let i = 0; i < 4; i++) mineTo({ c, pool } as any, who().addr, false);
+    const late = findShare(c, t, target, from);
+    assert.deepEqual(await pool.share(phone, late.h, target), { stale: true });
+  });
+
+  test('a big split is shared among the biggest contributors only', () => {
+    const s = setup();
+    for (let i = 0; i < 80; i++) s.pool.credit(who().addr, 1 + i);
+    mineTo(s, s.owner.addr);
+    const split = (s.pool as any).state.pending.at(-1).split;
+    assert.equal(Object.keys(split).length, 50);
   });
 });

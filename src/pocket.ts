@@ -15,11 +15,12 @@
 //   /wallet/api/qr?d=...         a QR code (SVG) for a payment request or address
 //   /wallet/api/perks?shop=&a=   a shop's running perks, and how many stamps one customer has
 
-import { readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
+import { meetsTarget, powHashAsync } from './block.ts';
 import type { Chain, MiningTemplate } from './chain.ts';
 import { ADDRESS_PREFIX, CHAIN_ID, COIN, COIN_NAME, MAX_MEMO_LENGTH, MIN_RELAY_FEE, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { addressFromPublicKey, isValidAddress } from './crypto.ts';
@@ -45,8 +46,9 @@ const LIB_ENTRIES = [
 ];
 
 /**
- * Loads the libraries once, rewriting their package imports ("@noble/hashes/sha3.js") to paths this
- * server answers, so the browser needs no import map (an inline script the security policy would block).
+ * Loads the libraries once, rewriting their package imports ("@noble/hashes/sha3.js") to paths relative to
+ * each file, so the browser needs no import map (an inline script the security policy would block) and the
+ * same files work from a node (/wallet/lib/) and from the wallet's permanent home.
  */
 function loadLibs(): Map<string, Buffer> {
   const out = new Map<string, Buffer>();
@@ -58,7 +60,8 @@ function loadLibs(): Map<string, Buffer> {
     const src = readFileSync(join(modules, rel), 'utf8').replace(IMPORT, (_m, head: string, q: string, spec: string) => {
       const target = spec.startsWith('.') ? posix.join(posix.dirname(rel), spec) : spec;
       visit(target);
-      return `${head}${q}/wallet/lib/${target}${q}`;
+      const relative = posix.relative(posix.dirname(rel), target);
+      return `${head}${q}${relative.startsWith('.') ? relative : './' + relative}${q}`;
     });
     out.set(rel, Buffer.from(src.replace(/\n\/\/# sourceMappingURL=\S+\s*$/, '\n')));
   };
@@ -70,6 +73,27 @@ function loadLibs(): Map<string, Buffer> {
   const engine = /var name\$(\w+) = "argon2";\s*var data\$\1 = "([A-Za-z0-9+/=]+)"/.exec(esm);
   if (!engine) throw new Error('Argon2 engine not found in hash-wasm');
   out.set('argon2.wasm', Buffer.from(engine[2], 'base64'));
+  return out;
+}
+
+/** Each bundled package's licence file, and a NOTICE listing them, for copies of the wallet served elsewhere. */
+function libLicences(rels: Iterable<string>): Map<string, Buffer> {
+  const pkgs = new Set<string>();
+  for (const rel of rels) {
+    const parts = rel.split('/');
+    pkgs.add(rel === 'argon2.wasm' ? 'hash-wasm' : parts[0].startsWith('@') ? parts.slice(0, 2).join('/') : parts[0]);
+  }
+  const out = new Map<string, Buffer>();
+  const lines = ['Libraries in this folder, unchanged apart from import paths and source-map comments, with their licences:', ''];
+  for (const pkg of [...pkgs].sort()) {
+    const dir = join(modules, ...pkg.split('/'));
+    const meta = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+    const file = readdirSync(dir).find((n) => /^(licen[cs]e|copying)(\.(md|txt))?$/i.test(n));
+    if (!file) throw new Error(`no licence file in ${pkg}`);
+    out.set(`${pkg}/LICENSE.txt`, readFileSync(join(dir, file)));
+    lines.push(`${pkg} ${meta.version} (${meta.license}): ${pkg}/LICENSE.txt${pkg === 'hash-wasm' ? ' (argon2.wasm is its Argon2 engine)' : ''}`);
+  }
+  out.set('NOTICE.txt', Buffer.from(lines.join('\n') + '\n'));
   return out;
 }
 
@@ -92,6 +116,51 @@ const SECURITY_HEADERS = {
   'referrer-policy': 'no-referrer',
   'x-frame-options': 'DENY',
 };
+
+/**
+ * The policy for the wallet's permanent home (a static copy on a web host, which can't send headers, so it goes
+ * in a <meta> tag). Same as a node's, except the page talks to whichever node it's connected to, over https.
+ */
+const HOSTED_POLICY = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; manifest-src 'self'; base-uri 'none'; form-action 'none'";
+
+/**
+ * Writes the phone wallet as a static website into `outDir` (emptied first): the wallet's permanent home.
+ * Its keys are saved with that site's address, so they survive any node's link changing.
+ */
+export function buildPocketSite(outDir: string): { files: number; bytes: number } {
+  // Only ever empty a folder this function made (it leaves a marker), so a wrong path can't wipe anything else.
+  const marker = join(outDir, '.groat-pocket-site');
+  let existing: string[] = [];
+  try { existing = readdirSync(outDir); } catch { /* doesn't exist yet */ }
+  if (existing.length && !existing.includes('.groat-pocket-site')) throw new Error(`${outDir} has other files in it; give an empty or new folder`);
+  rmSync(outDir, { recursive: true, force: true });
+  mkdirSync(outDir, { recursive: true });
+  let files = 0, bytes = 0;
+  const put = (rel: string, data: Buffer | string) => {
+    const path = join(outDir, ...rel.split('/'));
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, data);
+    files++;
+    bytes += Buffer.byteLength(data);
+  };
+  for (const name of readdirSync(appDir)) {
+    if (!/^[a-z0-9-]+\.(html|js|css|webmanifest|png)$/.test(name)) continue;
+    let data: Buffer | string = readFileSync(join(appDir, name));
+    if (name === 'index.html') {
+      const html = data.toString('utf8');
+      const marked = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="${HOSTED_POLICY}">\n<meta name="groat-hosted" content="${CHAIN_ID}">\n<meta name="referrer" content="no-referrer">`);
+      if (marked === html) throw new Error('index.html has no <meta charset="utf-8"> to anchor the hosted tags');
+      data = marked;
+    }
+    put(name, data);
+  }
+  const libs = loadLibs();
+  for (const [rel, data] of libs) put(`lib/${rel}`, data);
+  for (const [rel, data] of libLicences(libs.keys())) put(`lib/${rel}`, data);
+  put('.nojekyll', ''); // serve every file as it is (GitHub Pages would otherwise run Jekyll over it)
+  writeFileSync(marker, 'Built by Groat (npm run pocket-site). Rebuilding replaces everything in this folder.\n');
+  return { files, bytes };
+}
 
 export class Pocket {
   private libs: Map<string, Buffer> | null = null;
@@ -121,10 +190,11 @@ export class Pocket {
   }
 
   /** Handles /wallet requests. Returns false for anything else. */
-  handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
+/** `punish` adds points against the caller (see BanList): fake proof of work gets a sender banned. */
+  handle(req: IncomingMessage, res: ServerResponse, url: URL, ctx?: { punish(points: number, reason: string): void }): boolean {
     const p = url.pathname;
     if (p !== '/wallet' && !p.startsWith('/wallet/')) return false;
-    if (req.method === 'POST' && p === '/wallet/api/found') return this.found(req, res), true;
+    if (req.method === 'POST' && p === '/wallet/api/found') return this.found(req, res, ctx?.punish ?? (() => {})), true;
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'GET only' }), true;
     try {
       if (p === '/wallet') return redirect(res, '/wallet/'), true;
@@ -257,29 +327,49 @@ export class Pocket {
   }
 
   /** A phone found a block: { id, time, nonce } for work it was given. */
-  private found(req: IncomingMessage, res: ServerResponse) {
+  private found(req: IncomingMessage, res: ServerResponse, punish: (points: number, reason: string) => void) {
     let body = '';
     req.setEncoding('utf8');
     req.on('data', (c: string) => { body += c; if (body.length > 500) req.destroy(); });
-    req.on('end', () => {
-      let j: any;
-      try { j = JSON.parse(body); } catch { return send(res, 400, { error: 'bad request' }); }
-      const job = typeof j?.id === 'string' ? this.shareJobs.get(j.id) : undefined;
-      if (job && this.pool?.enabled) return void this.poolShare(job, j, res);
-      const r = this.chain.submitWork(j?.id, j?.time, j?.nonce);
-      if ('error' in r) return send(res, 400, { error: r.error });
-      console.log(`Block #${r.height} accepted from a phone  ${r.hash.slice(0, 24)}...`);
-      this.onBlockFound();
-      send(res, 200, r);
-    });
+    req.on('end', () => void this.foundBody(body, res, punish).catch((e) => send(res, 500, { error: String(e?.message ?? e) })));
+  }
+
+  private async foundBody(body: string, res: ServerResponse, punish: (points: number, reason: string) => void) {
+    let j: any;
+    try { j = JSON.parse(body); } catch { return send(res, 400, { error: 'bad request' }); }
+    const job = typeof j?.id === 'string' ? this.shareJobs.get(j.id) : undefined;
+    if (job) {
+      // Pool work, but the pool has been switched off since: the phone just fetches new work.
+      if (!this.pool?.enabled) return send(res, 200, { share: false, stale: true });
+      return this.poolShare(job, j, res, punish);
+    }
+    // A whole block. Its proof of work is checked off the main thread first, so a flood of junk can't stall the
+    // node, and a sender of fake work is soon banned. (Honest phones check their own hashes before sending.)
+    const header = this.chain.workHeader(j?.id, j?.time, j?.nonce);
+    if (!header) return send(res, 400, { error: 'unknown or expired template' });
+    if (!meetsTarget((await powHashAsync(header)).toString('hex'), header.bits)) {
+      punish(10, 'sent a phone block without valid proof of work');
+      return send(res, 400, { error: 'block does not meet its target' });
+    }
+    const r = this.chain.submitWork(j.id, j.time, j.nonce);
+    if ('error' in r) return send(res, 400, { error: r.error });
+    console.log(`Block #${r.height} accepted from a phone  ${r.hash.slice(0, 24)}...`);
+    this.onBlockFound();
+    send(res, 200, r);
   }
 
   /** A pool share from a phone: checked and credited; if it's also a whole block, the block is added. */
-  private async poolShare(job: { address: string; target: string }, j: any, res: ServerResponse) {
+  private async poolShare(job: { address: string; target: string }, j: any, res: ServerResponse, punish: (points: number, reason: string) => void) {
     const header = this.chain.workHeader(j.id, j.time, j.nonce);
-    if (!header) return send(res, 400, { error: 'unknown or expired template' });
+    // Work from a few blocks back (or expired): not counted, and not the phone's fault. It fetches new work.
+    if (!header) return send(res, 200, { share: false, stale: true });
     const r = await this.pool!.share(job.address, header, job.target);
-    if (typeof r === 'object') return send(res, 400, r);
+    if (typeof r === 'object' && 'stale' in r) return send(res, 200, { share: false, stale: true });
+    if (typeof r === 'object') {
+      if (/does not meet/.test(r.error)) punish(10, 'sent a pool share without valid proof of work');
+      else if (/already counted/.test(r.error)) punish(5, 'sent the same pool share twice');
+      return send(res, 400, r);
+    }
     if (r === 'share') return send(res, 200, { share: true });
     const b = this.chain.submitWork(j.id, j.time, j.nonce);
     if ('error' in b) return send(res, 200, { share: true, blockError: b.error });

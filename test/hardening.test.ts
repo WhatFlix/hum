@@ -23,12 +23,13 @@ describe('chain file', () => {
     const a = who(), b = who();
     grow(c, a.addr, 1);
     let nonce = 0;
-    for (let k = 0; k < 2; k++) {
+    // Full blocks are about 460 KB each: ten of them make a file past the 4 MB read buffer, with a block across its edge.
+    for (let k = 0; k < 10; k++) {
       const txs = Array.from({ length: MAX_TXS_PER_BLOCK - 1 }, () => pay(a, b.addr, 1, nonce++, { memo: 'x'.repeat(80) }));
       assert.equal(add(c, makeBlock(c, b.addr, txs)), null);
     }
     grow(c, a.addr, 2);
-    assert.ok(statSync(fileOf(c)).size > 6_000_000, 'two full blocks are bigger than the 4 MB read buffer');
+    assert.ok(statSync(fileOf(c)).size > 4_300_000, 'ten full blocks are bigger than the 4 MB read buffer');
     assert.deepEqual(stateOf(new Chain(dir)), { ...stateOf(c), mempool: '' });
   });
 
@@ -158,13 +159,18 @@ describe('mempool under spam', () => {
 
 test('tunnel: the real visitor address is used only for connections from this PC', async () => {
   const { callerIp } = await import('../src/netguard.ts');
-  const req = (from: string, cf?: string) => ({ socket: { remoteAddress: from }, headers: cf ? { 'cf-connecting-ip': cf } : {} });
+  const req = (from: string, cf?: string, host = 'quiet-river-sample-name.trycloudflare.com') =>
+    ({ socket: { remoteAddress: from }, headers: { host, ...(cf ? { 'cf-connecting-ip': cf } : {}) } });
   assert.equal(callerIp(req('127.0.0.1', '2a00:1:2::5')), '2a00:1:2::5');
   assert.equal(callerIp(req('::1', '81.2.3.4')), '81.2.3.4');
   assert.equal(callerIp(req('::ffff:127.0.0.1', '81.2.3.4')), '81.2.3.4');
   // Anyone else claiming to be someone else is ignored.
   assert.equal(callerIp(req('81.2.3.4', '192.168.1.5')), '81.2.3.4');
   assert.equal(callerIp(req('192.168.1.9', '127.0.0.1')), '192.168.1.9');
+  // A page in this PC's browser reaching the node by DNS rebinding comes under its own name: not believed.
+  assert.equal(callerIp(req('127.0.0.1', '81.2.3.4', 'evil.example')), '127.0.0.1');
+  assert.equal(callerIp(req('127.0.0.1', '81.2.3.4', 'x.trycloudflare.com.evil.example')), '127.0.0.1');
+  assert.equal(callerIp(req('127.0.0.1', '81.2.3.4', '127.0.0.1:7778')), '127.0.0.1');
   // Junk in the header is ignored too.
   assert.equal(callerIp(req('127.0.0.1', 'not an ip')), '127.0.0.1');
   assert.equal(callerIp(req('127.0.0.1')), '127.0.0.1');

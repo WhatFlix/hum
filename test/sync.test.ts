@@ -1,0 +1,179 @@
+// Syncing from a peer over real HTTP: a node weighs a competing branch from its headers before downloading it,
+// checks every block's difficulty exactly, and blames peers that lie, without being stalled by them.
+import assert from 'node:assert/strict';
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { after, describe, test } from 'node:test';
+import { meetsTarget, powHashBytes, serializeHeader, type Block } from '../src/block.ts';
+import { Chain } from '../src/chain.ts';
+import { P2P } from '../src/p2p.ts';
+import { add, cleanupAll, grow, makeBlock, tempChain, tempDir, who } from './helpers.ts';
+
+after(cleanupAll);
+const servers: Server[] = [];
+after(() => { for (const s of servers) s.close(); });
+
+/** Mines `n` blocks with real (easy) proof of work on `c`, 5 seconds apart. */
+function mine(c: Chain, n: number, miner = who().addr): Block[] {
+  const out: Block[] = [];
+  for (let i = 0; i < n; i++) {
+    const b = makeBlock(c, miner);
+    while (!meetsTarget(powHashBytes(serializeHeader(b.header)).toString('hex'), b.header.bits)) b.header.nonce++;
+    b.hash = Chain.hashOf(b)!;
+    assert.equal(add(c, b), null);
+    out.push(b);
+  }
+  return out;
+}
+
+// Blocks at the starting difficulty take thousands of Argon2d hashes each, so only blocks a test downloads get real
+// proof of work, mined once for the whole file: two shared blocks, then a two-block branch on top.
+const template = tempChain();
+const SHARED = grow(template, who().addr, 2);
+const BRANCH = mine(template, 2);
+
+/** Our chain and the peer's: both share two blocks; we add `ours` blocks of our own, the peer the mined branch. */
+function twins(ours: number) {
+  const a = tempChain(), b = tempChain();
+  for (const blk of SHARED) { assert.equal(add(a, blk), null); assert.equal(add(b, blk), null); }
+  grow(a, who().addr, ours);
+  for (const blk of BRANCH) assert.equal(add(b, blk), null);
+  return { a, b };
+}
+
+type Override = (req: IncomingMessage, res: ServerResponse, url: URL) => boolean;
+
+/** Serves `chain` as a peer would, with optional overrides. Records the paths asked for. */
+async function serve(chain: Chain, override: Override = () => false) {
+  const node = new P2P(chain, { host: '127.0.0.1', port: 0, dataDir: tempDir(), seeds: [] });
+  const asked: string[] = [];
+  const srv = createServer((req, res) => {
+    const url = new URL(req.url ?? '/', 'http://p');
+    asked.push(url.pathname);
+    if (override(req, res, url)) return;
+    void (node as any).handle(req, res);
+  });
+  servers.push(srv);
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  return { address: `127.0.0.1:${(srv.address() as AddressInfo).port}`, asked };
+}
+
+/** A node on `chain` that knows the peer at `address`. Returns it, the peer entry and its log. */
+function client(chain: Chain, address: string) {
+  const node = new P2P(chain, { host: '127.0.0.1', port: 7899, dataDir: tempDir(), seeds: [] });
+  const log: string[] = [];
+  node.log = (m) => log.push(m);
+  const added = node.addPeer(address, { source: 'manual' });
+  assert.ok(added);
+  return { node, peer: (node as any).peers.get(added), log };
+}
+
+const json = (res: ServerResponse, body: unknown) => {
+  res.writeHead(200, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(body));
+};
+
+describe('syncing from a peer', () => {
+  test('a heavier competing branch is weighed from its headers, then downloaded and switched to', async () => {
+    const { a, b } = twins(1);
+    const { address, asked } = await serve(b);
+    const { node, peer, log } = client(a, address);
+    await node.syncFrom(peer);
+    assert.equal(a.tip.hash, b.tip.hash, log.join('\n'));
+    assert.ok(asked.includes('/p2p/headers'));
+    assert.ok(log.some((m) => /replaced our last 1 block/.test(m)), log.join('\n'));
+  });
+
+  test('a peer claiming more work than its branch has is caught from its headers, before any block is downloaded', async () => {
+    const { a, b } = twins(3);
+    const before = a.tip.hash;
+    const { address, asked } = await serve(b, (req, res, url) => {
+      if (url.pathname !== '/p2p/status') return false;
+      json(res, { chainId: 'groat-1', genesis: b.blocks[0].hash, height: b.height, tipHash: b.tip.hash, work: (b.totalWork * 100n).toString(), nodeId: 'liar' });
+      return true;
+    });
+    const { node, peer, log } = client(a, address);
+    await node.syncFrom(peer);
+    assert.equal(a.tip.hash, before);
+    assert.ok(log.some((m) => /claimed more work than its branch has/.test(m)), log.join('\n'));
+    assert.ok(!asked.includes('/p2p/blocks'), 'no blocks downloaded');
+  });
+
+  test('a header with the wrong difficulty is refused before any block is downloaded', async () => {
+    const { a, b } = twins(1);
+    const before = a.tip.hash;
+    const { address, asked } = await serve(b, (_req, res, url) => {
+      if (url.pathname !== '/p2p/headers') return false;
+      const from = Number(url.searchParams.get('from'));
+      const headers = b.blocks.slice(from).map((x) => ({ ...x.header }));
+      headers[0].bits -= 1; // a target the rules don't give
+      json(res, headers);
+      return true;
+    });
+    const { node, peer, log } = client(a, address);
+    await node.syncFrom(peer);
+    assert.equal(a.tip.hash, before);
+    assert.ok(log.some((m) => /wrong difficulty/.test(m)), log.join('\n'));
+    assert.ok(!asked.includes('/p2p/blocks'));
+  });
+
+  test('an older peer without headers is still synced from, block by block', async () => {
+    const { a, b } = twins(1);
+    const { address } = await serve(b, (_req, res, url) => {
+      if (url.pathname !== '/p2p/headers') return false;
+      res.writeHead(404, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: 'not found' }));
+      return true;
+    });
+    const { node, peer, log } = client(a, address);
+    await node.syncFrom(peer);
+    assert.equal(a.tip.hash, b.tip.hash, log.join('\n'));
+  });
+
+  test('catching up, a block with the wrong difficulty is refused before its proof of work is checked', async () => {
+    // These blocks have no proof of work at all: the difficulty must be checked first for the right reason to show.
+    const a = tempChain(), b = tempChain();
+    for (const blk of grow(a, who().addr, 3)) assert.equal(add(b, blk), null);
+    grow(b, who().addr, 3);
+    const before = a.tip.hash;
+    const { address } = await serve(b, (_req, res, url) => {
+      if (url.pathname !== '/p2p/blocks') return false;
+      const from = Number(url.searchParams.get('from'));
+      const blocks = structuredClone(b.blocks.slice(from));
+      blocks.at(-1)!.header.bits -= 1;
+      json(res, blocks);
+      return true;
+    });
+    const { node, peer, log } = client(a, address);
+    await node.syncFrom(peer);
+    assert.equal(a.tip.hash, before);
+    assert.ok(log.some((m) => /wrong difficulty at block 6/.test(m)), log.join('\n'));
+  });
+
+  test('a block that does not build on our tip needs real proof of work before it can make us sync', async () => {
+    const b = tempChain();
+    grow(b, who().addr, 2);
+    const { address } = await serve(b);
+    const orphan = makeBlock(b, who().addr, [], { prevHash: 'ab'.repeat(32) });
+    const post = (block: Block) => fetch(`http://${address}/p2p/block`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-groat-chain': 'groat-1' }, body: JSON.stringify({ block }),
+    }).then(async (r) => ({ status: r.status, body: await r.json() }));
+    // Odds of a zero nonce meeting even this easy target are about 1 in 16: make sure it doesn't.
+    while (meetsTarget(powHashBytes(serializeHeader(orphan.header)).toString('hex'), orphan.header.bits)) orphan.header.nonce++;
+    const lazy = await post(orphan);
+    assert.equal(lazy.status, 400);
+    assert.match(lazy.body.error, /does not meet its target/);
+    while (!meetsTarget(powHashBytes(serializeHeader(orphan.header)).toString('hex'), orphan.header.bits)) orphan.header.nonce++;
+    const real = await post(orphan);
+    assert.equal(real.status, 200);
+    assert.equal(real.body.status, 'syncing');
+  });
+
+  test('headers are served in order from the height asked for', async () => {
+    const b = tempChain();
+    grow(b, who().addr, 5);
+    const { address } = await serve(b);
+    const r = await fetch(`http://${address}/p2p/headers?from=2&limit=2`, { headers: { 'x-groat-chain': 'groat-1' } });
+    assert.deepEqual(await r.json(), [b.blocks[2].header, b.blocks[3].header]);
+  });
+});

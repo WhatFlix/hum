@@ -136,26 +136,34 @@ export function profile(chain: Chain, names: NameIndex, addresses: string[], bal
   const s: Stats = { blocks: 0, bestStreak: 0, nightBlock: false, ogBlock: false, sent: 0, paidPeople: 0, received: 0, balance, named: false };
   const paid = new Set<string>();
   let streak = 0;
-  for (const b of chain.blocks) {
-    if (b.height === 0) continue;
-    const cb = b.txs[0];
+  // Mining rewards stay in memory for every block, so this walk never reads old blocks back from disk.
+  for (let h = 1; h <= chain.height; h++) {
+    const cb = chain.coinbaseAt(h);
     if (cb && mine.has(cb.to)) {
       s.blocks++;
       streak++;
       s.bestStreak = Math.max(s.bestStreak, streak);
-      if (b.height <= 100) s.ogBlock = true;
-      if (new Date(b.header.time * 1000).getHours() < 5) s.nightBlock = true;
+      if (h <= 100) s.ogBlock = true;
+      if (new Date(chain.blocks[h].header.time * 1000).getHours() < 5) s.nightBlock = true;
     } else {
       streak = 0;
     }
-    for (const tx of b.txs.slice(1)) {
-      const from = addressFromPublicKey(tx.from);
-      if (mine.has(from)) {
-        s.sent++;
-        if (!mine.has(tx.to) && tx.to !== BURN_ADDRESS) paid.add(tx.to);
-      } else if (mine.has(tx.to)) {
-        s.received++;
-      }
+  }
+  // Payments: only the ones touching these addresses, found through the address index.
+  const seen = new Set<string>();
+  for (const a of mine) for (const loc of chain.addressIndex.get(a) ?? []) {
+    if (loc.index === 0) continue;
+    const key = `${loc.height}:${loc.index}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const tx = chain.txAt(loc.height, loc.index);
+    if (!tx) continue;
+    const from = addressFromPublicKey(tx.from);
+    if (mine.has(from)) {
+      s.sent++;
+      if (!mine.has(tx.to) && tx.to !== BURN_ADDRESS) paid.add(tx.to);
+    } else if (mine.has(tx.to)) {
+      s.received++;
     }
   }
   s.paidPeople = paid.size;

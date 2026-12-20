@@ -15,6 +15,18 @@ import { addressFromPublicKey } from './crypto.ts';
 import { COINBASE, txId, type Tx } from './tx.ts';
 
 export const MAX_ACTIVE_PERKS = 5;
+/** A payment earns a stamp only from this much (0.01), whatever a perk's minimum says: stamps can't be farmed with dust. */
+export const MIN_STAMP_SPEND = COIN / 100;
+
+/**
+ * Blocks a till waits for before showing "Paid". Small payments count straight away, like cash; bigger ones wait
+ * a little so that a payer can't take the payment back by mining a competing branch.
+ */
+export function confirmationsFor(amount: number): number {
+  if (amount <= COIN) return 1;
+  if (amount <= 10 * COIN) return 6; // about 30 seconds
+  return 30; // about 2½ minutes
+}
 export const PERK_ID_LEN = 12;
 const NEW_RE = /^perk new (\d{1,2}) (\d{1,9}(?:\.\d{1,8})?) (\S.{0,39})$/;
 const END_RE = /^perk end ([0-9a-f]{12})$/;
@@ -36,7 +48,7 @@ export const isPerkMemo = (memo: string) => memo.startsWith('perk ');
 /** Checks an offer before a shop sends it. Returns an error message or null. */
 export function checkOffer(stamps: number, min: number, reward: string): string | null {
   if (!Number.isInteger(stamps) || stamps < 2 || stamps > 20) return 'a card needs 2 to 20 stamps';
-  if (!Number.isSafeInteger(min) || min < 0) return 'enter a minimum spend like 1.5 (or 0)';
+  if (!Number.isSafeInteger(min) || min < MIN_STAMP_SPEND) return 'enter a minimum spend of at least 0.01, like 1.5';
   if (reward.trim() !== reward || reward.length < 1 || reward.length > 40) return 'describe the reward in 1-40 characters';
   if (!NEW_RE.test(offerMemo(stamps, min, reward))) return 'that reward text has characters a perk note cannot hold';
   return null;
@@ -110,7 +122,7 @@ export class PerkIndex {
       }
       if (isPerkMemo(tx.memo)) continue;
       for (const p of this.active(tx.to)) {
-        if (tx.amount < p.min) continue;
+        if (tx.amount < Math.max(p.min, MIN_STAMP_SPEND)) continue;
         const key = `${p.id} ${from}`;
         this.stamps.set(key, (this.stamps.get(key) ?? 0) + 1);
         p.stampsGiven++;

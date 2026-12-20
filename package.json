@@ -1,6 +1,6 @@
 {
   "name": "groat",
-  "version": "0.14.0",
+  "version": "1.0.0",
   "description": "Groat: a community cryptocurrency with post-quantum signatures, memory-hard home mining, a wallet app and block explorer",
   "type": "module",
   "private": true,
@@ -18,6 +18,7 @@
     "autostart": "node --no-warnings src/daemon.ts autostart",
     "icons": "node --no-warnings src/icons.ts",
     "share": "node --no-warnings src/share.ts",
+    "pocket-site": "node --no-warnings src/pocket-site.ts",
     "install-app": "node --no-warnings src/install.ts"
   },
   "dependencies": {

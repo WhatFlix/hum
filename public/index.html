@@ -681,7 +681,7 @@
             <p class="muted" style="font-size:13px;margin:0">Alone, a phone finds a block every few hours at best. In the pool, phones mining through this node earn a fair part of every block your PC and they mine, split by work over the last 10 minutes.</p>
             <ol class="netsteps">
               <li>Phones send "shares", near misses that prove their work. Your node checks every one.</li>
-              <li>A block's split counts once it has 12 confirmations.</li>
+              <li>A block's split counts once it has 360 confirmations (half an hour), so a fork can't take back a block the pool already paid out for.</li>
               <li>Each phone is paid automatically from your mining address once it's owed 0.05 GROAT. Your own part stays with you.</li>
             </ol>
             <div class="power pc-only" id="poolSwitch" role="group" aria-label="Phone pool" style="margin-top:12px">
@@ -1760,12 +1760,10 @@ async function showPocket() {
     </ol>
     ${r.internet && r.home && r.home !== r.internet ? `<details class="muted" style="font-size:12px;text-align:center;margin:-4px 0 10px"><summary>Didn't open? Use the home Wi-Fi code</summary><div class="qr" style="width:min(200px,60vw);margin-top:8px">${r.homeSvg}</div>Home Wi-Fi only. A wallet made from this code is separate from one made from the code above.</details>` : ''}
     <p class="muted" style="font-size:12px;text-align:center">${r.tunnel
-      ? 'Works anywhere, through a Cloudflare tunnel. Your PC must stay on. <b>This link changes when your PC restarts</b>: then scan the new code and tap <b>I have 24 words</b> to bring the same wallet back.'
-      : r.internet
-      ? 'Works away from home if your mobile network has IPv6 (test it with Wi-Fi off). Your node must stay on.'
-      : 'Home Wi-Fi only: turn on <b>Open to the internet</b> (Network tab) first if you want it to work away from home.'}<br>
+      ? 'Opens the wallet\'s permanent home, connected to this node through a Cloudflare tunnel: works anywhere while your PC is on. <b>If your PC restarts, the tunnel\'s link changes</b>: just scan this code again. The wallet stays on the phone, so no 24 words needed. <b>Added it to the Home Screen?</b> Open it from there, tap ⚙ → Node → Change node → 📷 Scan the node\'s code.'
+      : 'Home Wi-Fi only. To use it anywhere, set up the free Cloudflare tunnel (see the README) and turn on <b>Open to the internet</b> (Network tab): this code then opens the wallet\'s permanent home over https.'}<br>
       <span class="mono">${esc(r.url)}</span></p>
-    ${r.tunnel ? '' : '<p class="muted" style="font-size:12px;text-align:center">Pocket money only: the page travels over plain http, so keep larger amounts here on the PC.</p>'}
+    ${r.tunnel ? '' : '<p class="muted" style="font-size:12px;text-align:center">Pocket money only: on home Wi-Fi the page travels over plain http, so keep larger amounts here on the PC.</p>'}
     <button class="btn primary" data-close style="width:100%">Done</button>`);
 }
 $('pocketBtn').addEventListener('click', showPocket);
@@ -1783,7 +1781,7 @@ $('newCustBtn').addEventListener('click', async () => {
       <li>Tap <b>Create a new wallet</b> and write the 24 words on paper.</li>
       <li>Add it to your home screen. Next time, tap <b>Scan to pay</b>.</li>
     </ol>
-    ${r.internet ? '' : '<p class="muted" style="font-size:12px;text-align:center">Works on this shop\'s Wi-Fi only: turn on <b>Open to the internet</b> (Network tab) so it works on mobile data.</p>'}
+    ${r.internet ? '' : '<p class="muted" style="font-size:12px;text-align:center">Works on this shop\'s Wi-Fi only, until the Cloudflare tunnel is set up (see the README) and <b>Open to the internet</b> is on.</p>'}
     <button class="btn primary" data-close style="width:100%">Done</button>`);
 });
 $('signBtn').addEventListener('click', () => {
@@ -1819,6 +1817,7 @@ async function watchTill() {
   const who = w.payment ? (w.payment.fromName ? '@' + w.payment.fromName : short(w.payment.from, 6)) : '';
   const st = $('tState');
   if (w.status === 'arriving') { st.className = 'state'; st.textContent = `${who} is paying… confirming in a few seconds`; }
+  if (w.status === 'confirming') { st.className = 'state'; st.textContent = `${who} paid: confirming, block ${w.confirmations} of ${w.needed} (about ${Math.max(5, (w.needed - w.confirmations) * 5)} s)`; }
   if (w.status === 'short') { st.className = 'state short'; st.textContent = `${who} paid only ${coins(w.payment.amount)} GROAT`; clearInterval(SHOP.timer); }
   if (w.status === 'paid') {
     clearInterval(SHOP.timer);
@@ -1835,7 +1834,7 @@ $('tAmount').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('tGo'
 $('pGo').addEventListener('click', async () => {
   const m = $('pMsg'); m.className = 'msg'; m.textContent = '';
   try {
-    await api('/api/shop/perk', { stamps: Number($('pStamps').value), min: $('pMin').value.trim() || '0', reward: $('pReward').value.trim() });
+    await api('/api/shop/perk', { stamps: Number($('pStamps').value), min: $('pMin').value.trim() || '1', reward: $('pReward').value.trim() });
     m.className = 'msg ok'; m.textContent = 'Perk started. It goes live with the next block (about 5 seconds).';
     $('pReward').value = '';
     setTimeout(pollShop, 6000);

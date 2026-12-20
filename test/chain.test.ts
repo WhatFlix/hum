@@ -233,6 +233,44 @@ describe('forks', () => {
     assert.equal(a.mempool.size, 1);
   });
 
+  test('a block that disagrees with a checkpoint is refused, whatever its work', () => {
+    const real = tempChain();
+    grow(real, who().addr, 3);
+    const c = new Chain(tempDir(), { checkpoints: [[3, real.blocks[3].hash]] });
+    grow(c, who().addr, 2);
+    assert.match(add(c, makeBlock(c, who().addr))!, /checkpoint/);
+    assert.equal(add(c, structuredClone(real.blocks[3])), 'block does not build on the current tip (stale)'); // different parent: also refused
+  });
+
+  test('a heavier branch that rewrites history before a checkpoint is refused, and its sender marked bad', () => {
+    const { a, b } = twins(2);
+    grow(a, who().addr, 4);
+    const guarded = new Chain(dirOf(a), { checkpoints: [[3, a.blocks[3].hash]] });
+    assert.equal(guarded.height, 6);
+    assert.equal(guarded.lastCheckpoint, 3);
+    const before = stateOf(guarded);
+    const branch = grow(b, who().addr, 9); // more work, splits at block 2
+    const r = guarded.tryReorg(structuredClone(branch), true);
+    assert.equal(r.invalid, true);
+    assert.match(r.error!, /checkpoint 3/);
+    assert.deepEqual(stateOf(guarded), before);
+  });
+
+  test('a branch that would undo more than the rewrite limit is refused without blame; within it, followed', () => {
+    const { a, b } = twins(4);
+    grow(a, who().addr, 4);
+    const limited = new Chain(dirOf(a), { maxReorgDepth: 3 });
+    const before = stateOf(limited);
+    const deep = grow(b, who().addr, 8);
+    const r = limited.tryReorg(structuredClone(deep), true);
+    assert.equal(r.invalid, false);
+    assert.match(r.error!, /undo 4 of our blocks/);
+    assert.deepEqual(stateOf(limited), before);
+    // the same branch is fine for a node that allows deeper rewrites
+    const relaxed = new Chain(dirOf(a), { maxReorgDepth: 4 });
+    assert.equal(relaxed.tryReorg(structuredClone(deep), true).disconnected, 4);
+  });
+
   test('a branch with equal or less work is refused and changes nothing', () => {
     const { a, b } = twins(4);
     grow(a, who().addr, 2);
@@ -317,5 +355,76 @@ describe('saving and reloading', () => {
     const branch = grow(b, who().addr, 2);
     assert.equal(a.tryReorg(structuredClone(branch), true).error, undefined);
     assert.equal(new Chain(dirOf(a)).tip.hash, b.tip.hash);
+  });
+});
+
+describe('old blocks on disk', () => {
+  const onDisk = (c: Chain, h: number) => typeof Object.getOwnPropertyDescriptor(c.blocks[h], 'txs')?.get === 'function';
+
+  test('old blocks keep only their reward in memory and read their payments back exactly, after a restart too', () => {
+    const dir = tempDir();
+    const c = new Chain(dir, { keepBodies: 3 });
+    const m = who(), alice = who();
+    grow(c, m.addr, 3);
+    const p = pay(m, alice.addr, COIN / 10, 0);
+    const withPay = makeBlock(c, m.addr, [p]);
+    assert.equal(add(c, withPay), null);
+    const h = withPay.height;
+    grow(c, m.addr, 2);
+    assert.equal(onDisk(c, h), false, 'still recent');
+    grow(c, m.addr, 2);
+    assert.equal(onDisk(c, h), true, 'now its payments live on disk');
+    assert.equal(onDisk(c, h + 1), false, 'a block with only its reward stays as it is');
+    assert.deepEqual(c.blocks[h].txs, withPay.txs);
+    assert.equal(c.txCountAt(h), 2);
+    assert.deepEqual(c.coinbaseAt(h), withPay.txs[0]);
+    assert.deepEqual(c.txAt(h, 1), p);
+    assert.deepEqual(JSON.parse(JSON.stringify(c.blocks[h])).txs, withPay.txs, 'served to peers in full');
+    const again = new Chain(dir, { keepBodies: 3 });
+    assert.equal(again.tip.hash, c.tip.hash);
+    assert.equal(onDisk(again, h), true);
+    assert.deepEqual(again.blocks[h].txs, withPay.txs);
+    assert.equal(stateOf(again).accounts, stateOf(c).accounts);
+  });
+
+  test('a fork that undoes old blocks brings their payments back first, and a failed one changes nothing', () => {
+    const dir = tempDir();
+    const a = new Chain(dir, { keepBodies: 2 });
+    const b = tempChain();
+    const m = who(), alice = who();
+    for (const blk of grow(a, m.addr, 3)) assert.equal(add(b, blk), null);
+    const p = pay(m, alice.addr, COIN / 10, 0);
+    const withPay = makeBlock(a, m.addr, [p]);
+    assert.equal(add(a, withPay), null);
+    grow(a, m.addr, 3);
+    assert.equal(onDisk(a, 4), true);
+    const branch = grow(b, who().addr, 6, 4);
+    // A branch that breaks at its last block: we must end up exactly as before, old payments readable.
+    const before = stateOf(a);
+    const bad = structuredClone(branch);
+    bad[bad.length - 1].txs[0].amount += 1;
+    const failed = a.tryReorg(bad, true);
+    assert.equal(failed.invalid, true);
+    assert.deepEqual(stateOf(a), before);
+    assert.deepEqual(a.blocks[4].txs, withPay.txs);
+    assert.deepEqual(stateOf(new Chain(dir, { keepBodies: 2 })), before, 'and the file agrees');
+    // The real branch: our payment goes back in the queue, and the file matches after a restart.
+    const r = a.tryReorg(structuredClone(branch), true);
+    assert.equal(r.error, undefined, r.error);
+    assert.equal(r.disconnected, 4);
+    assert.equal(r.restored!.length, 1);
+    assert.equal(a.mempool.has(txId(p)), true);
+    const again = new Chain(dir, { keepBodies: 2 });
+    assert.equal(again.tip.hash, b.tip.hash);
+    assert.equal(stateOf(again).accounts, stateOf(b).accounts);
+  });
+
+  test('a block holds at most 64 transactions, its reward included', () => {
+    const c = tempChain();
+    const m = who(), to = who().addr;
+    grow(c, m.addr, 3);
+    const txs = Array.from({ length: 64 }, (_, i) => pay(m, to, 1_000, i));
+    assert.equal(add(c, makeBlock(c, m.addr, txs)), 'bad transaction count');
+    assert.equal(add(c, makeBlock(c, m.addr, txs.slice(0, 63))), null);
   });
 });

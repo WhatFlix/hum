@@ -13,6 +13,11 @@ How it works, the numbers behind it and its known limits: [the Groat whitepaper]
 **Get it:** on Windows, download **Groat-Windows.zip** from the [latest release](https://github.com/WhatFlix/hum/releases/latest),
 unzip it and double-click **Start Groat**. Nothing else to install: Node.js comes built in. On Mac and Linux, install
 [Node.js](https://nodejs.org) 24.7 or newer, download **Groat.zip** and double-click **Start Groat.command**.
+Just want a wallet on your phone? Open **https://whatflix.github.io/hum/** and connect it to a friend's node.
+
+**Check your download.** Every release lists the SHA-256 fingerprint of each zip. Compare it with yours before
+unzipping: in PowerShell `Get-FileHash .\Groat-Windows.zip`, on a Mac `shasum -a 256 Groat.zip`. If they
+differ, don't open it.
 
 ## Keeping your coins safe
 
@@ -132,13 +137,15 @@ No coin is fully "AI-proof": anyone with more money can still buy more computers
 | Proof of work | Argon2d (2 MiB, 1 pass) over an 80-byte header. Hash must be ≤ the target. |
 | Block time | 5 s target, difficulty retargets every 20 blocks (max 4× per step). |
 | Supply | 0.5 GROAT per block, halving every 21,000,000 blocks (~3 years 4 months) → 21,000,000 GROAT max, all of it mined. Nothing was allocated at launch. 1 GROAT = 10⁸ units. |
-| Keys | **Post-quantum:** ML-DSA-65 signatures (NIST FIPS 204). Any other key type is rejected. Address = `groat` + full 32-byte SHA-256 of the key + 4-byte checksum (typos are rejected). A payment is ~7 KB, so blocks hold up to 500. |
+| Keys | **Post-quantum:** ML-DSA-65 signatures (NIST FIPS 204). Any other key type is rejected. Address = `groat` + full 32-byte SHA-256 of the key + 4-byte checksum (typos are rejected). A payment is ~7 KB, so a block holds at most 64 (about 0.45 MB, some 13 payments a second). |
 | Genesis | `genesis.json` defines the first block: chain id `groat-1`, its time and message, and an empty allocation list. It's part of the rules: every node needs the identical file. |
 | Transactions | Account model: from-key, to-address, amount, fee, nonce (stops replays), memo, signature. |
 | Miner | Argon2d on the processor (one worker per core) and, through WebGPU, on the graphics card. Every graphics-card result is re-checked on the processor before it is sent. |
-| Storage | In `Groat Data`: `blocks.jsonl` (every block, re-verified on startup), `wallet.json` (keys and recovery phrase), `peers.json`, `backups/`. |
-| Network | Nodes talk JSON over HTTP on port 7778. New blocks and transactions are relayed to every peer; peers share their peer lists; every 5 s each node checks its peers and downloads any chain with more total work. |
+| Storage | In `Groat Data`: `blocks.jsonl` (every block, re-verified on startup), `wallet.json` (keys and recovery phrase), `peers.json`, `backups/`. Blocks more than an hour old keep only their header and mining reward in memory: their payments are read back from the file when needed, so a busy chain fills the disk slowly instead of the memory. |
+| Network | Nodes talk JSON over HTTP on port 7778. New blocks and transactions are relayed to every peer; peers share their peer lists; every 5 s each node checks its peers and downloads any chain with more total work. Before downloading a branch that would replace some of its own blocks, a node fetches just the branch's headers (`/p2p/headers`), checks every one's difficulty exactly against the rules and adds up the work, so a peer that claims more work than it has is caught without a single block being downloaded. |
 | Forks | When two miners find blocks at once, the branch with the most cumulative work wins. The losing node undoes its blocks (balances restored exactly), switches over, and puts their payments back in the mempool to be mined again. |
+| Checkpoints | Each release knows the hashes of some real blocks (`CHECKPOINTS` in `src/config.ts`; 1.0: every 1,000th up to 5,000). A chain that disagrees at one of them is refused, however much work it claims, so old history can't be rewritten or faked for a new node. |
+| Rewrite limit | A node never undoes more than 17,280 of its own blocks (a day) to follow another branch, so between releases nothing older than a day can be rewritten from outside. |
 
 ## History
 
@@ -169,13 +176,17 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
 
 - **Pay and get paid:** Receive shows a QR code (optionally asking for an amount and a note);
   **Scan to pay** reads a photo of someone's code and fills in the payment. You confirm with your PIN.
-- **Away from home:** with **Open to the internet** on, the code points at your node's IPv6 address, so the
-  wallet works on mobile data if your network has IPv6. Your node must be running.
+- **Away from home:** with a tunnel (below), the code opens the wallet's **permanent home** over https,
+  connected to your node, and works anywhere. Without one the code is for your home Wi-Fi only: a wallet page
+  sent across the internet over plain http could be changed on the way, so Groat doesn't offer one. Your node
+  must be running.
 - **Same keys as the PC wallet.** Keys come from the 24 words exactly as on the PC, so a phrase works in both.
   Keep the pocket wallet's own phrase separate, though, as you would a purse and a bank account.
 - **How it's kept:** the phrase's 32 bytes are encrypted with your PIN (scrypt + AES-256-GCM) in the browser's
   storage for that one address. Opening the wallet from another address, clearing the browser, or iPhone Safari
   clearing a site you haven't opened for a week loses it from the phone: your 24 words bring it back.
+  The PIN slows down anyone who copies the phone's storage, but a 6-digit PIN can't stop a determined one:
+  the phone's own screen lock is the real guard, and a 10-12 digit PIN is better for more than pocket money.
 - **Mining on the phone:** the ⛏ card runs the same Argon2d proof of work as every Groat miner, in the
   phone's browser (Web Workers, hash-wasm's WebAssembly engine kept alive per thread). *Gentle* uses one thread;
   *Full* finds the best number itself (it adds threads while the speed keeps rising, then remembers the count),
@@ -187,12 +198,29 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
   If the browser won't run the fast WebAssembly engine, the card says so (🐢 slow mode) and mining carries on
   in plain JavaScript. Some phones (iPhones in Lockdown Mode, for example) run WebAssembly without its speed-up compiler and mine
   far slower: that's the phone protecting itself, not a fault.
-- **Pocket money only.** Without a tunnel (below) the page reaches your node over plain http, so someone who
-  can tamper with the connection could change the page. The node sends a strict security policy (only its own scripts run, and
+- **Pocket money only.** On home Wi-Fi without a tunnel the page reaches your node over plain http, so someone
+  who can tamper with your home network could change the page. The node sends a strict security policy (only its own scripts run, and
   the page only talks to the node), but keep larger amounts in the PC wallet.
 - The node serves the wallet at `http://<node>:7778/wallet/` with read-only public data (`/wallet/api/...`);
   signed payments go through the normal `POST /p2p/tx`. See [src/pocket.ts](src/pocket.ts) and
   [public/pocket/app.js](public/pocket/app.js).
+
+### The wallet's permanent home
+
+A browser keeps a web wallet with the exact address it was opened from. A tunnel's link changes whenever the PC
+restarts, so a wallet opened from the tunnel itself would seem to vanish after every power cut. So the pocket
+wallet also lives at one address that never changes, **https://whatflix.github.io/hum/** (a static copy built by
+`npm run pocket-site` into `docs/` and served by GitHub Pages), and talks to your node from there:
+
+- The dashboard's code opens `https://whatflix.github.io/hum/#node=<your tunnel link>`: the home connects to
+  your node and remembers it. Keys are saved with the home's address, on the phone, and never move.
+- **Link changed?** Scan the dashboard's new code, or in the wallet tap ⚙ → Node → Change node → 📷 Scan the
+  node's code (do this inside the Home Screen app on an iPhone, since it keeps its own storage). Same wallet,
+  no 24 words needed.
+- The home is only code: it can't see your keys' secrets or your coins, and a node only shows balances and passes
+  on payments you sign. It only connects to https nodes of this chain, and asks before switching to another node.
+- Nodes let any web page read the public wallet API and hand over signed payments (`/wallet/api/*`,
+  `/p2p/tx`): nothing on that port uses cookies or logins.
 
 ## Reach your node from anywhere (Cloudflare tunnel)
 
@@ -206,17 +234,18 @@ your router:
 3. Switch on **Open to the internet** on the dashboard's Network tab, and restart Groat.
 
 The background runner starts the tunnel with the node, restarts it if it stops, and saves its address in
-`Groat Data/tunnel.json`. The **👛 Pocket wallet** button and the Internet card then show an
-`https://…trycloudflare.com/wallet/` link that works on mobile data, anywhere.
+`Groat Data/tunnel.json`. The **👛 Pocket wallet** button then shows a code for the wallet's permanent home,
+connected to your node, which works on mobile data, anywhere.
 
 - **Only the public port goes through it**: the phone wallet and block sharing (7778). The PC wallet (7777) and
   the home phone dashboard (7779) are never reachable through the tunnel.
 - **Real visitor addresses:** behind a tunnel every visitor seems to come from your own PC, so the node uses the
   address Cloudflare passes on (`CF-Connecting-IP`) for limits and bans. It believes that only on connections
-  from the PC itself, so nobody can fake it.
-- **The link changes** whenever the PC or the tunnel restarts. A phone wallet belongs to the link it was made at:
-  after a change, open the new link and tap **I have 24 words** to bring the same wallet back. Coins live on the
-  chain, so nothing is lost. A link that never changes needs a Cloudflare account and your own domain.
+  from the PC itself that came in under the tunnel's own name, so nobody can fake it (not even a web page that
+  tricks your browser into calling the node).
+- **The link changes** whenever the PC or the tunnel restarts. Wallets on the permanent home just reconnect:
+  scan the new code. (A wallet opened from the tunnel's own link belongs to that link: after a change, open the
+  new code and tap **I have 24 words** once to move it to the permanent home.)
 - **Pages are https** through the tunnel, so the plain-http warning goes away.
 
 ## Phone pool: phones earn from every block
@@ -225,10 +254,13 @@ Alone, a phone finds a block every few hours at best. Switch on **Network → �
 and phones mining through your node earn a fair part of every block the pool mines, your PC's blocks included:
 
 - Phones send *shares*: near misses, easier than a block, that prove their work. Your node checks each one (one
-  hash), and tunes each phone's share difficulty so it sends one about every 20 seconds.
+  hash, off the main thread), and tunes each phone's share difficulty from the shares that actually arrive, so it
+  sends one about every 20 seconds. The speed a phone claims is ignored.
+- Each share counts once, even if sent again or through another copy of the same work, and only on work from the
+  last few blocks. Fake shares get the sender banned.
 - Your PC's own miners count by the speed they report. Miners paying a different address don't count.
-- Every pool block is split by everyone's work in the 10 minutes before it. A split only counts after 12
-  confirmations, so a block lost in a fork pays nobody.
+- Every pool block is split by everyone's work in the 10 minutes before it, between the 50 biggest contributors.
+  A split only counts after 360 confirmations (half an hour), so a block lost in a fork pays nobody.
 - A phone is paid in an ordinary payment from your mining address once it's owed 0.05 GROAT (minus a 0.0001 fee),
   one payout at a time. A payout that drops out of the network is paid again; one that turns up late isn't paid twice.
 - Your own part stays at your mining address. The pool's records are in `Groat Data/pool.json`, saved safely
@@ -243,11 +275,14 @@ The **Shop** tab turns the dashboard into a till for your main address (a PC, or
 
 - **Take a payment:** type the amount and what it's for, then show the QR code. The customer scans it with the
   pocket wallet, which fills in everything. The till says *paying…* within a second or two and turns green with
-  **✓ Paid** when the payment is in a block (about 5 seconds). Each request carries a short reference (like `#K7Q2`)
-  in its note; a payment typed in by hand is matched by its exact amount instead.
+  **✓ Paid** once the payment is safely in the chain: up to 1 GROAT as soon as it's in a block (about 5 seconds,
+  like cash); up to 10 GROAT after 6 blocks (about 30 seconds); more than that after 30 blocks (about 2½ minutes),
+  so a payer can't take a big payment back by mining a competing branch. Meanwhile it counts the blocks.
+  Each request carries a short reference (like `#K7Q2`) in its note; a payment typed in by hand is matched by
+  its exact amount instead.
 - **Today:** sales in the last 24 hours. Mining rewards and perk notes don't count as sales.
 - **Perks** are stamp cards on the chain, e.g. *5 stamps, 1 GROAT or more each, reward "Free coffee"*. Every
-  payment of at least the minimum gives the customer a stamp, shown as a card in their pocket wallet (and on the pay
+  payment of at least the minimum (never less than 0.01) gives the customer a stamp, shown as a card in their pocket wallet (and on the pay
   screen: *Earns a stamp*). With a full card they tap **Use**; the till shows *Give @name: Free coffee* once it's
   confirmed. A use without enough stamps shows as *Not valid* and doesn't count. Up to 5 perks run at once; ending
   one stops it being used.

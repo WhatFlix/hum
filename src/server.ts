@@ -5,7 +5,7 @@ import { copyDurable, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { ADDRESS_PREFIX, COIN, POW, COIN_NAME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { ADDRESS_PREFIX, COIN, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { blockReward, Chain } from './chain.ts';
 import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
@@ -22,7 +22,7 @@ import { DEFAULT_DATA_DIR, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
 import { Pool } from './pool.ts';
 import { counterSign, inviteSheet } from './kit.ts';
-import { checkOffer, endMemo, isPerkMemo, offerMemo, PerkIndex } from './perks.ts';
+import { checkOffer, confirmationsFor, endMemo, isPerkMemo, offerMemo, PerkIndex } from './perks.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({
@@ -113,8 +113,11 @@ async function pocketLinks() {
   await p2p.v6Ready;
   if (!p2p.enabled) return { enabled: false, url: null, internet: null, home: null, tunnel: false, openToInternet: settings.openToInternet, svg: '' };
   const tunnel = settings.openToInternet ? tunnelUrl() : null;
-  const v6 = settings.openToInternet ? p2p.ipv6Addresses()[0] : undefined;
-  const internet = tunnel ? `${tunnel}/wallet/` : v6 ? `http://${v6}/wallet/` : null;
+  // Through a tunnel (https), phones use the wallet's permanent home, connected to this node: the tunnel's link
+  // changes when the PC restarts, but the home's doesn't, so wallets made there never need restoring.
+  // Without one there is no link for away from home: a wallet page sent across the internet over plain http
+  // could be changed on the way by anyone in between, and that page holds the keys.
+  const internet = tunnel ? `${POCKET_HOME}#node=${encodeURIComponent(tunnel)}` : null;
   const home = p2p.publicAddresses().map((a) => `http://${a}/wallet/`)[0] ?? null;
   const url = internet ?? home;
   return {
@@ -228,6 +231,7 @@ if (settings.openToInternet && p2p.enabled) void mapper.open().then(rememberPerm
 else if (settings.upnpPermanent) void mapper.removeLeftover().then(() => { settings.upnpPermanent = false; saveSettings(); });
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
   process.on(sig, () => {
+    try { pool.flush(); } catch { /* best effort */ }
     const done = () => process.exit(0);
     if (mapper.status.state === 'open') void mapper.close().finally(done);
     else done();
@@ -270,9 +274,9 @@ function blockSummary(b: Block) {
     height: b.height,
     hash: b.hash,
     time: b.header.time,
-    txCount: b.txs.length,
-    miner: b.txs[0].to,
-    reward: b.txs[0].amount,
+    txCount: chain.txCountAt(b.height),
+    miner: chain.coinbaseAt(b.height).to,
+    reward: chain.coinbaseAt(b.height).amount,
     difficulty: difficultyForBits(b.header.bits),
   };
 }
@@ -293,8 +297,8 @@ function addressView(address: string, skipRewards = false) {
   const history = [];
   for (let i = locs.length - 1; i >= 0 && history.length < 100; i--) {
     const loc = locs[i];
-    const tx = chain.blocks[loc.height].txs[loc.index];
     if (skipRewards && loc.index === 0 && loc.height > 0) continue;
+    const tx = chain.txAt(loc.height, loc.index)!;
     history.push(txView(tx, loc));
   }
   const pending = [...chain.mempool.values()]
@@ -305,7 +309,8 @@ function addressView(address: string, skipRewards = false) {
 
 function findBlock(id: string): Block | undefined {
   if (/^\d+$/.test(id)) return chain.blocks[Number(id)];
-  return chain.blocks.find((b) => b.hash === id);
+  const h = chain.heightOf.get(id);
+  return h === undefined ? undefined : chain.blocks[h];
 }
 
 // ---- routes --------------------------------------------------------------------
@@ -496,7 +501,12 @@ const routes: Record<string, Handler> = {
     for (const match of [byRef, byAmount]) {
       for (let h = chain.height; h > 0 && chain.blocks[h].header.time >= since; h--) {
         const tx = chain.blocks[h].txs.find((t) => isSale(t, shop) && match(t));
-        if (tx) return { status: tx.amount >= amount ? 'paid' : 'short', payment: shopView(tx, h) };
+        if (!tx) continue;
+        if (tx.amount < amount) return { status: 'short', payment: shopView(tx, h) };
+        // Bigger payments wait a few blocks, so a payer can't take one back by mining a competing branch.
+        const confirmations = chain.height - h + 1;
+        const needed = confirmationsFor(amount);
+        return { status: confirmations >= needed ? 'paid' : 'confirming', confirmations, needed, payment: shopView(tx, h) };
       }
       const tx = [...chain.mempool.values()].find((t) => isSale(t, shop) && match(t));
       if (tx) return { status: 'arriving', payment: shopView(tx) };

@@ -5,13 +5,13 @@
 // words, and never sent anywhere. Keys are made exactly like the PC wallet's (see src/crypto.ts), so the
 // same 24 words work in both. The node this page came from only sees public data and signed payments.
 
-import { ml_dsa65 } from '/wallet/lib/@noble/post-quantum/ml-dsa.js';
-import { hmac } from '/wallet/lib/@noble/hashes/hmac.js';
-import { sha256 } from '/wallet/lib/@noble/hashes/sha2.js';
-import { scryptAsync } from '/wallet/lib/@noble/hashes/scrypt.js';
-import { gcm } from '/wallet/lib/@noble/ciphers/aes.js';
-import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from '/wallet/lib/@scure/bip39/index.js';
-import { wordlist } from '/wallet/lib/@scure/bip39/wordlists/english.js';
+import { ml_dsa65 } from './lib/@noble/post-quantum/ml-dsa.js';
+import { hmac } from './lib/@noble/hashes/hmac.js';
+import { sha256 } from './lib/@noble/hashes/sha2.js';
+import { scryptAsync } from './lib/@noble/hashes/scrypt.js';
+import { gcm } from './lib/@noble/ciphers/aes.js';
+import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from './lib/@scure/bip39/index.js';
+import { wordlist } from './lib/@scure/bip39/wordlists/english.js';
 
 const STORE = 'groat.pocket.v1';
 const FEE = 10_000; // 0.0001, the same fee the PC dashboard uses
@@ -83,7 +83,9 @@ function parseAmount(s) {
   const u = BigInt(i) * 100_000_000n + BigInt((f + '00000000').slice(0, 8));
   return u > 0n && u <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(u) : null;
 }
-const short = (a) => (a.length > 20 ? `${a.slice(0, info?.addressPrefix.length + 6)}…${a.slice(-4)}` : a);
+/** Every address starts with this. Fixed here, not taken from the node, so a node can't change what an address looks like. */
+const ADDRESS_PREFIX = 'groat';
+const short = (a) => (a.length > 20 ? `${a.slice(0, ADDRESS_PREFIX.length + 6)}…${a.slice(-4)}` : a);
 const tk = () => info?.ticker ?? 'GROAT';
 
 function ago(t) {
@@ -120,10 +122,10 @@ function keyFromEntropy(entropy, index = 0) {
 }
 function addressOf(spki) {
   const hash = sha256(spki);
-  return info.addressPrefix + toHex(hash) + toHex(sha256(hash).subarray(0, 4));
+  return ADDRESS_PREFIX + toHex(hash) + toHex(sha256(hash).subarray(0, 4));
 }
 function isAddress(a) {
-  const p = info.addressPrefix;
+  const p = ADDRESS_PREFIX;
   if (typeof a !== 'string' || !new RegExp(`^${p}[0-9a-f]{72}$`).test(a)) return false;
   const raw = hexToBytes(a.slice(p.length));
   return toHex(sha256(raw.subarray(0, 32)).subarray(0, 4)) === toHex(raw.subarray(32));
@@ -159,10 +161,44 @@ async function unlock(pin) {
   }
 }
 
+// ---- which node --------------------------------------------------------------------------------------
+// Served by a node (at /wallet/), the wallet talks to that node. On its permanent home (the hosted copy,
+// marked by <meta name="groat-hosted" content="<chain id>">), it talks to the node you connected it to. The
+// keys live with the page's address, so they stay put when a node's link changes: just reconnect.
+
+const HOME_CHAIN = document.querySelector('meta[name="groat-hosted"]')?.getAttribute('content') || '';
+const HOSTED = !!HOME_CHAIN;
+const NODE_KEY = 'groat.pocket.node';
+let node = HOSTED ? savedNode() : '';
+
+/** A node's origin from a link (its own, or a wallet link with #node=...), or null. Only https, or this device. */
+function nodeFromText(text) {
+  let t = String(text ?? '').trim();
+  const m = /(?:^|[?#&])node=([^&#\s]+)/.exec(t);
+  if (m) { try { t = decodeURIComponent(m[1]); } catch { return null; } }
+  try {
+    const u = new URL(t);
+    const here = /^(localhost|127\.0\.0\.1|\[::1\])$/.test(u.hostname);
+    if (u.username || u.password) return null;
+    if (u.protocol !== 'https:' && !(u.protocol === 'http:' && here)) return null;
+    return u.origin;
+  } catch { return null; }
+}
+function savedNode() {
+  try { return nodeFromText(localStorage.getItem(NODE_KEY) ?? '') ?? ''; } catch { return ''; }
+}
+function setNode(n) {
+  node = n;
+  try { localStorage.setItem(NODE_KEY, n); } catch { /* private browsing: start() says so */ }
+}
+const hostOf = (n) => { try { return new URL(n).host; } catch { return String(n); } };
+/** Where API calls go: this node's own address when served by it, else the connected node. */
+const at = (path) => node + path;
+
 // ---- talking to the node ----------------------------------------------------------------------------
 
 async function get(path) {
-  const r = await fetch(path, { cache: 'no-store' });
+  const r = await fetch(at(path), { cache: 'no-store' });
   const body = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(body.error ?? `the node answered ${r.status}`);
   return body;
@@ -170,7 +206,9 @@ async function get(path) {
 function setOnline(ok) {
   online = ok;
   const b = $('netBanner');
-  b.textContent = ok ? '' : "Can't reach the node right now. Your coins and keys are safe; it will update when it's back.";
+  b.textContent = ok ? '' : HOSTED
+    ? `Can't reach your node (${hostOf(node)}) right now. Your coins and keys are safe. If its link changed, scan its new code: ⚙ → Node → Change node.`
+    : "Can't reach the node right now. Your coins and keys are safe; it will update when it's back.";
   b.classList.toggle('hidden', ok);
 }
 async function refresh() {
@@ -224,6 +262,12 @@ function welcome() {
       h('button', { class: 'btn', type: 'button', onclick: restoreStart }, 'I have 24 words'),
     ),
     location.protocol === 'https:' ? null : h('div', { class: 'warnbox' }, h('b', {}, 'Pocket money only. '), 'This page reaches your node over plain http, so keep larger amounts in the PC wallet.'),
+    HOSTED ? h('div', { class: 'card' },
+      h('p', { class: 'small muted' }, 'Connected to the node:'),
+      h('div', { class: 'addr-box mono' }, hostOf(node)),
+      h('p', { class: 'small muted' }, 'A node shows your balance and passes on the payments you sign. It never sees your keys, but only use a node link from someone you trust.'),
+      h('button', { class: 'btn', type: 'button', onclick: () => connectScreen() }, 'Use a different node'),
+    ) : null,
   );
 }
 
@@ -431,7 +475,7 @@ function stopMining() {
 function spawnWorkers() {
   for (const w of mine.workers) w.terminate();
   mine.workers = Array.from({ length: threadCount() }, () => {
-    const w = new Worker('/wallet/miner-worker.js');
+    const w = new Worker(new URL('miner-worker.js', import.meta.url));
     w.onmessage = (e) => {
       if (e.data.type === 'hashes') { mine.hashes += e.data.n; tune.hashes += e.data.n; }
       if (e.data.type === 'found') submitFound(e.data);
@@ -475,7 +519,7 @@ async function submitFound(m) {
   const reward = mine.job.reward;
   mine.job = null;
   try {
-    const r = await fetch('/wallet/api/found', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: m.id, time: m.time, nonce: m.nonce }) });
+    const r = await fetch(at('/wallet/api/found'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: m.id, time: m.time, nonce: m.nonce }) });
     const body = await r.json().catch(() => ({}));
     if (r.ok) {
       mine.found++;
@@ -489,7 +533,7 @@ async function submitFound(m) {
 // In the pool, a "found" is usually a share (a near miss that proves work); now and then it's a whole block.
 async function submitShare(m) {
   try {
-    const r = await fetch('/wallet/api/found', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: m.id, time: m.time, nonce: m.nonce }) });
+    const r = await fetch(at('/wallet/api/found'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: m.id, time: m.time, nonce: m.nonce }) });
     const body = await r.json().catch(() => ({}));
     if (r.ok && body.share) {
       mine.shares++;
@@ -668,7 +712,9 @@ function parseRequest(text) {
 }
 
 // Scan to pay: a photo of the QR code (works on plain http, where live camera access is blocked).
-function scan() {
+let scanFor = 'pay'; // what the next photo of a QR code is for: a payment, or (permanent home) a node's code
+function scan(purpose = 'pay') {
+  scanFor = purpose;
   const f = $('scanFile');
   f.value = '';
   f.click();
@@ -679,6 +725,15 @@ $('scanFile').addEventListener('change', async (e) => {
   toast('Reading the code…', 8000);
   try {
     const text = await readQr(file);
+    if (scanFor === 'node') {
+      const n = nodeFromText(text);
+      if (!n) return toast(text ? "That code isn't a node's link. On the PC, click 👛 Pocket wallet and scan the code it shows." : 'No QR code found. Try again, closer and in focus.', 5000);
+      toast('Connecting…', 10000);
+      if (!(await tryNode(n))) return toast(`${hostOf(n)} isn't answering right now. Is the PC running it on?`, 5000);
+      $('toast').classList.add('hidden');
+      setNode(n);
+      return start();
+    }
     const req = parseRequest(text);
     if (!req) return toast(text ? "That QR code isn't a Groat payment request." : 'No QR code found. Try again, closer and in focus.', 4000);
     $('toast').classList.add('hidden');
@@ -722,7 +777,7 @@ function send(prefill = {}) {
     if (!units) return (err.textContent = 'Enter an amount, like 2.5');
     let dest = to.value.trim(), name = null;
     if (!dest) return (err.textContent = 'Who are you paying?');
-    if (/^@?[a-z0-9_]{3,15}$/i.test(dest) && !dest.toLowerCase().startsWith(info.addressPrefix)) {
+    if (/^@?[a-z0-9_]{3,15}$/i.test(dest) && !dest.toLowerCase().startsWith(ADDRESS_PREFIX)) {
       try { const r = await get(`/wallet/api/name?n=${encodeURIComponent(dest.replace(/^@/, '').toLowerCase())}`); name = r.name; dest = r.address; }
       catch (e) { return (err.textContent = e.message); }
     } else {
@@ -781,6 +836,8 @@ function confirmPay(p) {
     p.perk ? h('p', { class: 'muted small center' }, `Uses your full card at ${p.name ? '@' + p.name : 'this shop'}. Show the next screen at the counter; the till shows it too.`) : stampNote,
     h('div', { class: 'card' },
       h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'To'), h('span', {}, p.name ? `@${p.name}` : '', p.name ? h('br') : null, h('span', { class: 'mono' }, short(p.to)))),
+      // A name is looked up by the node: show the whole address it gave, so it can be checked against the payee's screen.
+      p.name ? h('div', { class: 'addr-box mono small' }, p.to) : null,
       p.memo && !p.perk ? h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Note'), h('span', {}, p.memo)) : null,
       h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Network fee'), h('span', {}, `${fmt(FEE)} ${tk()}`)),
       h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Total'), h('span', {}, h('b', {}, `${fmt(p.amount + FEE)} ${tk()}`))),
@@ -808,7 +865,7 @@ async function signAndSend(p, pin) {
     const tx = { from: toB64(key.spki), to: p.to, amount: p.amount, fee: FEE, nonce: a.nonce, memo: p.memo };
     const payload = enc.encode(JSON.stringify([info.chainId, tx.from, tx.to, tx.amount, tx.fee, tx.nonce, tx.memo]));
     tx.sig = toB64(ml_dsa65.sign(payload, key.secretKey));
-    const r = await fetch('/p2p/tx', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tx }) });
+    const r = await fetch(at('/p2p/tx'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tx }) });
     const body = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(body.error ?? `the node answered ${r.status}`);
     return toHex(sha256(payload));
@@ -860,15 +917,19 @@ function settings() {
     h('div', { class: 'card' },
       h('h2', {}, 'Where this wallet lives'),
       h('p', { class: 'muted small' }, 'It is saved in this browser, for this address only:'),
-      h('div', { class: 'addr-box mono' }, location.host),
-      h('p', { class: 'muted small' }, "Open the wallet from the same address every time. If your node's address changes, or you clear this browser's data, restore with your 24 words."),
+      h('div', { class: 'addr-box mono' }, location.host + (HOSTED ? location.pathname : '')),
+      h('p', { class: 'muted small' }, HOSTED
+        ? "This is the wallet's permanent home: its address never changes, so your wallet stays here when your node's link does. Only clearing this browser's data loses it; then restore with your 24 words."
+        : "Open the wallet from the same address every time. If your node's address changes, or you clear this browser's data, restore with your 24 words."),
       h('p', { class: 'muted small' }, /iPhone|iPad/.test(navigator.userAgent)
         ? 'On iPhone, tap Share → Add to Home Screen. Safari can clear data of sites you haven\'t opened for a week; the Home Screen app keeps it.'
         : 'Tip: add it to your home screen from the browser menu, so it opens like an app.'),
     ),
     h('div', { class: 'card' },
       h('h2', {}, 'Node'),
+      HOSTED ? h('div', { class: 'addr-box mono' }, hostOf(node)) : null,
       h('p', { class: 'muted small' }, `${info.coin} chain ${info.chainId}, block #${(acct?.height ?? info.height).toLocaleString('en-GB')}. ${online ? 'Connected.' : 'Not reachable right now.'}`),
+      HOSTED ? h('button', { class: 'btn', type: 'button', onclick: () => connectScreen() }, 'Change node') : null,
     ),
     h('button', { class: 'btn danger', type: 'button', onclick: removeWallet }, 'Remove wallet from this phone'),
   );
@@ -930,12 +991,89 @@ function removeWallet() {
 // ---- start ------------------------------------------------------------------------------------------
 
 $('menuBtn').addEventListener('click', () => (screen === 'settings' ? home() : settings()));
+window.addEventListener('hashchange', () => { if (HOSTED && /node=/.test(location.hash)) start(); });
+
+// ---- connecting to a node (permanent home only) ---------------------------------------------------------
+
+/** True if `n` answers as a node of this coin. */
+async function tryNode(n) {
+  try {
+    const r = await fetch(n + '/wallet/api/info', { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+    const body = await r.json();
+    return r.ok && body?.chainId === HOME_CHAIN;
+  } catch { return false; }
+}
+
+function connectScreen(reason = '') {
+  screen = 'connect';
+  $('menuBtn').classList.add('hidden');
+  const link = h('input', { placeholder: 'https://…', inputmode: 'url', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' });
+  const err = h('div', { class: 'err' });
+  const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+    err.textContent = '';
+    const n = nodeFromText(link.value);
+    if (!n) return (err.textContent = "Paste the node's link: it starts with https://");
+    go.disabled = true;
+    go.replaceChildren(h('span', { class: 'spin' }), ' Connecting…');
+    if (await tryNode(n)) { setNode(n); return start(); }
+    go.disabled = false;
+    go.textContent = 'Connect';
+    err.textContent = `That isn't a working ${HOME_CHAIN.split('-')[0]} node right now. Check the link, and that the PC running it is on.`;
+  } }, 'Connect');
+  go.className = 'btn';
+  show(
+    h('h1', {}, 'Connect to a node'),
+    reason ? h('div', { class: 'warnbox' }, reason) : null,
+    h('p', { class: 'muted' }, "This page is your wallet's permanent home. Your keys are saved here on this phone and stay put, whatever happens to the node."),
+    h('p', { class: 'muted' }, 'On the PC running Groat, click 👛 Pocket wallet, then take a picture of its code here:'),
+    h('button', { class: 'btn primary', type: 'button', onclick: () => scan('node') }, "📷 Scan the node's code"),
+    h('p', { class: 'muted small' }, 'Or paste the node link:'),
+    h('label', {}, 'Node link', link),
+    err,
+    go,
+    node && loadStore() && info ? h('button', { class: 'btn', type: 'button', onclick: home }, `Back to ${hostOf(node)}`) : null,
+  );
+}
+
+function confirmNode(n) {
+  screen = 'confirmnode';
+  $('menuBtn').classList.add('hidden');
+  show(
+    h('h1', {}, 'Switch node?'),
+    h('p', {}, 'This link connects your wallet to another node:'),
+    h('div', { class: 'addr-box mono' }, hostOf(n)),
+    h('p', { class: 'muted small' }, `Now: ${hostOf(node)}. Your keys stay on this phone either way: a node only shows balances and passes on payments you sign. Only switch to a node you trust.`),
+    h('button', { class: 'btn primary', type: 'button', onclick: () => { setNode(n); start(); } }, 'Switch'),
+    h('button', { class: 'btn', type: 'button', onclick: () => start() }, `Keep ${hostOf(node)}`),
+  );
+}
 
 async function start() {
+  if (HOSTED) {
+    const linked = nodeFromText(location.hash.slice(1));
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+    if (linked && linked !== node) {
+      if (!node || !loadStore()) setNode(linked);
+      else return confirmNode(linked);
+    }
+    if (!node) return connectScreen();
+  }
   try {
     info = await get('/wallet/api/info');
   } catch {
+    if (HOSTED) return connectScreen(`Can't reach your node (${hostOf(node)}). If its link changed, scan its new code on the PC, or paste the new link.`);
     $('loading').textContent = "Can't reach the node. Check that it's running and open to the internet, then reload.";
+    return;
+  }
+  if (HOSTED && info?.chainId !== HOME_CHAIN) {
+    const other = String(info?.chainId ?? 'unknown');
+    info = null;
+    return connectScreen(`${hostOf(node)} runs a different coin (${other}). Connect to a ${HOME_CHAIN} node.`);
+  }
+  if (info?.addressPrefix !== ADDRESS_PREFIX) {
+    info = null;
+    if (HOSTED) return connectScreen(`${hostOf(node)} doesn't use ${ADDRESS_PREFIX} addresses, so it isn't a node this wallet can use.`);
+    $('loading').textContent = "This node doesn't use groat addresses, so this wallet can't use it.";
     return;
   }
   $('coinName').textContent = info.coin;

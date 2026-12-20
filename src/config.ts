@@ -27,7 +27,12 @@ export const INITIAL_REWARD = COIN / 2;
 export const HALVING_INTERVAL = 21_000_000;
 
 /** Post-quantum payments are ~7 KB each, so blocks hold fewer of them (~3.6 MB max, ~100 payments/s). */
-export const MAX_TXS_PER_BLOCK = 500;
+/**
+ * Payments per block, reward included (a block rule). A payment is about 7 KB, so a full block is about 450 KB:
+ * 64 every 5 seconds is about 13 payments a second, plenty for a town, while a chain stuffed with junk grows
+ * at most about 320 MB an hour. (Up to 1.0 it was 500; no block before then had more than 2.)
+ */
+export const MAX_TXS_PER_BLOCK = 64;
 export const MAX_MEMPOOL = 10_000;
 /** Mempool policy (not a block rule): the smallest fee a node relays, and how many unconfirmed payments one sender may have. */
 export const MIN_RELAY_FEE = 1_000; // 0.00001 GROAT
@@ -40,6 +45,24 @@ export const RETARGET_FIX_HEIGHT = 0;
 export const MAX_MEMO_LENGTH = 80;
 /** Blocks may not be timestamped more than this far in the future (seconds). Short, because blocks are fast. */
 export const MAX_FUTURE_DRIFT = 2 * 60;
+
+/**
+ * Checkpoints: block hashes every node on this release knows by heart (height, hash). A chain that disagrees at
+ * one of these heights is refused outright, however much work it claims, so nobody can hand a new node a made-up
+ * history or rewrite old history with a stronger machine. Each release can add newer ones; never change old ones.
+ */
+export const CHECKPOINTS: ReadonlyArray<readonly [number, string]> = [
+  [1000, '721115e45851192027b0c934d67484ce54d2aca6a1a0d526b0c59210cd41e216'],
+  [2000, '18630ca50c18839c929006aae4ce3dce8eb3cdbaaf70df888f3a9a95d25fd534'],
+  [3000, '50deabca57470d5f2eb7322aa2dd0656c52e63aedbd9df85955d43eba962c34b'],
+  [4000, '0b01cfbd0543cee26d32603ae4cc65daca431f6a1aa5e4277ad98b32c0c47c20'],
+  [5000, 'b6c78bbd657682dddca3262af45ce4fb5051e84750ebdcd4e11b08e866ca2279'],
+];
+/**
+ * Node policy, not a chain rule: never undo more than this many of our own blocks to follow another branch
+ * (one day at 5 s). Splits shorter than a day heal by themselves; older history can't be rewritten.
+ */
+export const MAX_REORG_DEPTH = 17_280;
 
 /** Easiest allowed target: about 256 guesses per block (difficulty 1). */
 export const MAX_TARGET = (1n << 248n) - 1n;
@@ -57,6 +80,12 @@ export const BLOCK_VERSION = 2;
 /** Used only when genesis.json is missing (a brand-new coin with nothing carried over). */
 export const GENESIS_TIME = Math.floor(Date.UTC(2026, 11, 20) / 1000);
 export const GENESIS_MESSAGE = 'Groat genesis 20 Dec 2026 - money made common: nothing pre-mined, nothing pre-sold';
+
+/**
+ * The phone wallet's permanent home: a static copy of public/pocket (npm run pocket-site), so wallets made there
+ * keep their keys whatever happens to a node's link. Phones connect it to a node with #node=<https link>.
+ */
+export const POCKET_HOME = 'https://whatflix.github.io/hum/';
 
 export const DEFAULT_PORT = 7777;
 /** Port other nodes connect to. Unlike the wallet port, it listens on your network. */

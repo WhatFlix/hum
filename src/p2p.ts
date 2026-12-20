@@ -29,9 +29,9 @@ import { existsSync } from 'node:fs';
 import { readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
-import { CHAIN_ID, MAX_PEERS, MAX_TARGET, MAX_TXS_PER_BLOCK } from './config.ts';
-import { Chain } from './chain.ts';
-import { bitsToTarget, meetsTarget, powHashAsync, workForBits, type Block } from './block.ts';
+import { CHAIN_ID, MAX_FUTURE_DRIFT, MAX_PEERS, MAX_TARGET, MAX_TXS_PER_BLOCK } from './config.ts';
+import { Chain, retargetBits } from './chain.ts';
+import { bitsToTarget, meetsTarget, powHashAsync, workForBits, type Block, type BlockHeader } from './block.ts';
 import { normalizeTx, txId, type Tx } from './tx.ts';
 import { BanList, callerIp, cleanIp, dialable, isLoopback, isPrivateIp, isPublicIp, RateLimiter, senderKey, splitHostPort, subnetKey } from './netguard.ts';
 
@@ -53,24 +53,29 @@ interface Options {
   dataDir: string;
   seeds: string[];
   /** Extra public pages on this port (the pocket wallet, see pocket.ts). Returns true if it answered. */
-  pages?: { handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean };
+  pages?: { handle(req: IncomingMessage, res: ServerResponse, url: URL, ctx: { punish(points: number, reason: string): void }): boolean };
 }
 
 const PEER_RE = /^(?:[a-zA-Z0-9.-]+|\[[0-9a-fA-F:]+\]):\d{1,5}$/;
 const SYNC_BATCH = 500;
+/** Headers per request when weighing a competing branch before downloading it (about 250 bytes each). */
+const HEADER_BATCH = 2_000;
 const MAX_SYNC_BLOCKS = 5_000; // per sync round when simply catching up; the next tick carries on
 /** A competing branch is downloaded until it outweighs ours, up to these limits (so a long split still heals). */
 const MAX_BRANCH_BLOCKS = 100_000;
 const MAX_SYNC_BYTES = 256_000_000;
 const PER_SUBNET = 2;
 const SYNC_DEADLINE = 5 * 60_000; // a sync round that takes longer than this is abandoned
+/** checkBatch's answer for a block dated ahead of our clock: not proof of a bad peer, just try again later. */
+const LATER = 'dated ahead of our clock';
 const PER_IP_CONNECTIONS = 8;
 /** Request body caps by route: a block can be ~3.6 MB, everything else is small. */
-const BODY_LIMIT: Record<string, number> = { '/p2p/block': 4_500_000, '/p2p/tx': 32_000, '/p2p/locate': 16_000 };
+// A full block (64 payments of about 7.5 KB) is about 0.5 MB: twice that is plenty.
+const BODY_LIMIT: Record<string, number> = { '/p2p/block': 1_000_000, '/p2p/tx': 32_000, '/p2p/locate': 16_000 };
 const REPLY_LIMIT = { blocks: 8_000_000, other: 1_000_000 };
 /** Rate-limit cost of each route (bucket: 30/s, burst 120). Sending blocks is the expensive one. */
 const COST: Record<string, number> = {
-  '/p2p/blocks': 20, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30,
+  '/p2p/blocks': 20, '/p2p/headers': 5, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30,
   // phone mining: a found block costs the node a proof-of-work check; work is fetched every few seconds
   '/wallet/api/found': 10, '/wallet/api/work': 2,
 };
@@ -94,6 +99,10 @@ export class P2P {
   private readonly selfAddresses = new Set<string>();
   private server?: Server;
   private syncing = false;
+  /** When a block from each peer last made us sync (a flood of such blocks mustn't keep restarting it). */
+  private readonly syncTriggered = new Map<string, number>();
+  /** Peers whose branch we refused (too deep to follow), by the tip we refused, so it's logged once, not every round. */
+  private refusedBranch = new Map<string, string>();
   private ticks = 0;
   /** "Open to the internet" switch: when off, connections from outside your home network are refused. */
   allowInternet = false;
@@ -273,7 +282,7 @@ export class P2P {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: 'error',
-      signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : 5_000),
+      signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : path.startsWith('/p2p/headers') ? 15_000 : 5_000),
     });
     // Never trust a peer to send a sensible amount of data.
     const json: any = await readCapped(res, path.startsWith('/p2p/blocks') ? REPLY_LIMIT.blocks : REPLY_LIMIT.other);
@@ -405,6 +414,46 @@ export class P2P {
   }
 
   /**
+   * Fetches the headers of a peer's branch after block `fork` and adds up their work, checking each one's link and
+   * exact difficulty. 'heavier' as soon as it outweighs our chain; 'unknown' if the peer is too old to send headers.
+   */
+  private async weighBranch(p: PeerState, fork: number, peerHeight: number): Promise<'heavier' | 'lighter' | 'later' | 'unknown' | { invalid: string }> {
+    const headers: BlockHeader[] = [];
+    const headerAt = (h: number) => (h <= fork ? this.chain.blocks[h].header : headers[h - fork - 1]);
+    let prevHash = this.chain.blocks[fork].hash;
+    let work = this.chain.work[fork];
+    const ours = this.chain.totalWork;
+    const deadline = Date.now() + SYNC_DEADLINE;
+    while (fork + headers.length < peerHeight && headers.length < MAX_BRANCH_BLOCKS && Date.now() < deadline) {
+      const from = fork + 1 + headers.length;
+      let raw: any;
+      try {
+        raw = await this.request(p.address, `/p2p/headers?from=${from}&limit=${HEADER_BATCH}`);
+      } catch (e: any) {
+        if (headers.length === 0 && e?.message === 'not found') return 'unknown';
+        throw e;
+      }
+      if (!Array.isArray(raw) || raw.length === 0) break;
+      const limit = Math.floor(Date.now() / 1000) + MAX_FUTURE_DRIFT;
+      for (const r of raw.slice(0, HEADER_BATCH)) {
+        const hash = Chain.hashOf({ header: r });
+        const height = fork + 1 + headers.length;
+        if (!hash) return { invalid: 'sent a malformed header' };
+        if (r.prevHash !== prevHash) return { invalid: 'sent headers that do not link up' };
+        const { version, merkleRoot, time, bits, nonce } = r;
+        const header: BlockHeader = { version, prevHash, merkleRoot, time, bits, nonce };
+        if (bits !== retargetBits(height, headerAt)) return { invalid: `sent a header with the wrong difficulty (block ${height})` };
+        if (time > limit) return work > ours ? 'heavier' : 'later';
+        headers.push(header);
+        work += workForBits(bits);
+        if (work > ours) return 'heavier';
+        prevHash = hash;
+      }
+    }
+    return 'lighter';
+  }
+
+  /**
    * Download the peer's branch from where our chains split and switch to it if it has more work.
    * Each batch is checked (links + proof of work, in parallel) before the next is requested.
    */
@@ -416,9 +465,43 @@ export class P2P {
       if (BigInt(st.work) <= this.chain.totalWork) return;
       const { height: fork } = await this.request(p.address, '/p2p/locate', { locator: this.chain.locator() });
       if (!Number.isSafeInteger(fork) || fork < 0 || fork > this.chain.height) throw new Error('bad locate reply');
+      // Don't download a branch we could never switch to.
+      const refusal = this.chain.reorgRefusal(fork);
+      if (refusal) {
+        if (refusal.invalid) this.punishPeer(p, 100, refusal.error);
+        else {
+          if (this.refusedBranch.get(p.address) !== st.tipHash) this.log(`${p.address}: ${refusal.error}`);
+          if (this.refusedBranch.size > 200) this.refusedBranch.clear();
+          this.refusedBranch.set(p.address, st.tipHash);
+          this.markFailure(p);
+        }
+        return;
+      }
+      // A branch that would undo our blocks is weighed from its headers first: cheap to fetch, and every header's
+      // difficulty is checked exactly against the rules, so a lighter branch is turned away before we download
+      // its blocks or spend a moment checking their proof of work.
+      if (fork < this.chain.height) {
+        const weighed = await this.weighBranch(p, fork, st.height);
+        if (weighed === 'lighter') {
+          this.punishPeer(p, 20, 'claimed more work than its branch has');
+          return;
+        }
+        if (weighed === 'later') {
+          this.markFailure(p); // dated ahead of our clock: try again shortly, no blame
+          return;
+        }
+        if (typeof weighed === 'object') {
+          this.punishPeer(p, 100, weighed.invalid);
+          return;
+        }
+        // 'heavier', or 'unknown' (an older node without headers): download the blocks.
+      }
       const blocks: any[] = [];
       let prevHash = this.chain.blocks[fork].hash;
       const deadline = Date.now() + SYNC_DEADLINE;
+      // Each block's difficulty must be exactly what the rules give, from the blocks before it on its own branch.
+      const headerAt = (h: number) => (h <= fork ? this.chain.blocks[h].header : blocks[h - fork - 1].header);
+      let later = false;
       let branchWork = this.chain.work[fork];
       let bytes = 0;
       let from = fork + 1;
@@ -435,8 +518,21 @@ export class P2P {
         }
         const raw = await this.request(p.address, `/p2p/blocks?from=${from}&limit=${SYNC_BATCH}`);
         if (!Array.isArray(raw) || raw.length === 0) break;
-        const checked = await checkBatch(raw.slice(0, SYNC_BATCH), prevHash);
+        const firstHeight = fork + 1 + blocks.length;
+        const checked = await checkBatch(raw.slice(0, SYNC_BATCH), prevHash, (headers) => {
+          const at = (h: number) => (h < firstHeight ? headerAt(h) : headers[h - firstHeight]);
+          const limit = Math.floor(Date.now() / 1000) + MAX_FUTURE_DRIFT;
+          for (const [i, hd] of headers.entries()) {
+            if (hd.bits !== retargetBits(firstHeight + i, at)) return `wrong difficulty at block ${firstHeight + i}`;
+            if (hd.time > limit) return LATER;
+          }
+          return null;
+        });
         if ('problem' in checked) {
+          if (checked.problem === LATER) {
+            later = true;
+            break;
+          }
           this.punishPeer(p, 100, `sent an invalid block while syncing (${checked.problem})`);
           return;
         }
@@ -448,8 +544,13 @@ export class P2P {
         prevHash = Chain.hashOf(blocks.at(-1))!;
         from += checked.blocks.length;
       }
+      if (later && !heavier()) {
+        this.markFailure(p); // its newest blocks are dated ahead of our clock: try again shortly, no blame
+        return;
+      }
       if (blocks.length === 0) {
-        this.punishPeer(p, 20, 'claimed a longer chain but sent no blocks');
+        if (later) this.markFailure(p);
+        else this.punishPeer(p, 20, 'claimed a longer chain but sent no blocks');
         return;
       }
       const before = this.chain.height;
@@ -457,6 +558,7 @@ export class P2P {
         if (from > st.height) this.punishPeer(p, 20, 'claimed more work than it delivered');
         else {
           this.log(`${p.address} has a competing branch too long to compare in one go (${blocks.length} blocks); not switching`);
+          this.punishPeer(p, 20, 'sent a long branch that never outweighed ours');
           this.markFailure(p);
         }
         return;
@@ -475,6 +577,9 @@ export class P2P {
       this.broadcastBlock(this.chain.tip, p.address);
       for (const tx of r.restored ?? []) this.broadcastTx(tx);
     } catch {
+      // It said it had more work, then didn't answer in time (or sent nonsense). Honest nodes rarely do this;
+      // one that keeps doing it is holding up syncing from everyone else, and is soon banned.
+      this.punishPeer(p, 10, 'stalled while we synced from it');
       this.markFailure(p);
     } finally {
       this.syncing = false;
@@ -496,7 +601,19 @@ export class P2P {
       this.bans.punish(ip, 1, 'too many requests');
       return reply(res, 429, { error: 'slow down' }, true);
     }
-    if (this.opts.pages?.handle(req, res, url)) return;
+    // The phone wallet's permanent home is a web page on another address: let browsers read the public wallet API
+    // and hand over signed payments. Nothing on this port uses cookies or logins, so any page may ask.
+    if (url.pathname === '/p2p/tx' || url.pathname.startsWith('/wallet/api/')) {
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST',
+          'access-control-allow-headers': 'content-type', 'access-control-max-age': '600',
+        });
+        return void res.end();
+      }
+      res.setHeader('access-control-allow-origin', '*');
+    }
+    if (this.opts.pages?.handle(req, res, url, { punish: (points, reason) => { this.bans.punish(ip, points, reason); } })) return;
     if (req.headers['x-groat-node'] === this.nodeId) return reply(res, 409, { error: 'self' });
     // Old nodes don't send x-groat-chain; anything else must match.
     const chainHeader = req.headers['x-groat-chain'];
@@ -552,8 +669,16 @@ export class P2P {
         let bytes = 0;
         for (let h = from; h < chain.blocks.length && out.length < limit && bytes < 4_000_000; h++) {
           out.push(chain.blocks[h]);
-          bytes += 300 + chain.blocks[h].txs.length * 7_200;
+          bytes += 300 + chain.txCountAt(h) * 7_200;
         }
+        return reply(res, 200, out);
+      }
+      case 'GET /p2p/headers': {
+        // Lets a node weigh our branch before downloading it (see syncFrom).
+        const from = Math.max(1, Number(url.searchParams.get('from')) || 1);
+        const limit = Math.min(HEADER_BATCH, Math.max(1, Number(url.searchParams.get('limit')) || HEADER_BATCH));
+        const out: BlockHeader[] = [];
+        for (let h = from; h <= chain.height && out.length < limit; h++) out.push(chain.blocks[h].header);
         return reply(res, 200, out);
       }
       case 'POST /p2p/block': {
@@ -579,10 +704,19 @@ export class P2P {
           this.broadcastBlock(chain.tip, sender);
           return reply(res, 200, { status: 'accepted' });
         }
-        // Doesn't build on our tip: we're behind or on a fork. Pull the peer's chain.
+        // Doesn't build on our tip: we're behind or on a fork. Pull the peer's chain, but only for a block with
+        // real proof of work (checked off the main thread), and not more than once per peer every 30 seconds.
+        if (!meetsTarget((await powHashAsync(block.header)).toString('hex'), block.header.bits)) {
+          this.bans.punish(ip, 50, 'block without valid proof of work');
+          return reply(res, 400, { error: 'block does not meet its target' });
+        }
         this.remember(hash);
         const p = sender ? this.peers.get(sender) : undefined;
-        if (p) void this.syncFrom(p);
+        if (p && Date.now() - (this.syncTriggered.get(p.address) ?? 0) > 30_000) {
+          this.syncTriggered.set(p.address, Date.now());
+          if (this.syncTriggered.size > 500) this.syncTriggered.delete(this.syncTriggered.keys().next().value!);
+          void this.syncFrom(p);
+        }
         return reply(res, 200, { status: 'syncing' });
       }
       case 'POST /p2p/tx': {
@@ -617,10 +751,8 @@ export class P2P {
     const address = ip.includes(':') ? `[${ip}]:${port}` : `${ip}:${port}`;
     const known = this.peers.get(address);
     if (known) {
-      // It's reachable again: drop any retry backoff so the next tick refreshes its height.
+      // Heard from it. Its back-off stays: otherwise a peer that stalls our syncing could reset it with any request.
       known.lastSeen = Date.now();
-      known.failures = 0;
-      known.nextTry = 0;
       return address;
     }
     return this.addPeer(address, { source: 'network', sourceIp: ip, inbound: true }) ?? undefined;
@@ -633,7 +765,9 @@ export class P2P {
  * work. Returns copies holding only the fields a block has (so a peer can't pad blocks with junk that fills
  * our memory while the rest downloads), and roughly how many bytes they hold.
  */
-export async function checkBatch(batch: any[], prevHash: string): Promise<{ blocks: Block[]; bytes: number } | { problem: string }> {
+export async function checkBatch(
+  batch: any[], prevHash: string, checkHeaders?: (headers: BlockHeader[]) => string | null,
+): Promise<{ blocks: Block[]; bytes: number } | { problem: string }> {
   const blocks: Block[] = [];
   let bytes = 0;
   for (const raw of batch) {
@@ -649,6 +783,9 @@ export async function checkBatch(batch: any[], prevHash: string): Promise<{ bloc
     blocks.push({ height: 0, hash, header: { version, prevHash, merkleRoot, time, bits, nonce }, txs });
     prevHash = hash;
   }
+  // Cheap checks first (difficulty, clock): a bad batch is turned away before any proof of work is computed.
+  const problem = checkHeaders?.(blocks.map((b) => b.header));
+  if (problem) return { problem };
   const pow = await Promise.all(blocks.map((b) => powHashAsync(b.header)));
   for (const [i, h] of pow.entries()) if (!meetsTarget(h.toString('hex'), blocks[i].header.bits)) return { problem: 'proof of work does not meet the target' };
   return { blocks, bytes };

@@ -3,7 +3,7 @@ import { appendDurable } from './safefile.ts';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BLOCK_VERSION,
+import { BLOCK_VERSION, CHECKPOINTS, MAX_REORG_DEPTH,
   CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, TICKER, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
   MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME,
 } from './config.ts';
@@ -100,6 +100,37 @@ interface MinerReport {
   updated: number;
 }
 
+/** How long a mining template can be worked on. */
+const TEMPLATE_TTL_MS = 10 * 60_000;
+/**
+ * Blocks more than this far behind the tip keep only their header and mining reward in memory: their payments
+ * stay on disk and are read back when something asks for them. A chain stuffed with payments can then fill the
+ * disk slowly, but can't run every node out of memory. (About an hour of blocks.)
+ */
+export const KEEP_BODIES = 720;
+const SHED = Symbol('payments on disk');
+interface Shed { coinbase: Tx; count: number }
+
+/**
+ * The difficulty block `height` must carry, from the headers before it (`headerAt`). A block rule: also used to check a
+ * peer's branch header by header before downloading it.
+ */
+export function retargetBits(height: number, headerAt: (h: number) => { time: number; bits: number }): number {
+  const prev = headerAt(height - 1);
+  if (height % RETARGET_INTERVAL !== 0 || height < 2 * RETARGET_INTERVAL) return prev.bits;
+  // Time the last RETARGET_INTERVAL blocks took (skips genesis, whose timestamp is arbitrary).
+  // From RETARGET_FIX_HEIGHT on, the window starts one block earlier so the gap between windows is
+  // measured too and timestamps can't be gamed to keep lowering difficulty.
+  const span = height >= RETARGET_FIX_HEIGHT ? RETARGET_INTERVAL : RETARGET_INTERVAL - 1;
+  const first = headerAt(height - 1 - span);
+  const expected = span * TARGET_BLOCK_TIME;
+  let actual = prev.time - first.time;
+  actual = Math.max(Math.floor(expected / MAX_ADJUST), Math.min(expected * MAX_ADJUST, actual));
+  let target = (bitsToTarget(prev.bits) * BigInt(actual)) / BigInt(expected);
+  if (target > MAX_TARGET) target = MAX_TARGET;
+  return targetToBits(target);
+}
+
 export class Chain {
   readonly blocks: Block[] = [];
   readonly accounts = new Map<string, Account>();
@@ -125,8 +156,18 @@ export class Chain {
   private readonly verified = new WeakSet<Tx>();
   /** Byte offset in blocks.jsonl just after block h's line (genesis isn't in the file, so [0] = 0). */
   private readonly fileEnd: number[] = [];
+  /** Old blocks' payments recently read back from disk (by block hash). */
+  private readonly bodyCache = new Map<string, Tx[]>();
+  /** Known-good block hashes by height (see CHECKPOINTS), and how far back we'll undo our own blocks. */
+  private readonly checkpoints: Map<number, string>;
+  readonly maxReorgDepth: number;
+  private readonly keepBodies: number;
 
-  constructor(dataDir: string) {
+  /** `opts` is for tests: other checkpoints or rewrite limit than the real ones. */
+  constructor(dataDir: string, opts: { checkpoints?: ReadonlyArray<readonly [number, string]>; maxReorgDepth?: number; keepBodies?: number } = {}) {
+    this.checkpoints = new Map(opts.checkpoints ?? CHECKPOINTS);
+    this.maxReorgDepth = opts.maxReorgDepth ?? MAX_REORG_DEPTH;
+    this.keepBodies = opts.keepBodies ?? KEEP_BODIES;
     mkdirSync(dataDir, { recursive: true });
     this.blocksFile = join(dataDir, 'blocks.jsonl');
     const genesis = makeGenesis(loadGenesisSpec());
@@ -213,19 +254,7 @@ export class Chain {
 
   /** The bits a block at `height` must carry. */
   expectedBits(height: number): number {
-    const prev = this.blocks[height - 1];
-    if (height % RETARGET_INTERVAL !== 0 || height < 2 * RETARGET_INTERVAL) return prev.header.bits;
-    // Time the last RETARGET_INTERVAL blocks took (skips genesis, whose timestamp is arbitrary).
-    // From RETARGET_FIX_HEIGHT on, the window starts one block earlier so the gap between windows is
-    // measured too and timestamps can't be gamed to keep lowering difficulty.
-    const span = height >= RETARGET_FIX_HEIGHT ? RETARGET_INTERVAL : RETARGET_INTERVAL - 1;
-    const first = this.blocks[height - 1 - span];
-    const expected = span * TARGET_BLOCK_TIME;
-    let actual = prev.header.time - first.header.time;
-    actual = Math.max(Math.floor(expected / MAX_ADJUST), Math.min(expected * MAX_ADJUST, actual));
-    let target = (bitsToTarget(prev.header.bits) * BigInt(actual)) / BigInt(expected);
-    if (target > MAX_TARGET) target = MAX_TARGET;
-    return targetToBits(target);
+    return retargetBits(height, (h) => this.blocks[h].header);
   }
 
   /** Median timestamp of the last 11 blocks; a new block must be later than this. */
@@ -275,6 +304,8 @@ export class Chain {
     if (header.prevHash !== this.tip.hash) return 'block does not build on the current tip (stale)';
     if (header.bits !== this.expectedBits(height)) return 'wrong difficulty';
     const hash = hashHeader(header);
+    const checkpoint = this.checkpoints.get(height);
+    if (checkpoint !== undefined && checkpoint !== hash) return `block ${height} does not match the checkpoint`;
     if (opts.checkPow !== false && !meetsTarget(powHash(header), header.bits)) return 'proof of work does not meet the target';
     if (header.time <= this.medianTimePast()) return 'timestamp too early';
     if (opts.checkClock && header.time > now() + MAX_FUTURE_DRIFT) return FUTURE_BLOCK;
@@ -334,7 +365,69 @@ export class Chain {
     } else {
       this.fileEnd.push(this.fileEnd.at(-1) ?? 0); // load() fills in the real offset
     }
+    this.shed(block.height - this.keepBodies);
     this.pruneMempool();
+  }
+
+  // ---- old blocks' payments live on disk ---------------------------------------
+
+  /** Block h's mining reward, without reading an old block back from disk. */
+  coinbaseAt(h: number): Tx {
+    const b = this.blocks[h];
+    return (b as any)[SHED]?.coinbase ?? b.txs[0];
+  }
+
+  /** How many transactions block h has (its reward included), without reading it back from disk. */
+  txCountAt(h: number): number {
+    const b = this.blocks[h];
+    return (b as any)[SHED]?.count ?? b.txs.length;
+  }
+
+  /** Transaction `index` of block `h`. */
+  txAt(h: number, index: number): Tx | undefined {
+    if (!this.blocks[h]) return undefined;
+    return index === 0 ? this.coinbaseAt(h) : this.blocks[h].txs[index];
+  }
+
+  /** Lets go of block h's payments (they're on disk); `block.txs` then reads them back when asked. */
+  private shed(h: number) {
+    const b = this.blocks[h];
+    if (!b || h < 1 || SHED in b) return;
+    const txs = Object.getOwnPropertyDescriptor(b, 'txs')?.value as Tx[] | undefined;
+    if (!txs || txs.length <= 1) return; // a reward on its own costs next to nothing
+    const start = this.fileEnd[h - 1];
+    const end = this.fileEnd[h];
+    if (!(end > start)) return;
+    const hash = b.hash;
+    Object.defineProperty(b, SHED, { value: { coinbase: txs[0], count: txs.length } satisfies Shed, configurable: true });
+    Object.defineProperty(b, 'txs', { enumerable: true, configurable: true, get: () => this.readBody(start, end, hash) });
+  }
+
+  /** Brings a block's payments back into memory: done before a fork cuts its place out of the file. */
+  private unshed(b: Block) {
+    if (!(SHED in b)) return;
+    const txs = b.txs;
+    Object.defineProperty(b, 'txs', { value: txs, enumerable: true, configurable: true, writable: true });
+    delete (b as any)[SHED];
+  }
+
+  private readBody(start: number, end: number, hash: string): Tx[] {
+    const hit = this.bodyCache.get(hash);
+    if (hit) {
+      this.bodyCache.delete(hash);
+      this.bodyCache.set(hash, hit);
+      return hit;
+    }
+    const buf = Buffer.alloc(end - start);
+    const fd = openSync(this.blocksFile, 'r');
+    try { readSync(fd, buf, 0, buf.length, start); } finally { closeSync(fd); }
+    let b: any = null;
+    try { b = JSON.parse(buf.toString('utf8')); } catch { /* checked below */ }
+    // The block must be exactly where it was saved; anything else is refused rather than shown as this block.
+    if (!b || b.hash !== hash || !Array.isArray(b.txs)) throw new Error(`block ${hash.slice(0, 16)} could not be read back from the chain file`);
+    this.bodyCache.set(hash, b.txs);
+    if (this.bodyCache.size > 64) this.bodyCache.delete(this.bodyCache.keys().next().value!);
+    return b.txs;
   }
 
   // ---- forks ------------------------------------------------------------------
@@ -343,10 +436,31 @@ export class Chain {
     return this.work[this.height];
   }
 
+  /** Highest checkpoint our chain has passed (0 = none yet). Our blocks up to it are the known-good ones. */
+  get lastCheckpoint(): number {
+    let best = 0;
+    for (const h of this.checkpoints.keys()) if (h <= this.height && h > best) best = h;
+    return best;
+  }
+
+  /**
+   * Why we won't switch to a branch that splits from our chain after block `fork`, or null if we might.
+   * `invalid`: the branch breaks a checkpoint, so whoever sent it is on a bad chain.
+   */
+  reorgRefusal(fork: number): { error: string; invalid: boolean } | null {
+    if (fork >= this.height) return null; // only adds blocks: nothing of ours is undone
+    if (fork < this.lastCheckpoint) return { error: `branch rewrites history before checkpoint ${this.lastCheckpoint}`, invalid: true };
+    if (this.height - fork > this.maxReorgDepth) {
+      return { error: `branch would undo ${this.height - fork} of our blocks (the limit is ${this.maxReorgDepth}, about a day); not switching`, invalid: false };
+    }
+    return null;
+  }
+
   /** Removes the tip block and restores the accounts it changed. */
   private disconnectTip(): Block {
     if (this.height === 0) throw new Error('cannot disconnect genesis');
     const block = this.blocks.pop()!;
+    this.unshed(block);
     const undo = this.undo.pop()!;
     this.work.pop();
     this.fileEnd.pop();
@@ -378,6 +492,8 @@ export class Chain {
     if (!Array.isArray(blocks) || blocks.length === 0) return { error: 'no blocks' };
     const fork = this.heightOf.get(blocks[0]?.header?.prevHash);
     if (fork === undefined) return { error: 'branch does not attach to our chain' };
+    const refusal = this.reorgRefusal(fork);
+    if (refusal) return refusal;
     let branchWork = this.work[fork];
     for (const b of blocks) {
       const bits = b?.header?.bits;
@@ -567,7 +683,7 @@ export class Chain {
     const pool = forPhone ? this.phoneTemplates : this.templates;
     pool.set(id, { block: { height, hash: '', header, txs }, created: Date.now() });
     for (const [tid, t] of pool) {
-      if (Date.now() - t.created > 10 * 60_000 || pool.size > (forPhone ? 1000 : 100)) pool.delete(tid);
+      if (Date.now() - t.created > TEMPLATE_TTL_MS || pool.size > (forPhone ? 1000 : 100)) pool.delete(tid);
       else break;
     }
     return {
@@ -580,14 +696,15 @@ export class Chain {
   workHeader(id: unknown, time: unknown, nonce: unknown): BlockHeader | null {
     if (typeof id !== 'string' || !isU32(time) || !isU32(nonce)) return null;
     const t = this.phoneTemplates.get(id) ?? this.templates.get(id);
-    return t ? { ...t.block.header, time: time as number, nonce: nonce as number } : null;
+    // Templates last 10 minutes, checked here too: they're only cleared out when new ones are made.
+    return t && Date.now() - t.created <= TEMPLATE_TTL_MS ? { ...t.block.header, time: time as number, nonce: nonce as number } : null;
   }
 
   /** A miner found a nonce for a template. */
   submitWork(id: unknown, time: unknown, nonce: unknown): { height: number; hash: string } | { error: string } {
     const pool = typeof id === 'string' && this.phoneTemplates.has(id) ? this.phoneTemplates : this.templates;
     const t = typeof id === 'string' ? pool.get(id) : undefined;
-    if (!t) return { error: 'unknown or expired template' };
+    if (!t || Date.now() - t.created > TEMPLATE_TTL_MS) return { error: 'unknown or expired template' };
     if (!isU32(time) || !isU32(nonce)) return { error: 'time and nonce must be 32-bit unsigned integers' };
     const block = structuredClone(t.block);
     block.header.time = time;
@@ -618,7 +735,7 @@ export class Chain {
     let blocks = 0;
     let earned = 0;
     for (let h = this.height; h > 0 && this.blocks[h].header.time >= since; h--) {
-      const cb = this.blocks[h].txs[0];
+      const cb = this.coinbaseAt(h);
       if (addresses.has(cb.to)) {
         blocks++;
         earned += cb.amount;
