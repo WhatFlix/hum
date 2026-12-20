@@ -107,7 +107,10 @@ async function pocketLinks() {
   const internet = v6 ? `http://${v6}/wallet/` : null;
   const home = p2p.publicAddresses().map((a) => `http://${a}/wallet/`)[0] ?? null;
   const url = internet ?? home;
-  return { enabled: true, url, internet, home, openToInternet: settings.openToInternet, svg: url ? await qrSvg(url) : '' };
+  return {
+    enabled: true, url, internet, home, openToInternet: settings.openToInternet,
+    svg: url ? await qrSvg(url) : '', homeSvg: home && home !== url ? await qrSvg(home) : '',
+  };
 }
 
 /** Printable starter kits (kit.ts), made on the PC only. */
@@ -163,6 +166,7 @@ function loadSeeds(): string[] {
 }
 const perks = new PerkIndex(chain);
 const pocket = new Pocket(chain, names, perks);
+pocket.onBlockFound = () => p2p.broadcastBlock(chain.tip);
 const p2p = new P2P(chain, {
   pages: pocket,
   host: args['p2p-host']!,

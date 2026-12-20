@@ -20,7 +20,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { dirname, join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
-import type { Chain } from './chain.ts';
+import type { Chain, MiningTemplate } from './chain.ts';
 import { ADDRESS_PREFIX, CHAIN_ID, COIN, COIN_NAME, MAX_MEMO_LENGTH, MIN_RELAY_FEE, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { addressFromPublicKey, isValidAddress } from './crypto.ts';
 import type { NameIndex } from './social.ts';
@@ -62,6 +62,12 @@ function loadLibs(): Map<string, Buffer> {
   };
   for (const e of LIB_ENTRIES) visit(e);
   out.set('jsqr/dist/jsQR.js', readFileSync(join(modules, 'jsqr', 'dist', 'jsQR.js'))); // classic script: sets window.jsQR
+  // hash-wasm's 7 KB Argon2 engine (MIT) for phone mining. Its JavaScript wrapper builds a new engine for every
+  // hash, which runs browsers out of memory within minutes, so the miner loads the engine itself and keeps it.
+  const esm = readFileSync(join(modules, 'hash-wasm', 'dist', 'index.esm.js'), 'utf8');
+  const engine = /var name\$(\w+) = "argon2";\s*var data\$\1 = "([A-Za-z0-9+/=]+)"/.exec(esm);
+  if (!engine) throw new Error('Argon2 engine not found in hash-wasm');
+  out.set('argon2.wasm', Buffer.from(engine[2], 'base64'));
   return out;
 }
 
@@ -79,7 +85,7 @@ const TYPES: Record<string, string> = {
  */
 const SECURITY_HEADERS = {
   'content-security-policy':
-    "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
   'x-frame-options': 'DENY',
@@ -91,6 +97,10 @@ export class Pocket {
   private readonly names: NameIndex;
 
   private readonly perks: PerkIndex;
+  /** Set by the server: tells peers about a block a phone found. */
+  onBlockFound: () => void = () => {};
+  /** The current work per phone address, reused until the tip changes. */
+  private work = new Map<string, { tip: string; created: number; t: MiningTemplate }>();
 
   constructor(chain: Chain, names: NameIndex, perks: PerkIndex) {
     this.perks = perks;
@@ -102,6 +112,7 @@ export class Pocket {
   handle(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
     const p = url.pathname;
     if (p !== '/wallet' && !p.startsWith('/wallet/')) return false;
+    if (req.method === 'POST' && p === '/wallet/api/found') return this.found(req, res), true;
     if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { error: 'GET only' }), true;
     try {
       if (p === '/wallet') return redirect(res, '/wallet/'), true;
@@ -110,7 +121,7 @@ export class Pocket {
         this.libs ??= loadLibs();
         const file = this.libs.get(p.slice('/wallet/lib/'.length));
         if (!file) return send(res, 404, { error: 'not found' }), true;
-        return sendFile(res, file, TYPES['.js'], 'public, max-age=3600'), true;
+        return sendFile(res, file, p.endsWith('.wasm') ? 'application/wasm' : TYPES['.js'], 'public, max-age=3600'), true;
       }
       const name = p === '/wallet/' ? 'index.html' : p.slice('/wallet/'.length);
       if (!/^[a-z0-9-]+\.(html|js|css|webmanifest|png)$/.test(name)) return send(res, 404, { error: 'not found' }), true;
@@ -154,6 +165,28 @@ export class Pocket {
         if (!isValidAddress(shop) || (a && !isValidAddress(a))) throw new ApiError(400, 'not a valid address');
         return { shop, shopName: this.names.nameOf(shop)?.name ?? null, perks: this.perks.forShop(shop, true).map((p) => this.perkView(p, a ? this.perks.stampsOf(p.id, a) : 0)) };
       }
+      case 'work': {
+        // Mining work for a phone. Also its hash rate, so the network's miner list counts it.
+        const a = url.searchParams.get('a') ?? '';
+        if (!isValidAddress(a)) throw new ApiError(400, 'not a valid address');
+        const rate = Number(url.searchParams.get('rate') ?? 0);
+        if (Number.isFinite(rate) && rate > 0 && rate < 50_000) { // no phone comes near 50k; caps fake reports
+          this.chain.reportMiner(`phone-${a.slice(-12)}`, { device: 'Phone · pocket wallet', hashrate: rate, address: a });
+        }
+        const tip = chain.tip.hash;
+        let w = this.work.get(a);
+        if (!w || w.tip !== tip || Date.now() - w.created > 60_000) {
+          const t = chain.createTemplate(a, true);
+          if ('error' in t) throw new ApiError(400, t.error);
+          w = { tip, created: Date.now(), t };
+          this.work.set(a, w);
+          if (this.work.size > 200) this.work.delete(this.work.keys().next().value!);
+        }
+        const name = this.names.nameOf(a)?.name ?? null;
+        const miners = chain.activeMiners();
+        const total = miners.reduce((s, m) => s + m.hashrate, 0);
+        return { id: w.t.id, height: w.t.height, header: w.t.header, target: w.t.target, reward: w.t.reward, tip, name, networkRate: total, miners: miners.length };
+      }
       case 'name': {
         const n = (url.searchParams.get('n') ?? '').replace(/^@/, '').toLowerCase();
         const e = this.names.lookup(n);
@@ -169,6 +202,22 @@ export class Pocket {
       default:
         throw new ApiError(404, 'not found');
     }
+  }
+
+  /** A phone found a block: { id, time, nonce } for work it was given. */
+  private found(req: IncomingMessage, res: ServerResponse) {
+    let body = '';
+    req.setEncoding('utf8');
+    req.on('data', (c: string) => { body += c; if (body.length > 500) req.destroy(); });
+    req.on('end', () => {
+      let j: any;
+      try { j = JSON.parse(body); } catch { return send(res, 400, { error: 'bad request' }); }
+      const r = this.chain.submitWork(j?.id, j?.time, j?.nonce);
+      if ('error' in r) return send(res, 400, { error: r.error });
+      console.log(`Block #${r.height} accepted from a phone  ${r.hash.slice(0, 24)}...`);
+      this.onBlockFound();
+      send(res, 200, r);
+    });
   }
 
   private perkView(p: Perk, have: number) {

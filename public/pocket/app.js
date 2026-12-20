@@ -181,7 +181,7 @@ async function refresh() {
     setOnline(true);
     const ids = [...a.pending, ...a.history].map((t) => t.txid);
     if (seenTx) {
-      const fresh = [...a.pending, ...a.history].filter((t) => !seenTx.has(t.txid) && t.to === s.address && t.from !== s.address);
+      const fresh = [...a.pending, ...a.history].filter((t) => !seenTx.has(t.txid) && t.to === s.address && t.from !== s.address && t.from !== 'coinbase');
       for (const t of fresh) toast(`Received ${fmt(t.amount)} ${tk()}${t.fromName ? ` from @${t.fromName}` : ''}`, 4000);
     }
     seenTx = new Set(ids);
@@ -202,13 +202,23 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 let screen = '';
 const back = (to = home) => h('button', { class: 'back', type: 'button', onclick: () => to() }, '← Back');
 
+/** An iPhone/iPad page opened in the browser rather than from a Home Screen icon (they keep separate storage). */
+function iphoneInBrowser() {
+  const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const standalone = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+  return ios && !standalone;
+}
+
 function welcome() {
   screen = 'welcome';
   $('menuBtn').classList.add('hidden');
   show(
     h('div', { class: 'hero-ico' }, '👛'),
     h('h1', { class: 'center' }, `A ${info.coin} wallet in your pocket`),
-    h('p', { class: 'center muted' }, 'Your keys are made on this phone and never leave it. Pay and get paid anywhere your node can be reached.'),
+    h('p', { class: 'center muted' }, 'Your keys are made on this phone and never leave it. Pay and get paid anywhere your node can be reached, and ⛏ mine to help secure the network.'),
+    iphoneInBrowser() ? h('div', { class: 'tipbox' },
+      h('b', {}, '📲 iPhone: add me to your Home Screen first. '),
+      'Tap Share, then "Add to Home Screen", open Groat from the new icon and create your wallet there. A wallet made here in Safari stays in Safari and won\'t show up in the icon.') : null,
     h('div', { class: 'stack' },
       h('button', { class: 'btn primary', type: 'button', onclick: createStart }, 'Create a new wallet'),
       h('button', { class: 'btn', type: 'button', onclick: restoreStart }, 'I have 24 words'),
@@ -329,6 +339,7 @@ function renderHome() {
       h('button', { class: 'btn tile', type: 'button', onclick: () => send() }, h('b', {}, '⬆'), 'Send'),
       h('button', { class: 'btn tile primary', type: 'button', onclick: scan }, h('b', {}, '⌗'), 'Scan to pay'),
     ),
+    mineCard(),
     a?.cards?.length ? h('div', { class: 'card' },
       h('h2', {}, 'Perks'),
       a.cards.map((c) => perkCard(c)),
@@ -340,6 +351,139 @@ function renderHome() {
         : list.slice(0, 30).map((t) => txRow(t, s.address)),
     ),
   );
+}
+
+// ---- mining: the phone joins in the proof of work --------------------------------------------
+// Web Workers hash block headers (Argon2d, like every Groat miner) for work the node hands out. A block
+// found pays its reward straight to this wallet's address; no keys are needed to mine.
+const MINE_PREF = 'groat.pocket.minepower';
+const mine = { on: false, workers: [], power: localStorage.getItem(MINE_PREF) === 'full' ? 'full' : 'gentle', job: null, hashes: 0, rate: 0, lastRateAt: 0, found: 0, net: 0, reward: 0, timer: 0, tick: 0 };
+const cores = () => Math.max(1, Math.min(8, navigator.hardwareConcurrency || 2));
+const threadCount = () => (mine.power === 'full' ? Math.max(1, cores() - 1) : 1);
+
+function startMining() {
+  if (mine.on) return;
+  mine.on = true;
+  mine.hashes = 0;
+  mine.rate = 0;
+  mine.lastRateAt = performance.now();
+  spawnWorkers();
+  getWork();
+  mine.timer = setInterval(getWork, 4000);
+  mine.tick = setInterval(updateMineCard, 1000);
+  if (screen === 'home') renderHome();
+}
+function stopMining() {
+  mine.on = false;
+  clearInterval(mine.timer);
+  clearInterval(mine.tick);
+  for (const w of mine.workers) w.terminate();
+  mine.workers = [];
+  mine.job = null;
+  mine.rate = 0;
+  getWork.call(null, true); // tell the node this phone stopped
+  if (screen === 'home') renderHome();
+}
+function spawnWorkers() {
+  for (const w of mine.workers) w.terminate();
+  mine.workers = Array.from({ length: threadCount() }, () => {
+    const w = new Worker('/wallet/miner-worker.js');
+    w.onmessage = (e) => {
+      if (e.data.type === 'hashes') mine.hashes += e.data.n;
+      if (e.data.type === 'found') submitFound(e.data);
+    };
+    return w;
+  });
+  if (mine.job) sendJob();
+}
+function sendJob() {
+  const base = crypto.getRandomValues(new Uint32Array(1))[0];
+  mine.workers.forEach((w, i) => w.postMessage({ type: 'job', id: mine.job.id, header: mine.job.header, target: mine.job.target, start: (base + i) >>> 0, step: mine.workers.length }));
+}
+async function getWork(stopping = false) {
+  const s = loadStore();
+  if (!s) return;
+  const now = performance.now(), dt = (now - mine.lastRateAt) / 1000;
+  if (dt >= 2) {
+    const r = mine.hashes / dt;
+    mine.rate = mine.rate ? mine.rate * 0.6 + r * 0.4 : r;
+    mine.hashes = 0;
+    mine.lastRateAt = now;
+  }
+  try {
+    const w = await get(`/wallet/api/work?a=${s.address}&rate=${stopping ? 0 : Math.round(mine.rate)}`);
+    setOnline(true);
+    mine.net = w.networkRate;
+    mine.reward = w.reward;
+    if (mine.on && (!mine.job || mine.job.id !== w.id)) {
+      mine.job = w;
+      sendJob();
+    }
+  } catch {
+    setOnline(false);
+  }
+}
+async function submitFound(m) {
+  if (!mine.job || m.id !== mine.job.id) return;
+  const reward = mine.job.reward;
+  mine.job = null;
+  try {
+    const r = await fetch('/wallet/api/found', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ id: m.id, time: m.time, nonce: m.nonce }) });
+    const body = await r.json().catch(() => ({}));
+    if (r.ok) {
+      mine.found++;
+      toast(`⛏ You mined block #${body.height}! +${fmt(reward)} ${tk()}`, 5000);
+      if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(120);
+    }
+  } catch { /* the next work fetch shows whether the node is reachable */ }
+  getWork();
+  setTimeout(refresh, 800);
+}
+function share() {
+  return mine.rate > 0 ? mine.rate / Math.max(mine.net, mine.rate) : 0;
+}
+function every(sec) {
+  if (!isFinite(sec)) return 'not yet';
+  if (sec < 90) return `about every ${Math.round(sec)} seconds`;
+  if (sec < 5400) return `about every ${Math.round(sec / 60)} minutes`;
+  if (sec < 172800) return `about every ${(sec / 3600).toFixed(sec < 36000 ? 1 : 0)} hours`;
+  return `about every ${Math.round(sec / 86400)} days`;
+}
+function updateMineCard() {
+  if (!mine.on || !$('mRate')) return;
+  const sh = share();
+  $('mRate').textContent = mine.rate ? Math.round(mine.rate).toLocaleString() : '…';
+  $('mShare').textContent = sh ? (sh < 0.001 ? '<0.1%' : `${(sh * 100).toFixed(sh < 0.1 ? 1 : 0)}%`) : '…';
+  $('mFound').textContent = String(mine.found);
+  $('mEta').textContent = sh ? `At this speed your phone finds a block ${every(info.blockTime / sh)}, earning about ${fmt(Math.round((86400 / info.blockTime) * sh * (mine.reward || 0) / 1e6) * 1e6)} ${tk()} a day.` : 'Warming up…';
+}
+function mineCard() {
+  const power = h('div', { class: 'seg' },
+    ['gentle', 'full'].map((p) => h('button', { type: 'button', class: mine.power === p ? 'on' : '', onclick: () => {
+      mine.power = p;
+      localStorage.setItem(MINE_PREF, p);
+      if (mine.on) spawnWorkers();
+      renderHome();
+    } }, p === 'gentle' ? 'Gentle · 1 core' : `Full · ${Math.max(1, cores() - 1)} cores`)));
+  if (!mine.on) {
+    return h('div', { class: 'card mine' },
+      h('h2', {}, '⛏ Mining'),
+      h('p', { class: 'muted small' }, `Help secure ${info?.coin ?? 'Groat'}: your phone joins in the proof of work that locks in every payment. Whoever finds a block earns its reward, paid straight to this wallet.`),
+      power,
+      h('button', { class: 'btn primary', type: 'button', onclick: startMining }, 'Start mining'),
+      h('p', { class: 'muted small' }, 'Keep this screen open and your charger plugged in: phones pause web pages when the screen locks or you switch apps.'),
+    );
+  }
+  const stat = (id, label) => h('div', { class: 'mstat' }, h('b', { id }, '…'), h('span', {}, label));
+  const card = h('div', { class: 'card mine on' },
+    h('h2', {}, '⛏ Mining ', h('span', { class: 'live' }, 'LIVE')),
+    h('div', { class: 'mstats' }, stat('mRate', 'guesses / sec'), stat('mShare', 'of the network'), stat('mFound', 'blocks found')),
+    h('p', { class: 'muted small', id: 'mEta' }, 'Warming up…'),
+    power,
+    h('button', { class: 'btn', type: 'button', onclick: stopMining }, 'Stop mining'),
+  );
+  setTimeout(updateMineCard, 0);
+  return card;
 }
 
 function perkCard(c) {

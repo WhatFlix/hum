@@ -15,6 +15,8 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const INCLUDE_DIRS = ['src', 'public', 'node_modules'];
 /** The graphics-card library ships a 20-40 MB build per system; packages carry the Windows one only. */
 const OTHER_GPU_BUILDS = /^node_modules\/webgpu\/dist\/(?!win32-x64\/)/;
+/** Libraries' own editor and CI folders (hash-wasm ships a .vscode/settings.json): not needed to run anything. */
+const LIBRARY_CLUTTER = /^node_modules\/(?:.+\/)?\.(?:vscode|github|idea)\//;
 
 /** One-off tools for this PC's own past upgrades: nobody else needs them. */
 export const OWNER_ONLY = new Set(['src/upgrade.ts']);
@@ -213,7 +215,7 @@ export function makeSharePackage(invite: string[], outDir = desktopDir()) {
     if (!existsSync(join(root, d))) continue;
     for (const p of walk(join(root, d))) {
       const name = relative(root, p).split(sep).join('/');
-      if (!OWNER_ONLY.has(name) && !OTHER_GPU_BUILDS.test(name)) entries.push({ name, data: readFileSync(p) });
+      if (!OWNER_ONLY.has(name) && !OTHER_GPU_BUILDS.test(name) && !LIBRARY_CLUTTER.test(name)) entries.push({ name, data: readFileSync(p) });
     }
   }
   for (const f of INCLUDE_FILES) {

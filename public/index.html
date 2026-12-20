@@ -1708,14 +1708,16 @@ async function showPocket() {
   let r;
   try { r = await api('/api/pocket'); } catch (err) { return openModal(`<h3>Pocket wallet</h3><p class="muted">${esc(err.message)}</p><button class="btn ghost" data-close>Close</button>`); }
   if (!r.url) return openModal(`<h3>Pocket wallet</h3><p class="muted">Networking is off on this node, so phones can't reach the pocket wallet.</p><button class="btn ghost" data-close>Close</button>`);
-  openModal(`<h3 style="text-align:center">👛 Pocket wallet</h3>
-    <p class="muted" style="font-size:13px;text-align:center;margin-top:-4px">A wallet that lives on your phone: its keys are made there and never leave it. Pay and get paid with QR codes, anywhere.</p>
+  openModal(`<h3 style="text-align:center">👛 Pocket wallet: for you or a friend</h3>
+    <p class="muted" style="font-size:13px;text-align:center;margin-top:-4px">A wallet that lives on a phone: its keys are made there and never leave it. Pay and get paid with QR codes, and mine to help secure the network. No PC needed.</p>
     <div class="qr">${r.svg}</div>
     <ol class="steps">
-      <li>Scan this with your phone's camera and open the link.</li>
-      <li>Create a wallet and <b>write down its 24 words</b>.</li>
-      <li>Add it to your home screen, and always open it from there: the phone keeps the wallet for this address.</li>
+      <li>Scan this with the phone's camera and open the link.</li>
+      <li><b>Add it to the Home Screen first</b> (iPhone: Share → Add to Home Screen; Android: ⋮ → Add to Home screen), then open it from the new icon.</li>
+      <li>Tap <b>Create a new wallet</b>, <b>write the 24 words on paper</b> and choose a PIN.</li>
+      <li>Tap <b>⛏ Start mining</b>. Keep the screen on and the charger in: phones pause web pages when they lock.</li>
     </ol>
+    ${r.internet && r.home && r.home !== r.internet ? `<details class="muted" style="font-size:12px;text-align:center;margin:-4px 0 10px"><summary>Didn't open? Use the home Wi-Fi code</summary><div class="qr" style="width:min(200px,60vw);margin-top:8px">${r.homeSvg}</div>Home Wi-Fi only. A wallet made from this code is separate from one made from the code above.</details>` : ''}
     <p class="muted" style="font-size:12px;text-align:center">${r.internet
       ? 'Works away from home if your mobile network has IPv6 (test it with Wi-Fi off). Your node must stay on.'
       : 'Home Wi-Fi only: turn on <b>Open to the internet</b> (Network tab) first if you want it to work away from home.'}<br>

@@ -116,6 +116,8 @@ export class Chain {
   supply = 0;
 
   private readonly templates = new Map<string, { block: Block; created: number }>();
+  /** Work handed to phones (pocket wallet mining), kept apart so they can't push out the PC miner's templates. */
+  private readonly phoneTemplates = new Map<string, { block: Block; created: number }>();
   private readonly minerReports = new Map<string, MinerReport>();
   private readonly blocksFile: string;
   /** Transactions whose signature already checked out. Signature checks dominate validation cost. */
@@ -454,7 +456,7 @@ export class Chain {
 
   // ---- mining -----------------------------------------------------------------
 
-  createTemplate(minerAddress: string): MiningTemplate | { error: string } {
+  createTemplate(minerAddress: string, forPhone = false): MiningTemplate | { error: string } {
     if (!isValidAddress(minerAddress)) return { error: 'invalid miner address' };
     const height = this.height + 1;
     const overlay: Overlay = new Map();
@@ -480,9 +482,10 @@ export class Chain {
       nonce: 0,
     };
     const id = randomBytes(8).toString('hex');
-    this.templates.set(id, { block: { height, hash: '', header, txs }, created: Date.now() });
-    for (const [tid, t] of this.templates) {
-      if (Date.now() - t.created > 10 * 60_000 || this.templates.size > 100) this.templates.delete(tid);
+    const pool = forPhone ? this.phoneTemplates : this.templates;
+    pool.set(id, { block: { height, hash: '', header, txs }, created: Date.now() });
+    for (const [tid, t] of pool) {
+      if (Date.now() - t.created > 10 * 60_000 || pool.size > (forPhone ? 200 : 100)) pool.delete(tid);
       else break;
     }
     return {
@@ -493,7 +496,8 @@ export class Chain {
 
   /** A miner found a nonce for a template. */
   submitWork(id: unknown, time: unknown, nonce: unknown): { height: number; hash: string } | { error: string } {
-    const t = typeof id === 'string' ? this.templates.get(id) : undefined;
+    const pool = typeof id === 'string' && this.phoneTemplates.has(id) ? this.phoneTemplates : this.templates;
+    const t = typeof id === 'string' ? pool.get(id) : undefined;
     if (!t) return { error: 'unknown or expired template' };
     if (!isU32(time) || !isU32(nonce)) return { error: 'time and nonce must be 32-bit unsigned integers' };
     const block = structuredClone(t.block);
@@ -501,7 +505,7 @@ export class Chain {
     block.header.nonce = nonce;
     const err = this.addBlock(block);
     if (err) return { error: err };
-    this.templates.delete(id as string);
+    pool.delete(id as string);
     return { height: this.tip.height, hash: this.tip.hash };
   }
 

@@ -105,8 +105,8 @@ export function counterSign(d: CounterData): string {
   <h2>A new customer</h2>
   <ol class="steps">
     <li>On the Shop tab, click <b>👋 New customer</b> and let them scan the code with their phone camera.</li>
-    <li>They create a wallet, write down the 24 words, and add it to their home screen.</li>
-    <li>New wallets start empty: coins come from mining on a PC, or from a friend.</li>
+    <li>They add it to their Home Screen, create a wallet there and write down the 24 words.</li>
+    <li>New wallets start empty: coins come from a friend, or from mining (on a PC, or right in the wallet).</li>
   </ol>
   <div class="warn">Keep the shop computer on and online while you're open. Its 24-word recovery phrase is the shop's money: keep it written down somewhere safe, away from the shop.</div>
 </div>`);
@@ -133,8 +133,9 @@ export function inviteSheet(d: InviteData): string {
       ${d.pocketQr ? `<div class="qrbox small">${d.pocketQr}</div>
       <ol class="steps">
         <li>Scan this with your camera and open the link.</li>
+        <li>Add it to your Home Screen first, then open it from the icon.</li>
         <li>Tap <b>Create a new wallet</b> and write the 24 words on paper.</li>
-        <li>Add it to your home screen, and always open it from there.</li>
+        <li>Tap <b>⛏ Start mining</b> to help secure the network and earn ${COIN_NAME}.</li>
       </ol>
       <p style="font-size:13px;color:#4b4858">${d.internet ? 'Works on Wi-Fi or mobile data (if your network has IPv6), while my computer is on.' : 'Works on my home Wi-Fi.'}</p>
       <div class="mono">${esc(d.pocketUrl ?? '')}</div>` : '<p>Ask me for the phone link: my node has networking switched off right now.</p>'}

@@ -178,8 +178,10 @@ The phone dashboard above is a remote for the PC's wallet. The **pocket wallet**
 lives on the phone: its keys are made in the phone's browser and never leave it.
 
 1. On the PC dashboard: **Network → 👛 Pocket wallet for your phone**, and scan the code.
-2. Create a wallet, write down its **24 words**, check three of them, and choose a 6-12 digit PIN.
-3. Add it to the home screen, and always open it from there.
+2. **Add it to the Home Screen first** and open it from the icon. (On an iPhone the icon keeps its own storage,
+   separate from Safari, so a wallet made in Safari won't show up in the icon.)
+3. Create a wallet, write down its **24 words**, check three of them, and choose a 6-12 digit PIN.
+4. Tap **⛏ Start mining** if you want the phone to help secure the network.
 
 - **Pay and get paid:** Receive shows a QR code (optionally asking for an amount and a note);
   **Scan to pay** reads a photo of someone's code and fills in the payment. You confirm with your PIN.
@@ -190,6 +192,13 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
 - **How it's kept:** the phrase's 32 bytes are encrypted with your PIN (scrypt + AES-256-GCM) in the browser's
   storage for that one address. Opening the wallet from another address, clearing the browser, or iPhone Safari
   clearing a site you haven't opened for a week loses it from the phone: your 24 words bring it back.
+- **Mining on the phone:** the ⛏ card runs the same Argon2d proof of work as every Groat miner, in the
+  phone's browser (Web Workers, hash-wasm's WebAssembly engine kept alive per thread). *Gentle* uses one core,
+  *Full* all but one. Blocks it finds pay straight to the pocket wallet's address. The node hands out the work
+  (`/wallet/api/work`) and checks each found block (`POST /wallet/api/found`, rate-limited) like any other.
+  Phones pause web pages when the screen locks or you switch apps, so keep it open on a charger. A phone does a
+  few hundred guesses a second; a PC with a graphics card does tens of thousands, so a phone's share is small,
+  but every independent miner makes the chain harder to take over.
 - **Pocket money only.** The page reaches your node over plain http, so someone who can tamper with the
   connection could change the page. The node sends a strict security policy (only its own scripts run, and
   the page only talks to the node), but keep larger amounts in the PC wallet.

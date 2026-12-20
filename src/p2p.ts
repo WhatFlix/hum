@@ -66,7 +66,11 @@ const PER_IP_CONNECTIONS = 8;
 const BODY_LIMIT: Record<string, number> = { '/p2p/block': 4_500_000, '/p2p/tx': 32_000, '/p2p/locate': 16_000 };
 const REPLY_LIMIT = { blocks: 8_000_000, other: 1_000_000 };
 /** Rate-limit cost of each route (bucket: 30/s, burst 120). Sending blocks is the expensive one. */
-const COST: Record<string, number> = { '/p2p/blocks': 20, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30 };
+const COST: Record<string, number> = {
+  '/p2p/blocks': 20, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30,
+  // phone mining: a found block costs the node a proof-of-work check; work is fetched every few seconds
+  '/wallet/api/found': 10, '/wallet/api/work': 2,
+};
 
 export function normalizePeer(address: unknown): string | null {
   const a = String(address ?? '').trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
