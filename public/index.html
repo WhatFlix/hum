@@ -400,6 +400,11 @@
     <div class="txt"><b>Your coins aren't backed up yet</b><span id="bannerSub">Write down your 24-word recovery phrase. It takes 2 minutes and gets every coin back if this PC is lost, broken or wiped.</span></div>
     <button class="btn primary pc-only" type="button" data-backup="phrase">Back up now</button>
   </div>
+  <div class="backup-banner" id="lockBanner" hidden>
+    <div class="ico">🔒</div>
+    <div class="txt"><b>Your wallet is locked</b><span id="lockSub">Mining and incoming payments carry on. Enter your password to send coins, or to pay phones in the pool.</span></div>
+    <button class="btn primary pc-only" type="button" data-backup="unlock">Unlock</button>
+  </div>
   <!-- ============ DASHBOARD ============ -->
   <section class="view on" id="v-dash">
     <div class="grid">
@@ -500,6 +505,8 @@
           <button class="btn primary" type="button" data-backup="phrase">Show recovery phrase</button>
           <button class="btn ghost" type="button" data-backup="file">Download backup file</button>
           <button class="btn ghost" type="button" data-backup="restore">Restore a wallet</button>
+          <button class="btn ghost" type="button" data-backup="password" id="pwBtn">Set a password</button>
+          <button class="btn ghost" type="button" data-backup="lock" id="lockBtn" hidden>Lock now</button>
           <button class="btn ghost" type="button" data-backup="folder">Open data folder</button>
         </div>
         <div class="muted phone-only" style="font-size:13px;margin-top:10px">Backups and your recovery phrase are only shown on your PC, never on a phone.</div>
@@ -1586,6 +1593,10 @@ async function loadBackup() {
   const old = b.oldKeys.filter((k) => k.balance > 0);
   const oldTotal = old.reduce((t, k) => t + k.balance, 0);
   $('backupBanner').hidden = !!b.phraseConfirmed;
+  $('lockBanner').hidden = !b.locked;
+  $('pwBtn').textContent = b.locked ? 'Unlock' : b.password ? 'Change password' : 'Set a password';
+  $('lockBtn').hidden = !b.password || b.locked;
+  if (document.body.classList.contains('on-phone')) $('lockSub').textContent = 'Mining and incoming payments carry on. To send coins, enter your password on your PC.';
   if (document.body.classList.contains('on-phone')) $('bannerSub').textContent = 'Open Groat on your PC and go to Wallet → Backup & restore. It takes 2 minutes and gets every coin back if the PC is lost.';
   const row = (cls, st, html) => `<div class="bk-row ${cls}"><div class="st">${st}</div><div>${html}</div></div>`;
   $('bkRows').innerHTML = [
@@ -1596,6 +1607,9 @@ async function loadBackup() {
       ? row('warn', '!', `<b>${coins(oldTotal, 2)} ${TK} is in older addresses your phrase can't rebuild.</b> They're in your backup files, but moving them to your Main address makes the phrase alone enough. <a data-backup="move">Move them now</a> (fee ${coins(FEE)} ${TK} each).`)
       : row('good', '✓', '<b>Every coin is in an address your phrase can rebuild.</b>'),
     row(b.walletCopies ? 'good' : 'warn', b.walletCopies ? '✓' : '!', `<b>Automatic copies:</b> ${b.walletCopies} wallet cop${b.walletCopies === 1 ? 'y' : 'ies'}${b.lastChainCopy ? `, chain copied ${ago(Date.parse(b.lastChainCopy) / 1000)}` : ', first chain copy within a few minutes'}. They're in the <b>backups</b> folder inside <span class="mono">${esc(b.dataDir)}</span>, which updates never touch.`),
+    b.password
+      ? row('good', '✓', b.locked ? '<b>Locked with your password.</b> Enter it to send coins or see your recovery phrase.' : '<b>Your wallet file has a password.</b> It is unlocked until Groat restarts or you lock it.')
+      : row('info', 'i', '<b>No password on the wallet file.</b> Anyone who copies it from this PC can take your coins. A password is optional: with one, you type it after every restart before you can send.'),
     b.peers
       ? row('good', '✓', `<b>The chain is also on ${b.peers} other node${b.peers === 1 ? '' : 's'}</b>, so it can be downloaded again if this PC is lost.`)
       : row('warn', '!', '<b>This PC holds the only copy of the Groat chain.</b> Your phrase rebuilds your keys, but balances live in the chain. Keep a copy of the data folder on a USB stick, or get a friend running Groat, so a lost PC can\'t take the chain with it.'),
@@ -1676,7 +1690,7 @@ function restoreWallet() {
     <div style="display:flex;gap:10px"><button class="btn ghost" data-close style="flex:1">Cancel</button><button class="btn primary" id="rsGo" style="flex:1">Restore</button></div>`);
   let file = null;
   $('rsFile').onchange = async () => {
-    try { file = JSON.parse(await $('rsFile').files[0].text()); $('rsPwRow').hidden = !file.encrypted; $('rsMsg').textContent = ''; }
+    try { file = JSON.parse(await $('rsFile').files[0].text()); $('rsPwRow').hidden = !(file.encrypted || file.lock); $('rsMsg').textContent = ''; }
     catch { file = null; $('rsMsg').className = 'msg err'; $('rsMsg').textContent = "That file isn't a Groat backup."; }
   };
   $('rsGo').onclick = async () => {
@@ -1690,6 +1704,74 @@ function restoreWallet() {
     } catch (err) { $('rsMsg').className = 'msg err'; $('rsMsg').textContent = err.message; $('rsGo').disabled = false; }
   };
 }
+
+function unlockWallet() {
+  openModal(`<h3>🔒 Unlock your wallet</h3>
+    <form id="ulForm"><label>Password<input type="password" id="ulPw" autocomplete="current-password" required></label>
+      <div class="msg err" id="ulMsg"></div>
+      <div style="display:flex;gap:10px"><button class="btn ghost" type="button" data-close style="flex:1">Cancel</button><button class="btn primary" id="ulGo" style="flex:1">Unlock</button></div></form>
+    <p class="muted" style="font-size:12px;margin-top:12px">It stays unlocked until Groat restarts or you lock it. <a id="ulForgot">Forgotten it?</a></p>`);
+  $('ulPw').focus();
+  $('ulForgot').onclick = forgotPassword;
+  $('ulForm').onsubmit = async (e) => {
+    e.preventDefault();
+    $('ulGo').disabled = true;
+    try {
+      await api('/api/backup/unlock', { password: $('ulPw').value });
+      await loadWallet();
+      openModal(`<h3>✓ Unlocked</h3><p class="muted">You can send coins again.</p><button class="btn primary" data-close style="width:100%">Done</button>`);
+    } catch (err) { $('ulMsg').textContent = err.message; $('ulGo').disabled = false; $('ulPw').select(); }
+  };
+}
+
+function forgotPassword() {
+  openModal(`<h3>Forgotten password</h3>
+    <p class="muted">Nobody can look it up, but your 24 words can rebuild this wallet without it. Addresses that came from other words or an old backup aren't covered: restore those again afterwards.</p>
+    <label>Recovery phrase (24 words)<textarea class="phrase" id="fgPhrase" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="word1 word2 word3 …"></textarea></label>
+    <div class="msg err" id="fgMsg"></div>
+    <div style="display:flex;gap:10px"><button class="btn ghost" data-close style="flex:1">Cancel</button><button class="btn primary" id="fgGo" style="flex:1">Rebuild</button></div>`);
+  $('fgGo').onclick = async () => {
+    $('fgGo').disabled = true;
+    try {
+      const r = await api('/api/backup/forgot', { phrase: $('fgPhrase').value });
+      await loadWallet();
+      const lost = r.lost.length ? `<div class="warnbox"><b>${r.lost.length} address${r.lost.length === 1 ? '' : 'es'} not covered by these words</b>, ending ${r.lost.map((a) => `<span class="mono">${esc(a.slice(-6))}</span>`).join(', ')}. Restore ${r.lost.length === 1 ? 'it' : 'them'} from the words or backup file ${r.lost.length === 1 ? 'it' : 'they'} came from. The locked file is kept in your data folder in case you remember the password.</div>` : '';
+      openModal(`<h3>✓ Wallet rebuilt</h3><p class="muted">It has no password now. You can set a new one under Backup &amp; restore.</p>${lost}<button class="btn primary" data-close style="width:100%">Done</button>`);
+    } catch (err) { $('fgMsg').textContent = err.message; $('fgGo').disabled = false; }
+  };
+}
+
+function walletPassword() {
+  const b = S.backup;
+  if (b?.locked) return unlockWallet();
+  if (!b?.phraseConfirmed) return openModal(`<h3>Your 24 words come first</h3><p class="muted">If you forget the password, your recovery phrase is the only way back to your coins. Write it down first, then set the password.</p><div style="display:flex;gap:10px"><button class="btn ghost" data-close style="flex:1">Not now</button><button class="btn primary" type="button" data-backup="phrase" style="flex:1">Write it down</button></div>`);
+  openModal(`<h3>${b.password ? 'Change or remove the password' : 'Set a wallet password'}</h3>
+    ${b.password ? '' : `<p class="muted">It locks the wallet file and its automatic copies on this PC, so someone who copies them can't take your coins.</p>
+    <div class="warnbox"><b>After every restart or power cut</b> you'll need to type it before you can send coins or the pool can pay phones. Mining and incoming payments carry on without it.</div>`}
+    <form id="pwForm">
+      ${b.password ? '<label>Current password<input type="password" id="pwCur" autocomplete="current-password" required></label>' : ''}
+      <label>New password (at least 10 characters)<input type="password" id="pwNew" autocomplete="new-password"${b.password ? ' placeholder="leave empty to remove it"' : ' required'}></label>
+      <label>New password again<input type="password" id="pwNew2" autocomplete="new-password"></label>
+      <p class="muted" style="font-size:12px">A few unrelated words make a good one. <b>If you forget it, only your 24 words bring your coins back.</b></p>
+      <div class="msg err" id="pwMsg"></div>
+      <div style="display:flex;gap:10px"><button class="btn ghost" type="button" data-close style="flex:1">Cancel</button><button class="btn primary" id="pwGo" style="flex:1">Save</button></div></form>`);
+  $('pwForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const next = $('pwNew').value;
+    if (next !== $('pwNew2').value) return ($('pwMsg').textContent = "The new passwords don't match.");
+    if (!next && !confirm('Remove the password? Anyone who copies the wallet file could then take your coins.')) return;
+    $('pwGo').disabled = true;
+    try {
+      const r = await api('/api/backup/password', { current: $('pwCur')?.value ?? '', next });
+      await loadBackup();
+      const places = [...r.unprotected, ...r.otherFolders];
+      const left = next ? `<div class="warnbox"><b>Copies this password doesn't cover:</b> backup files you downloaded without a password, and copies you made yourself.${places.length ? ` These places on this PC may also hold your keys unlocked:<br>${places.map((p) => `<span class="mono" style="overflow-wrap:anywhere">${esc(p)}</span>`).join('<br>')}<br>Check this wallet works after a restart before you delete anything.` : ''}</div>` : '';
+      openModal(`<h3>✓ ${next ? 'Password saved' : 'Password removed'}</h3>${left || '<p class="muted">The wallet file is stored without a password again.</p>'}<button class="btn primary" data-close style="width:100%">Done</button>`);
+    } catch (err) { $('pwMsg').textContent = err.message; $('pwGo').disabled = false; }
+  };
+}
+
+const lockWallet = () => api('/api/backup/lock', {}).then(loadWallet).then(() => toast('Wallet locked')).catch((err) => toast(err.message));
 
 async function moveOldCoins() {
   const old = (S.backup?.oldKeys ?? []).filter((k) => k.balance > FEE);
@@ -1713,7 +1795,7 @@ document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-backup]');
   if (!b) return;
   e.preventDefault();
-  ({ phrase: showPhrase, file: downloadBackup, restore: restoreWallet, move: moveOldCoins,
+  ({ phrase: showPhrase, file: downloadBackup, restore: restoreWallet, move: moveOldCoins, password: walletPassword, unlock: unlockWallet, lock: lockWallet,
      folder: () => api('/api/backup/folder', {}).catch((err) => toast(err.message)) })[b.dataset.backup]?.();
 });
 

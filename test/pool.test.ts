@@ -16,11 +16,15 @@ function setup() {
   const owner = who();
   const sent: { to: string; amount: number; txid: string }[] = [];
   let failPay = false;
+  let locked = false;
+  let tries = 0;
   const pool = new Pool({
     chain: c,
     file: join(dir, 'pool.json'),
     address: () => owner.addr,
+    ready: () => !locked,
     pay: (to, amount, fee, memo) => {
+      tries++;
       if (failPay) throw new Error('not enough coins');
       const tx = signTx({ from: owner.kp.publicKey, to, amount, fee, nonce: c.pendingNonce(owner.addr), memo }, owner.kp);
       const r = c.submitTx(tx);
@@ -30,7 +34,7 @@ function setup() {
     },
   });
   pool.setEnabled(true);
-  return { c, dir, owner, pool, sent, setFail: (v: boolean) => { failPay = v; } };
+  return { c, dir, owner, pool, sent, setFail: (v: boolean) => { failPay = v; }, setLocked: (v: boolean) => { locked = v; }, tries: () => tries };
 }
 
 /** Mines one block to `to` (including what's waiting in the mempool), then runs the pool's tick. */
@@ -114,6 +118,21 @@ describe('pool', () => {
     for (let i = 0; i < CONFIRMS; i++) mineTo(s, who().addr);
     assert.equal(s.sent.length, 0);
     assert.equal(s.pool.member(phone).owed, Math.floor(blockReward(1) / 100));
+  });
+
+  test('while the wallet is locked, what is owed waits without a try, and is paid once it is unlocked', () => {
+    const s = setup();
+    const phone = who().addr;
+    s.pool.credit(phone, 100);
+    s.setLocked(true);
+    mineTo(s, s.owner.addr);
+    grow(s.c, who().addr, CONFIRMS);
+    for (let i = 0; i < 3; i++) s.pool.tick([]);
+    assert.equal(s.tries(), 0);
+    assert.equal(s.pool.member(phone).owed, blockReward(1));
+    s.setLocked(false);
+    s.pool.tick([]);
+    assert.deepEqual(s.sent.map((p) => p.amount), [blockReward(1) - PAYOUT_FEE]);
   });
 
   test('a payout that can\'t be sent yet stays owed', () => {

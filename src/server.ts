@@ -11,14 +11,14 @@ import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
 import { addressFromPublicKey, BURN_ADDRESS, isValidAddress, SIGNATURE_BYTES, SIGNATURE_SCHEME } from './crypto.ts';
 import { COINBASE, formatCoins, parseCoins, signTx, txId, type Tx } from './tx.ts';
-import { Wallet } from './wallet.ts';
+import { LockedError, Wallet } from './wallet.ts';
 import QRCode from 'qrcode';
 import { claimMemo, isAvatar, NAME_PRICE, NAME_RE, NameIndex, profile } from './social.ts';
 import { cleanIp, isLoopback } from './netguard.ts';
 import { PortMapper } from './upnp.ts';
 import { makeSharePackage } from './share.ts';
 import { execFile } from 'node:child_process';
-import { DEFAULT_DATA_DIR, prepareDataDir } from './paths.ts';
+import { DEFAULT_DATA_DIR, findOldHumData, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
 import { Pool } from './pool.ts';
 import { counterSign, inviteSheet } from './kit.ts';
@@ -159,6 +159,7 @@ function shopView(tx: Tx, height?: number) {
 }
 
 function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string) {
+  if (wallet.locked) throw new LockedError();
   const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
@@ -187,6 +188,7 @@ const pool = new Pool({
   file: join(args.data!, 'pool.json'),
   address: () => wallet.main.address,
   pay: (to, amount, fee, memo) => sendFrom(wallet.main, to, amount, fee, memo),
+  ready: () => !wallet.locked,
   log: (m) => console.log(m),
 });
 pocket.pool = pool;
@@ -428,6 +430,8 @@ const routes: Record<string, Handler> = {
     const copies = chainCopies();
     return {
       phraseConfirmed: wallet.phraseConfirmed ?? null,
+      password: wallet.hasPassword,
+      locked: wallet.locked,
       oldKeys: wallet.keys.filter((k) => k.phrase === undefined).map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
       mainAddress: wallet.main.address,
       dataDir: args.data,
@@ -630,6 +634,32 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
       } catch (e) { fail(e); }
       console.log(`Wallet restored: ${r!.added} address(es) added`);
       return { ...r, mainAddress: wallet.main.address };
+    }
+    // The wallet's password (see wallet.ts). Typed on the PC only: the phone dashboard's connection isn't encrypted.
+    case '/api/backup/password': {
+      const next = String(body?.next ?? '');
+      const old = wallet.keys.filter((k) => k.phrase === undefined && (chain.accounts.get(k.address)?.balance ?? 0) > MIN_FEE);
+      if (next && old.length) throw new HttpError(400, "move the coins in your OLD KEY addresses to your Main address first: if you forgot the password, your 24 words couldn't bring those back");
+      let r: { unprotected: string[] } | undefined;
+      try { r = wallet.setPassword(next, String(body?.current ?? '')); } catch (e) { fail(e); }
+      console.log(next ? 'The wallet has a new password' : 'The wallet no longer has a password');
+      return { ...r, otherFolders: next ? findOldHumData().filter((d) => d !== args.data) : [] };
+    }
+    case '/api/backup/unlock':
+      try { wallet.unlock(String(body?.password ?? '')); } catch (e) { fail(e); }
+      wallet.rescan(seen);
+      console.log('Wallet unlocked');
+      return { locked: false };
+    case '/api/backup/lock':
+      try { wallet.lockNow(); } catch (e) { fail(e); }
+      console.log('Wallet locked');
+      return { locked: true };
+    case '/api/backup/forgot': {
+      let r: { lost: string[] } | undefined;
+      try { r = wallet.resetWithPhrase(String(body?.phrase ?? '')); } catch (e) { fail(e); }
+      wallet.rescan(seen);
+      console.log('Wallet rebuilt from its recovery phrase, without a password');
+      return r;
     }
     case '/api/backup/folder':
       execFile(process.platform === 'win32' ? 'explorer.exe' : 'open', [args.data!], () => {});
@@ -956,7 +986,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     if (result === undefined) throw new HttpError(404, 'not found');
     send(res, 200, result);
   } catch (e) {
-    const status = e instanceof HttpError ? e.status : 500;
+    const status = e instanceof HttpError ? e.status : e instanceof LockedError ? 423 : 500;
     if (status === 500) console.error(e);
     send(res, status, { error: e instanceof Error ? e.message : String(e) });
   }
@@ -966,6 +996,7 @@ createServer((req, res) => handle(req, res, false)).listen(port, '127.0.0.1', ()
   console.log(`\n${COIN_NAME} node running:  http://127.0.0.1:${port}`);
   console.log(`Mining rewards go to:   ${wallet.main.address}`);
   console.log(`Your wallet and chain:  ${args.data}`);
+  if (wallet.locked) console.log('The wallet is locked. Mining and incoming payments carry on; enter its password on the Wallet tab to send coins.');
   if (p2p.enabled) console.log(`Other PCs can connect to: ${p2p.publicAddresses().join(', ') || `this PC's IP, port ${args['p2p-port']}`}`);
   console.log(`Start the miner in another terminal:  npm run mine\n`);
 });
