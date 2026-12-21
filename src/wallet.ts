@@ -88,7 +88,12 @@ export class Wallet {
       console.log('Your wallet now has a recovery phrase: open the dashboard to write it down.');
       this.save();
     } else if (renamed || restored || !existsSync(`${file}.bak`) || cleanText(readFileSync(`${file}.bak`, 'utf8')) !== cleanText(readFileSync(file, 'utf8'))) {
-      this.save(); // refresh the backup copy
+      try {
+        this.save(); // refresh the backup copy
+      } catch (e) {
+        // Every key is loaded and the file they came from is untouched: a full disk mustn't lock you out of them.
+        console.error(`Could not refresh the wallet's backup copy: ${(e as Error).message}`);
+      }
     }
   }
 
@@ -134,7 +139,12 @@ export class Wallet {
     const used = this.keys.filter((k) => k.phrase === 0).map((k) => k.index!);
     const key = this.derive(0, used.length ? Math.max(...used) + 1 : 0, label.slice(0, 40) || `Address ${this.keys.length + 1}`);
     this.keys.push(key);
-    this.save();
+    try {
+      this.save();
+    } catch (e) {
+      this.keys.pop(); // not saved: don't show an address the wallet file doesn't have
+      throw e;
+    }
     return key;
   }
 

@@ -382,6 +382,9 @@ Groat is built to survive the power going off at any moment:
   broken one. The wallet also keeps a twin, `wallet.json.bak`, used automatically if
   `wallet.json` is damaged, plus dated copies in `backups/`. If every copy is damaged, the node stops and
   changes nothing rather than start a new, empty wallet.
+- A full disk is treated the same way: a save that doesn't fit is refused and the old file stays as it was. A block
+  that can't be saved isn't added (the node says so in its log and carries on once there is room), and no other
+  node is blamed for it.
 - With start-at-login on, Groat starts again as soon as Windows signs in. For the PC to switch itself back on
   when the power returns, turn on the motherboard's "power on after AC loss" option in its BIOS/UEFI setup.
 - Still keep your recovery phrase on paper and a backup file off the PC: copies on the same disk don't help
