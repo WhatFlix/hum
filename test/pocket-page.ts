@@ -107,7 +107,7 @@ export async function openPhone(userAgent = 'Android', standalone?: boolean): Pr
     requestAnimationFrame: (f: (t: number) => void) => (frames.set(++frame, f), frame),
     cancelAnimationFrame: (n: number) => void frames.delete(n),
     Worker: class { constructor() { workers.add(this); } postMessage() {} terminate() { workers.delete(this); } },
-    fetch: async (u: unknown, how?: { body?: string }) => { if (String(u).endsWith('/p2p/tx')) { phone.sent.push(how?.body); await phone.slow.send; } if (String(u).includes('/api/name')) await phone.slow.name; if (String(u).endsWith('/p2p/tx') && phone.refuse) return { ok: false, status: 400, json: async () => ({ error: phone.refuse }) }; return { ok: true, status: 200, json: async () => answers[/\/wallet\/api\/(\w+)/.exec(String(u))?.[1] ?? '']?.() ?? {} }; },
+    fetch: async (u: unknown, how?: { body?: string }) => { if (String(u).endsWith('/p2p/tx')) { phone.sent.push(how?.body); await phone.slow.send; } if (String(u).includes('/api/name')) await phone.slow.name; if (String(u).endsWith('/p2p/tx') && phone.refuse) { if (phone.refuse === 'drop') throw new TypeError('Failed to fetch'); return phone.refuse === '504' ? { ok: false, status: 504, json: async () => { throw new Error('not JSON'); } } : { ok: false, status: 400, json: async () => ({ error: phone.refuse }) }; } return { ok: true, status: 200, json: async () => answers[/\/wallet\/api\/(\w+)/.exec(String(u))?.[1] ?? '']?.() ?? {} }; },
     setInterval: (f: () => void, ms: number) => { const t = every(f, ms); timers.push(t); return t; },
   };
   for (const [k, value] of Object.entries(fake)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });

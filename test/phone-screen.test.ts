@@ -313,6 +313,20 @@ describe('the mining screen', () => {
     assert.ok(onPage('send'));
     await phone.back();
     assert.ok(onPage('home'));
+
+    // One whose answer is lost may have gone through, so it's never called "not sent".
+    for (const lost of ['drop', '504']) {
+      phone.refuse = lost;
+      const before = phone.sent.length;
+      await pay();
+      phone.tap('Pay');
+      await until(() => /check Activity before paying again/.test(view.textContent));
+      assert.equal(phone.sent.length, before + 1, 'the node has it');
+      assert.doesNotMatch(view.textContent, /Not sent/i);
+      await phone.back();
+      await phone.back();
+      assert.ok(onPage('home'));
+    }
     phone.refuse = '';
 
     // One the node never answers holds the page for a while, not for good; its answer then comes as a message.
@@ -323,7 +337,9 @@ describe('the mining screen', () => {
     (globalThis as any).setTimeout = (f: () => void, ms: number) => (ms === 20_000 ? ((waited = f), 0) : real(f, ms));
     phone.tap('Pay');
     globalThis.setTimeout = real;
-    await until(() => phone.sent.length === 3);
+    const count = phone.sent.length;
+    await until(() => phone.sent.length > 4);
+    assert.ok(count >= 4);
     waited();
     assert.match(view.textContent, /check Activity before paying again/);
     await phone.back();
@@ -332,5 +348,21 @@ describe('the mining screen', () => {
     answer();
     await until(() => /was sent/.test(phone.byId('toast')!.textContent));
     assert.ok(onPage('home'), 'without taking you off the page you are on');
+
+    // The same, but the connection drops after you've left.
+    phone.slow.send = new Promise((r) => { answer = r; });
+    await pay();
+    (globalThis as any).setTimeout = (f: () => void, ms: number) => (ms === 20_000 ? ((waited = f), 0) : real(f, ms));
+    phone.tap('Pay');
+    globalThis.setTimeout = real;
+    await until(() => phone.sent.length > 5);
+    waited();
+    await phone.back();
+    await phone.back();
+    phone.refuse = 'drop';
+    answer();
+    await until(() => /check Activity/.test(phone.byId('toast')!.textContent));
+    assert.doesNotMatch(phone.byId('toast')!.textContent, /wasn't sent/);
+    phone.refuse = '';
   });
 });

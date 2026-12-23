@@ -1028,6 +1028,9 @@ function send(prefill = {}) {
   (prefill.to ? amt : to).focus();
 }
 
+const UNSURE = 'The payment may still go through, so check Activity before paying again.';
+/** True if the answer was lost on the way (a dropped connection, or a tunnel's own error page): the node may have the payment. */
+const answerLost = (e) => e instanceof TypeError || /^the node answered 5\d\d$/.test(e.message);
 const PAY_WAIT = 20_000; // how long a payment being sent holds the page
 function confirmPay(p) {
   screen = 'confirm';
@@ -1042,7 +1045,7 @@ function confirmPay(p) {
     const here = way.page;
     const slow = setTimeout(() => {
       way.busy = '';
-      err.textContent = 'No answer from the node yet. The payment may still go through, so check Activity before paying again.';
+      err.textContent = `No answer from the node yet. ${UNSURE}`;
     }, PAY_WAIT);
     const answered = () => { clearTimeout(slow); if (way.page === here) way.busy = ''; };
     try {
@@ -1053,10 +1056,10 @@ function confirmPay(p) {
       done(p, txid);
     } catch (e) {
       answered();
-      if (way.page !== here) return toast(`Your payment of ${fmt(p.amount)} ${tk()} wasn't sent: ${e.message}`, 6000);
+      if (way.page !== here) return toast(answerLost(e) ? `No answer about your payment of ${fmt(p.amount)} ${tk()}. ${UNSURE}` : `Your payment of ${fmt(p.amount)} ${tk()} wasn't sent: ${e.message}`, 8000);
       pay.disabled = false;
       pay.textContent = p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`;
-      err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : `Not sent: ${e.message}`;
+      err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : answerLost(e) ? `The connection dropped. ${UNSURE}` : `Not sent: ${e.message}`;
       if (e.message === 'wrong PIN') { pin.value = ''; pin.focus(); }
     }
   } }, p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`);
