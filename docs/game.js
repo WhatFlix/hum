@@ -211,7 +211,7 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
   // start one; during a round the page doesn't scroll from the coin.
   let struck = false; // this touch was a strike, so the click that ends it is not another tap
   function down(e) {
-    if (!e.isPrimary || e.button !== 0) return;
+    if (e.button !== 0) return;
     struck = g.phase === 'play';
     if (struck) press();
   }

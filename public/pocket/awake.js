@@ -1,10 +1,14 @@
 // Keeps the phone's screen from sleeping (the Screen Wake Lock) for as long as the page wants it to.
 
-/** Whether this browser can. On iPhones before iOS 18.4 it does nothing in an app opened from the Home Screen. */
+/**
+ * Whether it really works here. On iPhones and iPads before version 18.4 the browser agrees, but the screen sleeps
+ * anyway in an app opened from the Home Screen. An iPad calls itself a Mac, and may not say which version it is.
+ */
 export function canStayAwake(nav = navigator) {
   if (!nav.wakeLock) return false;
-  const ios = /(?:iPhone|CPU) OS (\d+)_(\d+)/.exec(nav.userAgent ?? '');
-  return !(ios && nav.standalone === true && Number(ios[1]) * 100 + Number(ios[2]) < 1804);
+  if (nav.standalone !== true) return true; // only Apple's phones and tablets have this, and only from the Home Screen
+  const v = /(?:iPhone|CPU) OS (\d+)_(\d+)|Version\/(\d+)\.(\d+)/.exec(nav.userAgent ?? '');
+  return !!v && Number(v[1] ?? v[3]) * 100 + Number(v[2] ?? v[4]) >= 1804;
 }
 
 /**
@@ -24,7 +28,7 @@ export function stayAwake(wanted, onChange = () => {}) {
       if (lock) { letGo(); onChange(); }
       return;
     }
-    if (lock || asking || document.hidden || !canStayAwake()) return;
+    if (lock || asking || document.hidden || !navigator.wakeLock) return;
     asking = true;
     try {
       const l = await navigator.wakeLock.request('screen');
@@ -38,5 +42,5 @@ export function stayAwake(wanted, onChange = () => {}) {
     onChange();
   }
   document.addEventListener('visibilitychange', check);
-  return { check, get on() { return lock !== null; } };
+  return { check, get on() { return lock !== null && canStayAwake(); } };
 }

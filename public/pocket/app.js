@@ -522,14 +522,14 @@ async function getWork(stopping = false) {
     mine.net = w.networkRate;
     mine.reward = w.reward;
     mine.pool = w.pool;
-    updateMineCard();
     if (mine.on && (!mine.job || mine.job.id !== w.id)) {
       mine.job = w;
       sendJob();
     }
   } catch {
-    setOnline(false);
+    return setOnline(false);
   }
+  updateMineCard();
 }
 async function submitFound(m) {
   if (!mine.job || m.id !== mine.job.id) return;
@@ -623,10 +623,10 @@ function updateMineCard() {
   $('mPool')?.classList.toggle('hidden', !p);
   if (p && $('mPool')) {
     const waiting = p.pending + p.owed;
-    set('mPaid', p.sending ? `${fmt(p.sending)} ${tk()} on its way` : `${fmt(p.paid)} ${tk()} paid`);
+    set('mPaid', `${fmt(p.paid)} ${tk()} paid`);
     set('mWaiting', `${fmt(waiting)} ${tk()} waiting`);
     $('mBar').style.width = `${Math.min(100, (p.owed / p.payoutMin) * 100)}%`;
-    set('mPart', `Your part of the pool's recent work: ${p.part ? (p.part < 0.001 ? 'under 0.1' : (p.part * 100).toFixed(p.part < 0.1 ? 2 : 1)) : '0'}%. The bar fills with what's confirmed, and you're paid at ${fmt(p.payoutMin)} ${tk()}.`);
+    set('mPart', `${p.sending ? `${fmt(p.sending)} ${tk()} has been sent and is confirming. ` : ''}Your part of the pool's recent work: ${p.part ? (p.part < 0.001 ? 'under 0.1' : (p.part * 100).toFixed(p.part < 0.1 ? 2 : 1)) : '0'}%. The bar fills with what's confirmed, and you're paid at ${fmt(p.payoutMin)} ${tk()}.`);
   }
   set('mEta', !sh ? 'Warming up…'
     : tune.on ? `Finding the best number of threads for this phone (now ${mine.workers.length})…`
@@ -708,7 +708,8 @@ function mineScreen() {
       streak.textContent = String(g.streak);
       [...lives.children].forEach((el, i) => el.classList.toggle('gone', i >= g.lives));
       lives.setAttribute('aria-label', `${g.lives} ${g.lives === 1 ? 'life' : 'lives'}`);
-      if (g.phase === 'play') say.textContent = mine.pool ? 'Tap on the arc. Shares you send turn it gold.' : 'Tap as the marker crosses the arc';
+      const hint = mine.pool ? 'Tap on the arc. Shares you send turn it gold.' : 'Tap as the marker crosses the arc';
+      if (g.phase === 'play' && say.textContent !== hint) say.textContent = hint; // once, or a screen reader repeats it
     },
     onOver(g) {
       const record = g.score > bestScore();

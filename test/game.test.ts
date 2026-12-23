@@ -106,7 +106,7 @@ describe('the coin-striking game', () => {
     }
   });
 
-  test('on the page: a tap starts a round and strikes, a scroll or a second finger does neither', () => {
+  test('on the page: a tap starts a round and strikes, a scroll does neither', () => {
     const ctx: any = new Proxy({}, { get: (_t, k) => (k === 'createLinearGradient' ? () => ({ addColorStop() {} }) : () => {}), set: () => true });
     const canvas: any = Object.assign(new EventTarget(), { clientWidth: 300, style: {}, getContext: () => ctx });
     Object.assign(globalThis, { devicePixelRatio: 1, matchMedia: () => ({ matches: true }), ResizeObserver: class { observe() {} disconnect() {} }, requestAnimationFrame: () => 1, cancelAnimationFrame() {} });
@@ -118,10 +118,11 @@ describe('the coin-striking game', () => {
     send('pointerdown'); send('click');
     assert.equal(g.phase, 'play');
     assert.equal(canvas.style.touchAction, 'none', 'and during a round the page keeps still');
-    send('pointerdown', { isPrimary: false });
     send('pointerdown', { button: 2 });
     assert.equal(g.lives, LIVES);
-    for (let left = LIVES - 1; left >= 0; left--) { send('pointerdown'); send('click'); assert.equal(g.lives, left, 'one tap, one strike'); }
+    send('pointerdown', { isPrimary: false });
+    assert.equal(g.lives, LIVES - 1, 'two thumbs can play');
+    for (let left = LIVES - 2; left >= 0; left--) { send('pointerdown'); send('click'); assert.equal(g.lives, left, 'one tap, one strike'); }
     assert.equal(g.phase, 'over');
     assert.notEqual(canvas.style.touchAction, 'none');
     game.stop();

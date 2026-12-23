@@ -4,7 +4,7 @@ import { after, afterEach, describe, test } from 'node:test';
 import { cleanupAll } from './helpers.ts';
 import { openPhone } from './pocket-page.ts';
 // @ts-ignore the page's own script, plain JavaScript
-import { canStayAwake } from '../public/pocket/awake.js';
+import { canStayAwake, stayAwake } from '../public/pocket/awake.js';
 
 const phone = await openPhone();
 after(() => { phone.close(); cleanupAll(); });
@@ -70,9 +70,10 @@ describe('the mining screen', () => {
   });
 
   test('money on its way to the phone is shown, and only confirmed money fills the bar', async () => {
-    phone.pool = { part: 0.02, pending: 9_000_000, owed: 1_000_000, sending: 6_000_000, paid: 0, payoutMin: 5_000_000 };
+    phone.pool = { part: 0.02, pending: 9_000_000, owed: 1_000_000, sending: 6_000_000, paid: 40_000_000, payoutMin: 5_000_000 };
     await start();
-    assert.match(phone.byId('mPaid')!.textContent, /0\.06 GROAT on its way/);
+    assert.match(phone.byId('mPaid')!.textContent, /0\.4 GROAT paid/);
+    assert.match(phone.byId('mPart')!.textContent, /0\.06 GROAT has been sent and is confirming/);
     assert.equal(phone.byId('mBar')!.style.width, '20%');
     phone.tap('Stop mining');
     await phone.settle();
@@ -91,8 +92,35 @@ describe('the mining screen', () => {
     assert.equal(iphone('18_3_2', true), false);
     assert.equal(iphone('18_4', true), true);
     assert.equal(iphone('17_5', false), true, 'in Safari it works');
+    const ipad = (version: string, standalone?: boolean) => canStayAwake({ wakeLock: {}, standalone, maxTouchPoints: 5, userAgent: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko)${version}` });
+    assert.equal(ipad(' Version/17.5 Safari/604.1', true), false, 'an iPad calls itself a Mac');
+    assert.equal(ipad('', true), false, 'and may not say which version');
+    assert.equal(ipad(' Version/18.4 Safari/604.1', true), true);
+    assert.equal(ipad(' Version/17.5 Safari/604.1', false), true);
     assert.equal(canStayAwake({ wakeLock: {}, userAgent: 'Mozilla/5.0 (Linux; Android 16)' }), true);
     assert.equal(canStayAwake({ userAgent: 'Mozilla/5.0 (Linux; Android 16)' }), false);
+  });
+
+  test('on such an iPhone the page tells you to keep the screen on yourself', async () => {
+    const nav = navigator as any, before = nav.userAgent;
+    Object.assign(nav, { standalone: true, userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X)' });
+    try {
+      await start();
+      assert.match(phone.byId('mAwake')!.textContent, /If your screen turns itself off/);
+    } finally { Object.assign(nav, { standalone: undefined, userAgent: before }); }
+  });
+
+  test('asking again while the last one is still closing works at once', async () => {
+    let want = true;
+    const awake = stayAwake(() => want);
+    await awake.check();
+    want = false; awake.check();
+    want = true; await awake.check();
+    await phone.settle();
+    assert.equal(phone.locks.held, 1);
+    want = false; awake.check();
+    await phone.settle();
+    assert.equal(phone.locks.held, 0);
   });
 
   test('removing the wallet stops the mining', async () => {
