@@ -107,7 +107,7 @@ describe('the coin-striking game', () => {
   });
 
   test('on the page: a tap starts a round and strikes, a scroll does neither', () => {
-    const ctx: any = new Proxy({}, { get: (_t, k) => (k === 'createLinearGradient' ? () => ({ addColorStop() {} }) : () => {}), set: () => true });
+    const ctx: any = new Proxy({}, { get: (_t, k) => (/^create\w+Gradient$/.test(String(k)) ? () => ({ addColorStop() {} }) : () => {}), set: () => true });
     const canvas: any = Object.assign(new EventTarget(), { clientWidth: 300, style: {}, getContext: () => ctx });
     Object.assign(globalThis, { devicePixelRatio: 1, matchMedia: () => ({ matches: true }), ResizeObserver: class { observe() {} disconnect() {} }, requestAnimationFrame: () => 1, cancelAnimationFrame() {} });
     let g: any = null;
@@ -125,6 +125,25 @@ describe('the coin-striking game', () => {
     for (let left = LIVES - 2; left >= 0; left--) { send('pointerdown'); send('click'); assert.equal(g.lives, left, 'one tap, one strike'); }
     assert.equal(g.phase, 'over');
     assert.notEqual(canvas.style.touchAction, 'none');
+    game.stop();
+  });
+
+  test('the strike pad plays the game from below the coin, one tap to one strike', () => {
+    const ctx: any = new Proxy({}, { get: (_t, k) => (/^create\w+Gradient$/.test(String(k)) ? () => ({ addColorStop() {} }) : () => {}), set: () => true });
+    const canvas: any = Object.assign(new EventTarget(), { clientWidth: 300, style: {}, getContext: () => ctx });
+    const pad: any = new EventTarget();
+    Object.assign(globalThis, { devicePixelRatio: 1, matchMedia: () => ({ matches: true }), ResizeObserver: class { observe() {} disconnect() {} }, requestAnimationFrame: () => 1, cancelAnimationFrame() {} });
+    let g: any = null;
+    const taps: string[] = [];
+    const game = mountGame(canvas, { pad, onChange: (x: any) => { g = x; }, onTap: (r: string) => { taps.push(r); } });
+    const send = (type: string, more = {}) => { const e = Object.assign(new Event(type, { cancelable: true }), { isPrimary: true, button: 0, ...more }); pad.dispatchEvent(e); return e; };
+    send('pointerdown'); send('click');
+    assert.equal(g.phase, 'play');
+    assert.deepEqual(taps, [], 'starting is not a strike');
+    for (let left = LIVES - 1; left >= 0; left--) { send('pointerdown'); send('click'); assert.equal(g.lives, left); }
+    assert.equal(g.phase, 'over', 'the tap that ends a round does not start the next');
+    assert.equal(taps.length, LIVES);
+    assert.ok(send('keydown', { key: ' ' }).defaultPrevented && send('keyup', { key: ' ' }).defaultPrevented, 'the space bar is one tap too');
     game.stop();
   });
 

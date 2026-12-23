@@ -29,10 +29,10 @@ class El extends EventTarget {
   click() { this.dispatchEvent(new Event('click')); }
   getContext() { return ctx; }
 }
-const ctx: any = new Proxy({}, { get: (_t, k) => (k === 'createLinearGradient' ? () => ({ addColorStop() {} }) : () => {}), set: () => true });
+const ctx: any = new Proxy({}, { get: (_t, k) => (/^create\w+Gradient$/.test(String(k)) ? () => ({ addColorStop() {} }) : () => {}), set: () => true });
 
 export interface Phone {
-  body: El; locks: { held: number; asked: number; refuse: boolean }; workers: Set<unknown>; frames: Map<number, (t: number) => void>;
+  back(): Promise<void>; body: El; locks: { held: number; asked: number; refuse: boolean }; workers: Set<unknown>; frames: Map<number, (t: number) => void>;
   button(text: string): El; tap(text: string): void; byId(id: string): El | null; settle(): Promise<void>; pool: any; doc: any; close(): void;
 }
 
@@ -49,8 +49,11 @@ export async function openPhone(userAgent = 'Android', standalone?: boolean): Pr
   const frames = new Map<number, (t: number) => void>();
   const timers: NodeJS.Timeout[] = [];
   const doc: any = new EventTarget();
-  Object.assign(doc, { hidden: false, title: '', documentElement: body, getElementById: byId, createElement: (t: string) => new El(t), querySelector: () => null });
+  Object.assign(doc, { body, createElementNS: (_ns: string, t: string) => new El(t), hidden: false, title: '', documentElement: body, getElementById: byId, createElement: (t: string) => new El(t), querySelector: () => null });
+  const listeners: [string, (e: unknown) => void][] = [];
+  const steps: unknown[] = [null]; // the browser's history: the page may add to it, and the phone's back button leaves it
   const phone: Phone = {
+    back: async () => { if (steps.length > 1) { steps.pop(); for (const [type, f] of listeners) if (type === 'popstate') f({}); } await phone.settle(); },
     body, locks, workers, frames, byId, doc,
     pool: { part: 0.02, pending: 0, owed: 0, sending: 0, paid: 0, payoutMin: 5_000_000 },
     button: (text) => { const b = body.all().find((e) => e.tag === 'button' && e.textContent.startsWith(text)); if (!b) throw new Error(`no button "${text}" on: ${byId('view')!.textContent}`); return b; },
@@ -66,7 +69,8 @@ export async function openPhone(userAgent = 'Android', standalone?: boolean): Pr
     work: () => ({ id: 'j', header: '00', target: 'ff', reward: 5e7, networkRate: 1000, pool: phone.pool }),
   };
   const fake: Record<string, unknown> = {
-    window: globalThis, addEventListener() {}, document: doc, Node: El, devicePixelRatio: 1, scrollY: 0, scrollTo() {},
+    window: globalThis, addEventListener: (type: string, f: (e: unknown) => void) => void listeners.push([type, f]),
+    history: { get state() { return steps.at(-1); }, pushState: (s: unknown) => void steps.push(s), replaceState: (s: unknown) => void (steps[steps.length - 1] = s) }, document: doc, Node: El, devicePixelRatio: 1, scrollY: 0, scrollTo() {},
     navigator: { userAgent, standalone, platform: 'x', maxTouchPoints: 5, hardwareConcurrency: 8, vibrate() {}, wakeLock: { request: async () => {
       locks.asked++;
       if (locks.refuse) throw new Error('battery saver');

@@ -8,15 +8,19 @@ import { canStayAwake, stayAwake } from '../public/pocket/awake.js';
 
 const phone = await openPhone();
 after(() => { phone.close(); cleanupAll(); });
-const start = async () => { phone.tap('Start mining'); await phone.settle(); };
+const onPage = (name: string) => phone.body.classList.contains(`on-${name}`);
+const start = async () => { if (!onPage('mine')) phone.tap('Mine'); phone.tap('Start mining'); await phone.settle(); };
+
+// The tab reads as the live speed while mining, so it's found by its place: the last on the bar.
+const mineTab = () => phone.body.all().find((e) => e.classList.contains('bar-nav'))!.children.at(-1)!;
 
 // Whatever a test left behind, the next one starts on the wallet page with nothing mining.
 afterEach(async () => {
   phone.locks.refuse = false;
   const has = (text: string) => phone.body.all().some((e) => e.tag === 'button' && e.textContent.startsWith(text));
   if (has('Create a new wallet')) return;
-  if (!has('Start mining') && !has('Stop mining')) phone.byId('menuBtn')!.click();
-  if (has('Stop mining')) phone.tap('Stop mining');
+  if (phone.workers.size) { mineTab().click(); phone.tap('Stop mining'); }
+  phone.tap('Wallet');
   await phone.settle();
 });
 
@@ -65,6 +69,7 @@ describe('the mining screen', () => {
     phone.byId('menuBtn')!.click(); // back to the wallet
     await phone.settle();
     assert.equal(phone.locks.held, 1);
+    mineTab().click();
     phone.tap('Stop mining');
     await phone.settle();
   });
@@ -79,9 +84,55 @@ describe('the mining screen', () => {
     await phone.settle();
   });
 
+  test('the game has a page of its own, which keeps the screen on and the miner going', async () => {
+    await start();
+    phone.tap('Play Strike');
+    await phone.settle();
+    assert.ok(onPage('play'));
+    assert.equal(phone.locks.held, 1);
+    assert.ok(phone.workers.size > 0);
+    const pad = phone.button('Start'), coin = phone.body.all().find((e) => e.classList.contains('coin'))!;
+    assert.ok(pad.classList.contains('pad') && !coin.all().includes(pad), 'you tap below the coin, not on it');
+    pad.click();
+    assert.ok(phone.button('Strike'));
+    await phone.back();
+    assert.ok(onPage('mine'), 'the phone\'s back button leaves the game');
+    assert.equal(phone.frames.size, 0, 'and the game stops drawing');
+    assert.ok(phone.workers.size > 0);
+  });
+
+  test('the phone\'s back button goes back a page instead of closing the wallet', async () => {
+    phone.tap('Receive');
+    await phone.back();
+    assert.ok(onPage('home'));
+    phone.tap('Send');
+    await phone.back();
+    assert.ok(onPage('home'));
+    phone.byId('menuBtn')!.click();
+    phone.tap('Remove');
+    await phone.back();
+    assert.ok(onPage('settings'), 'one page at a time');
+    await phone.back();
+    assert.ok(onPage('home'));
+  });
+
+  test('a refresh that brings nothing new leaves the wallet page alone', async () => {
+    const before = phone.byId('view')!.children[0];
+    phone.doc.dispatchEvent(new Event('visibilitychange'));
+    await phone.settle();
+    if (phone.byId('view')!.children[0] !== before) { // the minute turned over: times on the page are due a redraw
+      const again = phone.byId('view')!.children[0];
+      phone.doc.dispatchEvent(new Event('visibilitychange'));
+      await phone.settle();
+      assert.equal(phone.byId('view')!.children[0], again);
+    }
+  });
+
   test('says how a round went to a screen reader', async () => {
     await start();
+    phone.tap('Play Strike');
     assert.equal(phone.byId('view')!.querySelector('.say')!.getAttribute('role'), 'status');
+    await phone.back();
     phone.tap('Stop mining');
     await phone.settle();
   });
