@@ -45,8 +45,18 @@ console.log(`Loading ${COIN_NAME} chain from ${args.data} ...`);
 const chain = new Chain(args.data!);
 const wallet = new Wallet(join(args.data!, 'wallet.json'));
 const seen = (address: string) => chain.accounts.has(address);
-if (wallet.rescan(seen)) console.log('Found coins on more of your recovery-phrase addresses');
-setInterval(() => wallet.rescan(seen), 10 * 60_000).unref();
+/** Looks for coins on more of the phrase's addresses. A wallet that can't be saved now must never stop the node. */
+function findCoins() {
+  try {
+    if (wallet.rescan(seen)) console.log('Found coins on more of your recovery-phrase addresses');
+  } catch (e) {
+    console.error(`Found coins on more of your recovery-phrase addresses, but the wallet could not be saved: ${(e as Error).message}. Trying again in 10 minutes.`);
+  }
+}
+findCoins();
+setInterval(findCoins, 10 * 60_000).unref();
+/** Whether this wallet's own 24 words can rebuild a key: not one made at random, or from other words restored beside them. */
+const covered = (k: { phrase?: number }) => k.phrase === 0;
 
 // ---- automatic chain copies ------------------------------------------------------------
 // If nobody else runs a node, this PC's blocks.jsonl is the only copy of everyone's balances. Two copies
@@ -422,7 +432,7 @@ const routes: Record<string, Handler> = {
 
   // Built-in wallet
   'GET /api/wallet': () =>
-    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, recoverable: k.phrase !== undefined, main: k === wallet.main })),
+    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, otherWords: (k.phrase ?? 0) > 0, recoverable: covered(k), main: k === wallet.main })),
 
   // Backup status is safe for phones too; the phrase and backup files are PC-only (see handle()).
   'GET /api/backup': () => {
@@ -432,7 +442,7 @@ const routes: Record<string, Handler> = {
       phraseConfirmed: wallet.phraseConfirmed ?? null,
       password: wallet.hasPassword,
       locked: wallet.locked,
-      oldKeys: wallet.keys.filter((k) => k.phrase === undefined).map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
+      oldKeys: wallet.keys.filter((k) => !covered(k)).map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
       mainAddress: wallet.main.address,
       dataDir: args.data,
       walletCopies: walletCopies.length,
@@ -629,17 +639,18 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
       return wallet.exportBackup(typeof body?.password === 'string' ? body.password : '');
     case '/api/backup/restore': {
       let r: { added: number; replaced?: boolean } | undefined;
+      const had = new Set(wallet.keys.map((k) => k.address));
       try {
         r = body?.phrase !== undefined ? wallet.restorePhrase(body.phrase, seen) : wallet.importBackup(body?.file, String(body?.password ?? ''), seen);
       } catch (e) { fail(e); }
       console.log(`Wallet restored: ${r!.added} address(es) added`);
-      return { ...r, mainAddress: wallet.main.address };
+      return { ...r, uncovered: wallet.keys.filter((k) => !covered(k) && !had.has(k.address)).length, password: wallet.hasPassword, mainAddress: wallet.main.address };
     }
     // The wallet's password (see wallet.ts). Typed on the PC only: the phone dashboard's connection isn't encrypted.
     case '/api/backup/password': {
       const next = String(body?.next ?? '');
-      const old = wallet.keys.filter((k) => k.phrase === undefined && (chain.accounts.get(k.address)?.balance ?? 0) > MIN_FEE);
-      if (next && old.length) throw new HttpError(400, "move the coins in your OLD KEY addresses to your Main address first: if you forgot the password, your 24 words couldn't bring those back");
+      const old = wallet.keys.filter((k) => !covered(k) && (chain.accounts.get(k.address)?.balance ?? 0) > MIN_FEE);
+      if (next && old.length) throw new HttpError(400, "move the coins in your OLD KEY and OTHER WORDS addresses to your Main address first: if you forgot the password, this wallet's 24 words couldn't bring those back");
       let r: { unprotected: string[] } | undefined;
       try { r = wallet.setPassword(next, String(body?.current ?? '')); } catch (e) { fail(e); }
       console.log(next ? 'The wallet has a new password' : 'The wallet no longer has a password');
@@ -647,7 +658,7 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
     }
     case '/api/backup/unlock':
       try { wallet.unlock(String(body?.password ?? '')); } catch (e) { fail(e); }
-      wallet.rescan(seen);
+      findCoins();
       console.log('Wallet unlocked');
       return { locked: false };
     case '/api/backup/lock':
@@ -657,7 +668,7 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
     case '/api/backup/forgot': {
       let r: { lost: string[] } | undefined;
       try { r = wallet.resetWithPhrase(String(body?.phrase ?? '')); } catch (e) { fail(e); }
-      wallet.rescan(seen);
+      findCoins();
       console.log('Wallet rebuilt from its recovery phrase, without a password');
       return r;
     }

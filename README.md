@@ -37,11 +37,13 @@ differ, don't open it.
   copies (scrypt + AES-256-GCM), so a copied file is useless without it. It's off until you set one, and needs your
   24 words confirmed first. After every restart you type it on the PC before you can send coins; mining, incoming
   payments and the till carry on without it, and what the pool owes phones waits. **Forgotten it?** Your 24 words
-  rebuild the wallet. It doesn't cover backup files you downloaded without a password, an old "Hum Data" folder, or
+  rebuild the wallet, but not addresses that came from other words or an old backup: move those coins to your Main
+  address first. It doesn't cover backup files you downloaded without a password, an old "Hum Data" folder, or
   deleted files a specialist could recover from the disk, and it can't stop a virus on the PC while the wallet is unlocked.
   Groat 1.0 can't open a wallet with a password (it stops and changes nothing): remove it before going back.
 - **Older keys.** Wallets from before 0.6 also hold keys made at random, which the phrase can't rebuild.
-  The dashboard marks them OLD KEY and has a button that moves their coins to your Main address.
+  The dashboard marks them OLD KEY and has a button that moves their coins to your Main address. Addresses from other
+  24 words you restored are marked OTHER WORDS, and the same button moves theirs.
 - **Updating.** Unzip the new version anywhere and start it: it stops the old one by itself and uses the
   same Groat Data.
 - **Coming from Hum.** The first start copies your Hum wallet (same keys, same recovery phrase) into

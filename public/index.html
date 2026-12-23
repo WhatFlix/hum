@@ -1276,7 +1276,7 @@ async function loadWallet() {
   $('chipAddrs').textContent = S.wallet.length;
   $('wList').innerHTML = S.wallet.map((k) => `
     <div class="addr-card">
-      <div class="top"><span class="lbl">${esc(k.label)}${k.main ? '<span class="tag c" title="New mining rewards go here">MAIN</span>' : ''}${k.recoverable ? '<span class="tag safe" title="Your recovery phrase can rebuild this address">PHRASE</span>' : '<span class="tag old" title="An older address: only backup files can restore it, not the recovery phrase">OLD KEY</span>'}</span><span class="amt num">${coins(k.balance, 4)}</span></div>
+      <div class="top"><span class="lbl">${esc(k.label)}${k.main ? '<span class="tag c" title="New mining rewards go here">MAIN</span>' : ''}${k.recoverable ? '<span class="tag safe" title="Your recovery phrase can rebuild this address">PHRASE</span>' : k.otherWords ? '<span class="tag old" title="Made from other words you restored: those words can rebuild it, this wallet\'s own can\'t">OTHER WORDS</span>' : '<span class="tag old" title="An older address: only backup files can restore it, not the recovery phrase">OLD KEY</span>'}</span><span class="amt num">${coins(k.balance, 4)}</span></div>
       <div class="a mono"><span>${k.address}</span><button class="btn ghost sm" data-copy="${k.address}">Copy</button><button class="btn ghost sm" data-go="${k.address}">History</button></div>
     </div>`).join('');
   const sel = $('fFrom'), keep = sel.value;
@@ -1604,7 +1604,7 @@ async function loadBackup() {
       ? row('good', '✓', `<b>Recovery phrase written down</b> on ${new Date(b.phraseConfirmed).toLocaleDateString()}. Keep the paper somewhere safe and private: anyone who reads it can take your coins.`)
       : row('warn', '!', '<b>Recovery phrase not written down yet.</b> If this PC dies, the phrase is how you get your coins back.'),
     old.length
-      ? row('warn', '!', `<b>${coins(oldTotal, 2)} ${TK} is in older addresses your phrase can't rebuild.</b> They're in your backup files, but moving them to your Main address makes the phrase alone enough. <a data-backup="move">Move them now</a> (fee ${coins(FEE)} ${TK} each).`)
+      ? row('warn', '!', `<b>${coins(oldTotal, 2)} ${TK} is in addresses this wallet's own phrase can't rebuild</b> (older ones, or ones from other words you restored). They're in your backup files, but moving them to your Main address makes the phrase alone enough. <a data-backup="move">Move them now</a> (fee ${coins(FEE)} ${TK} each).`)
       : row('good', '✓', '<b>Every coin is in an address your phrase can rebuild.</b>'),
     row(b.walletCopies ? 'good' : 'warn', b.walletCopies ? '✓' : '!', `<b>Automatic copies:</b> ${b.walletCopies} wallet cop${b.walletCopies === 1 ? 'y' : 'ies'}${b.lastChainCopy ? `, chain copied ${ago(Date.parse(b.lastChainCopy) / 1000)}` : ', first chain copy within a few minutes'}. They're in the <b>backups</b> folder inside <span class="mono">${esc(b.dataDir)}</span>, which updates never touch.`),
     b.password
@@ -1700,7 +1700,7 @@ function restoreWallet() {
     try {
       const r = await api('/api/backup/restore', phrase ? { phrase } : { file, password: $('rsPw').value });
       await loadWallet();
-      openModal(`<h3>✓ Wallet restored</h3><p class="muted">${r.added} address${r.added === 1 ? '' : 'es'} added. Coins show up once this PC has the chain: if your balance looks low, link to a PC or friend that runs Groat (Network tab) and give it a minute to download.</p><button class="btn primary" data-close style="width:100%">Done</button>`);
+      openModal(`<h3>✓ Wallet restored</h3><p class="muted">${r.added} address${r.added === 1 ? '' : 'es'} added. Coins show up once this PC has the chain: if your balance looks low, link to a PC or friend that runs Groat (Network tab) and give it a minute to download.</p>${r.password && r.uncovered ? `<div class="warnbox"><b>If you forget this wallet's password, its 24 words won't bring back ${r.uncovered === 1 ? 'this address' : 'these addresses'}.</b> Keep the words or backup file ${r.uncovered === 1 ? 'it' : 'they'} came from, or move the coins to your Main address under Backup &amp; restore.</div>` : ''}<button class="btn primary" data-close style="width:100%">Done</button>`);
     } catch (err) { $('rsMsg').className = 'msg err'; $('rsMsg').textContent = err.message; $('rsGo').disabled = false; }
   };
 }
@@ -1778,7 +1778,7 @@ async function moveOldCoins() {
   if (!old.length) return;
   const total = old.reduce((t, k) => t + k.balance - FEE, 0);
   openModal(`<h3>Move coins to your Main address</h3>
-    <p class="muted">Sends ${coins(total, 4)} ${TK} from ${old.length} older address${old.length === 1 ? '' : 'es'} to your Main address, which your recovery phrase can rebuild. It's your own wallet both ends; the fee is ${coins(FEE)} ${TK} per address.</p>
+    <p class="muted">Sends ${coins(total, 4)} ${TK} from ${old.length} address${old.length === 1 ? '' : 'es'} to your Main address, which your recovery phrase can rebuild. It's your own wallet both ends; the fee is ${coins(FEE)} ${TK} per address.</p>
     <div class="msg" id="mvMsg"></div>
     <div style="display:flex;gap:10px"><button class="btn ghost" data-close style="flex:1">Cancel</button><button class="btn primary" id="mvGo" style="flex:1">Move coins</button></div>`);
   $('mvGo').onclick = async () => {
