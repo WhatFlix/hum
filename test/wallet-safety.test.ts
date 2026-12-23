@@ -115,15 +115,16 @@ describe('the password', () => {
     const own = ['wallet - Copy.json', join('backups', 'wallet-mine.txt'), 'wallet.json.damaged-2026-01-01'].map((f) => join(dir, f));
     for (const f of kept) fs.writeFileSync(f, plain);
     fs.writeFileSync(own[0], plain);
-    fs.writeFileSync(own[1], plain.slice(0, -20)); // cut short: it can't be read, but the keys are in it
-    fs.writeFileSync(own[2], plain.slice(0, -20));
+    const cut = plain.slice(0, plain.lastIndexOf('"')); // cut short: it can't be read, but the keys are in it
+    assert.ok(cut.includes(key));
+    fs.writeFileSync(own[1], cut);
+    fs.writeFileSync(own[2], cut);
     listen();
     const { unprotected } = w.setPassword(PW);
     restore();
     for (const f of kept.filter((f) => fs.existsSync(f))) assert.ok(locked(f), f);
     assert.deepEqual([...unprotected].sort(), [...own].sort());
-    assert.equal(read(own[0]), plain, "a copy someone made themselves isn't changed");
-    for (const f of own) assert.ok(read(f).includes(key.slice(0, 100)));
+    assert.ok(read(own[0]) === plain && read(own[1]) === cut && read(own[2]) === cut, "a file Groat didn't make isn't changed");
     assert.ok(!said.some((s) => /Unexpected|JSON|position/.test(s) || s.includes(key.slice(0, 12))), 'nothing from inside a file is logged');
     const again = new Wallet(file);
     again.unlock(PW);
