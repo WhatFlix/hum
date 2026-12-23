@@ -308,7 +308,7 @@ The **Shop** tab turns the dashboard into a till for your main address (a PC, or
 Printable pages your node makes, with your own QR codes in them. Print them, or "Save as PDF" to send.
 
 - **Counter sign & staff sheet** (Shop tab → 🖨️): page 1 is the sign for the counter: *We take Groat*, the shop's
-  name, a permanent QR code to pay the shop (customers use *Scan to pay*, then type the amount), the running perks,
+  name, a permanent QR code to pay the shop (customers use *Scan*, then type the amount), the running perks,
   and how a new customer gets the wallet. Page 2 is a cheat sheet for staff: taking a payment (hand over only when
   the till is green), perks (*Give …* vs *Not valid*), and new customers. It fits one A4 page with up to 5 perks.
 - **👋 New customer** (Shop tab): shows the pocket wallet's code big on screen, for a customer's phone camera. It

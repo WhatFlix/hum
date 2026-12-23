@@ -142,6 +142,8 @@ describe('the coin-striking game', () => {
     assert.deepEqual(taps, [], 'starting is not a strike');
     for (let left = LIVES - 1; left >= 0; left--) { send('pointerdown'); send('click'); assert.equal(g.lives, left); }
     assert.equal(g.phase, 'over', 'the tap that ends a round does not start the next');
+    send('pointerdown'); send('click');
+    assert.equal(g.phase, 'over', 'nor does one just after it, meant for the round that ended');
     assert.equal(taps.length, LIVES);
     assert.ok(send('keydown', { key: ' ' }).defaultPrevented && send('keyup', { key: ' ' }).defaultPrevented, 'the space bar is one tap too');
     game.stop();

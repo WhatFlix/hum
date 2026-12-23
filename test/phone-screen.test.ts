@@ -1,5 +1,6 @@
 // The pocket wallet's mining screen, on the real page scripts: what mines, what keeps the screen on, and when.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { after, afterEach, describe, test } from 'node:test';
 import { cleanupAll } from './helpers.ts';
 import { openPhone } from './pocket-page.ts';
@@ -19,6 +20,7 @@ afterEach(async () => {
   phone.locks.refuse = false;
   const has = (text: string) => phone.body.all().some((e) => e.tag === 'button' && e.textContent.startsWith(text));
   if (has('Create a new wallet')) return;
+  phone.left();
   if (phone.workers.size) { mineTab().click(); phone.tap('Stop mining'); }
   phone.tap('Wallet');
   await phone.settle();
@@ -99,6 +101,8 @@ describe('the mining screen', () => {
     assert.ok(onPage('mine'), 'the phone\'s back button leaves the game');
     assert.equal(phone.frames.size, 0, 'and the game stops drawing');
     assert.ok(phone.workers.size > 0);
+    await phone.back(); // again, without touching the page in between
+    assert.ok(!phone.left() && onPage('home'));
   });
 
   test('the phone\'s back button goes back a page instead of closing the wallet', async () => {
@@ -113,7 +117,34 @@ describe('the mining screen', () => {
     await phone.back();
     assert.ok(onPage('settings'), 'one page at a time');
     await phone.back();
-    assert.ok(onPage('home'));
+    assert.ok(!phone.left() && onPage('home'), 'also without a touch in between');
+    await phone.back();
+    assert.ok(phone.left(), 'and from the wallet page it leaves');
+  });
+
+  test('going back with the arrow leaves no spare step for the back button', async () => {
+    phone.byId('menuBtn')!.click();
+    phone.tap('Remove');
+    phone.body.all().find((e) => e.classList.contains('back'))!.click();
+    await phone.settle();
+    assert.ok(onPage('settings'));
+    assert.equal(phone.steps(), 1);
+    phone.tap('Wallet');
+    await phone.settle();
+    assert.equal(phone.steps(), 0);
+  });
+
+  test('a payment that comes in shows on the wallet page', async () => {
+    phone.account = { balance: 250_000_000, pending: [], history: [{ from: 'groat' + 'a'.repeat(72), to: 'groat' + 'b'.repeat(72), amount: 250_000_000, fee: 0, memo: 'rent', time: 1, height: 1, txid: 't1', id: 't1' }] };
+    phone.doc.dispatchEvent(new Event('visibilitychange'));
+    await phone.settle();
+    assert.match(phone.byId('view')!.textContent, /rent/);
+    assert.match(phone.byId('view')!.textContent, /2\.5/);
+  });
+
+  test('the mine tab still says what it is to a screen reader while it shows the speed', async () => {
+    await start();
+    assert.match(mineTab().getAttribute('aria-label')!, /^Mine/);
   });
 
   test('a refresh that brings nothing new leaves the wallet page alone', async () => {
@@ -174,6 +205,12 @@ describe('the mining screen', () => {
     assert.equal(phone.locks.held, 0);
   });
 
+  test('styles: a message never takes your taps, and stays clear of the strike pad', () => {
+    const css = readFileSync('public/pocket/style.css', 'utf8');
+    assert.match(css, /\.toast \{[^}]*pointer-events: none/);
+    assert.match(css, /\.on-play \.toast \{[^}]*bottom: auto; top:/);
+  });
+
   test('removing the wallet stops the mining', async () => {
     await start();
     phone.byId('menuBtn')!.click();
@@ -184,5 +221,55 @@ describe('the mining screen', () => {
     assert.equal(phone.workers.size, 0);
     assert.equal(phone.locks.held, 0);
     assert.ok(phone.button('Create a new wallet'));
+  });
+
+  // Last, since it makes a real wallet in place of the test one.
+  test('a new wallet: going back shows the same 24 words, and a payment being sent can\'t be left and sent twice', async () => {
+    const view = phone.byId('view')!;
+    const words = () => view.querySelector('.words')!.children.map((e) => e.textContent);
+    const type = (n: number, text: string) => { view.all().filter((e) => e.tag === 'input')[n].value = text; };
+    const until = async (ok: () => boolean) => { for (let i = 0; i < 400 && !ok(); i++) await new Promise((r) => setTimeout(r, 25)); assert.ok(ok(), view.textContent); };
+    phone.tap('Create a new wallet');
+    const first = words();
+    phone.tap("I've written them down");
+    await phone.back();
+    assert.deepEqual(words(), first, 'the words on your paper are still the right ones');
+    phone.tap("I've written them down");
+    view.all().filter((e) => e.tag === 'label').forEach((l, i) => type(i, first[Number(/\d+/.exec(l.textContent)![0]) - 1]));
+    phone.tap('Check');
+    assert.ok(onPage('pin'));
+    await phone.back();
+    assert.ok(onPage('quiz'));
+    await phone.back();
+    assert.deepEqual(words(), first);
+    phone.tap("I've written them down");
+    view.all().filter((e) => e.tag === 'label').forEach((l, i) => type(i, first[Number(/\d+/.exec(l.textContent)![0]) - 1]));
+    phone.tap('Check');
+    type(0, '482915'); type(1, '482915');
+    phone.tap('Save');
+    await until(() => onPage('home'));
+    await phone.settle();
+    assert.equal(phone.steps(), 0, 'nothing left of it to go back into');
+
+    phone.account = { balance: 900_000_000, pending: [], history: [] };
+    phone.tap('Send');
+    type(0, '@alice'); type(1, '2.5');
+    phone.tap('Next');
+    await until(() => onPage('confirm'));
+    let answer = () => {};
+    phone.slow.send = new Promise((r) => { answer = r; });
+    type(0, '482915');
+    phone.tap('Pay');
+    await until(() => phone.sent.length === 1);
+    await phone.back();
+    view.querySelector('.back')!.click();
+    assert.ok(!phone.left() && onPage('confirm'), 'it waits for the payment');
+    assert.match(phone.byId('toast')!.textContent, /Sending your payment/);
+    answer();
+    await until(() => onPage('done'));
+    assert.equal(phone.sent.length, 1);
+    phone.tap('Done');
+    await phone.settle();
+    assert.ok(onPage('home'));
   });
 });

@@ -47,7 +47,7 @@ describe('pocket wallet site', () => {
       assert.ok(!src.includes('/wallet/lib/'), `${f} still points at a node path`);
       for (const [, spec] of src.matchAll(/(?:^|[;\n}])\s*(?:import|export)\s[^'";]*?from\s*['"]([^'"]+)['"]/g) /* real statements, not examples in comments */) {
         assert.ok(spec.startsWith('.'), `${f}: bare import ${spec}`);
-        const target = posix.normalize(posix.join(posix.dirname(f), spec));
+        const target = posix.normalize(posix.join(posix.dirname(f), spec.split('?')[0])); // a version after ? isn't part of the name
         assert.ok(files.has(target), `${f}: ${spec} -> ${target} is missing`);
       }
     }

@@ -13,7 +13,8 @@ import { gcm } from './lib/@noble/ciphers/aes.js';
 import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from './lib/@scure/bip39/index.js';
 import { wordlist } from './lib/@scure/bip39/wordlists/english.js';
 import { stayAwake } from './awake.js';
-import { LIVES, mountGame, paintCoin } from './game.js';
+// The number changes with the file, so a phone never pairs this page with an older saved copy of the game.
+import { LIVES, mountGame, paintCoin } from './game.js?v=2';
 
 const STORE = 'groat.pocket.v1';
 const FEE = 10_000; // 0.0001, the same fee the PC dashboard uses
@@ -62,9 +63,7 @@ function show(...nodes) {
   game?.stop(); // whatever comes next, the game is gone
   game = null;
   homeKey = '';
-  way.back = way.next;
-  way.next = null;
-  keepStep();
+  keepWay();
   v.replaceChildren(...nodes.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false));
   if (shown !== screen) v.animate?.([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 220, easing: 'cubic-bezier(.2,.8,.2,1)' });
   shown = screen;
@@ -95,6 +94,7 @@ function drawTab() {
   if (!bar.nav) return;
   const text = mine.on ? (mine.rate ? `${Math.round(mine.rate).toLocaleString()}/s` : 'Starting') : 'Mine';
   if (bar.speed.textContent !== text) bar.speed.textContent = text;
+  bar.tabs.mine.setAttribute('aria-label', mine.on && mine.rate ? `Mine, ${Math.round(mine.rate)} guesses a second` : 'Mine');
   bar.tabs.mine.classList.toggle('live-tab', mine.on);
 }
 function toast(msg, ms = 2600) {
@@ -293,19 +293,45 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 let screen = '';
 let game = null; // the mining screen's game, while it's showing
 let homeKey = ''; // what the wallet page last showed: an unchanged one isn't redrawn under your finger
-// Android's own back button goes back a page too, instead of closing the wallet: every page that isn't a starting
-// page sits on one extra step of the browser's history, and leaving that step runs the page's own way back.
-const way = { next: null, back: null };
-const back = (to = home) => { way.next = to; return h('button', { class: 'back', type: 'button', 'aria-label': 'Back', onclick: () => to() }, icon('back')); };
-const isStart = () => ['home', 'welcome', 'connect', 'confirmnode'].includes(screen);
-const keepStep = () => { if (!isStart() && !history.state?.step) history.pushState({ step: 1 }, ''); };
+// Android's own back button goes back a page too, instead of closing the wallet. The browser's history holds one step
+// for each page you are in from a starting page. Going in adds a step, always from your tap; going back only takes
+// steps away, because a browser skips any step a page added by itself, and would leave the wallet.
+const way = { next: null, back: null, depth: 0, page: 0, moving: 0, leaving: false, busy: '' };
+/** The arrow back to a page. `depth` is how many pages in this one is. While something mustn't be left half done, `way.busy` says what. */
+const back = (to = home, depth = 1) => {
+  way.next = { to, depth };
+  return h('button', { class: 'back', type: 'button', 'aria-label': 'Back', onclick: () => (way.busy ? toast(way.busy) : to()) }, icon('back'));
+};
+const head = (title, to, depth) => h('div', { class: 'head' }, to ? back(to, depth) : null, h('h1', {}, title));
+/** Notes the way back from the page about to show, and matches the history to it. */
+function keepWay() {
+  const next = way.next ?? (['mine', 'done'].includes(screen) ? { to: home, depth: 1 } : { to: null, depth: 0 });
+  Object.assign(way, { next: null, back: next.to, depth: next.depth, page: way.page + 1 });
+  matchHistory();
+}
+const step = () => history.state?.step ?? 0;
+function matchHistory() {
+  if (way.moving || way.leaving) return;
+  for (let s = step() + 1; s <= way.depth; s++) history.pushState({ step: s }, '');
+  if (way.depth < step()) {
+    way.moving = setTimeout(moved, 1000); // in case the browser never says it has
+    history.go(way.depth - step());
+  }
+}
+function moved() {
+  clearTimeout(way.moving);
+  way.moving = 0;
+  matchHistory();
+}
 window.addEventListener('popstate', () => {
-  if (isStart() || !screen) return;
-  const to = way.back ?? { words: settings, done: home, mine: home }[screen];
-  if (to) to(); // to a starting page, or to one that takes a step of its own
-  else keepStep(); // choosing a PIN: nowhere to go back to, so stay
+  if (!screen) return;
+  if (way.moving) return moved(); // our own doing, not the back button
+  if (way.busy) return toast(way.busy);
+  way.leaving = true;
+  while (way.back && way.depth > step()) way.back();
+  way.leaving = false;
+  matchHistory();
 });
-const head = (title, to) => h('div', { class: 'head' }, to ? back(to) : null, h('h1', {}, title));
 /** The silver groat, `px` across, with its slow gleam. `on` lights the ring that turns while the phone mines. */
 function heroCoin(px, on = false) {
   return h('div', { class: `groat${on ? ' on' : ''}` }, paintCoin(h('canvas', { class: `c${px}`, 'aria-hidden': 'true' }), px), h('i', { class: 'gleam' }));
@@ -334,7 +360,7 @@ function welcome() {
       h('b', {}, '📲 iPhone: add me to your Home Screen first. '),
       'Tap Share, then "Add to Home Screen", open Groat from the new icon and create your wallet there. A wallet made here in Safari stays in Safari and won\'t show up in the icon.') : null,
     h('div', { class: 'stack' },
-      h('button', { class: 'btn primary', type: 'button', onclick: createStart }, 'Create a new wallet'),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => createStart() }, 'Create a new wallet'),
       h('button', { class: 'btn', type: 'button', onclick: restoreStart }, 'I have 24 words'),
     ),
     location.protocol === 'https:' ? null : h('div', { class: 'warnbox' }, h('b', {}, 'Pocket money only. '), 'This page reaches your node over plain http, so keep larger amounts in the PC wallet.'),
@@ -342,14 +368,13 @@ function welcome() {
       h('p', { class: 'small muted' }, 'Connected to the node:'),
       h('div', { class: 'addr-box mono' }, hostOf(node)),
       h('p', { class: 'small muted' }, 'A node shows your balance and passes on the payments you sign. It never sees your keys, but only use a node link from someone you trust.'),
-      h('button', { class: 'btn', type: 'button', onclick: () => connectScreen() }, 'Use a different node'),
+      h('button', { class: 'btn', type: 'button', onclick: () => connectScreen('', welcome, 1) }, 'Use a different node'),
     ) : null,
   );
 }
 
 // Create: show 24 words -> check 3 of them -> choose a PIN.
-function createStart() {
-  const entropy = randomBytes(32);
+function createStart(entropy = randomBytes(32)) {
   const words = entropyToMnemonic(entropy, wordlist).split(' ');
   screen = 'create';
   show(
@@ -362,20 +387,21 @@ function createStart() {
 }
 
 function quiz(entropy, words) {
+  screen = 'quiz';
   const picks = [];
   while (picks.length < 3) { const i = crypto.getRandomValues(new Uint32Array(1))[0] % 24; if (!picks.includes(i)) picks.push(i); }
   picks.sort((a, b) => a - b);
   const inputs = picks.map((i) => h('input', { autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', inputmode: 'text' }));
   const err = h('div', { class: 'err' });
   show(
-    head('Check your words', () => createStart()),
+    head('Check your words', () => createStart(entropy), 2),
     h('p', { class: 'muted' }, 'Type these words from your paper, so we know the phrase is safe.'),
     picks.map((i, k) => h('label', {}, `Word ${i + 1}`, inputs[k])),
     err,
     h('button', { class: 'btn primary', type: 'button', onclick: () => {
       const ok = picks.every((i, k) => inputs[k].value.trim().toLowerCase() === words[i]);
       if (!ok) return (err.textContent = "That doesn't match. Check your paper (or go back to see the words again).");
-      choosePin(entropy);
+      choosePin(entropy, () => quiz(entropy, words), 3);
     } }, 'Check'),
   );
   inputs[0].focus();
@@ -393,12 +419,12 @@ function restoreStart() {
       const phrase = ta.value.trim().toLowerCase().split(/\s+/).join(' ');
       if (phrase.split(' ').length !== 24) return (err.textContent = `That's ${phrase ? phrase.split(' ').length : 0} words; a phrase has 24.`);
       if (!validateMnemonic(phrase, wordlist)) return (err.textContent = "Those words don't form a valid phrase. Check each word and the order.");
-      choosePin(mnemonicToEntropy(phrase, wordlist));
+      choosePin(mnemonicToEntropy(phrase, wordlist), restoreStart, 2);
     } }, 'Restore'),
   );
 }
 
-function choosePin(entropy) {
+function choosePin(entropy, from, depth) {
   screen = 'pin';
   const a = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '12' });
   const b = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '12' });
@@ -409,8 +435,9 @@ function choosePin(entropy) {
     if (a.value !== b.value) return (err.textContent = "The two PINs don't match.");
     go.disabled = true;
     go.replaceChildren(h('span', { class: 'spin' }), ' Locking your wallet…');
+    way.busy = 'Locking your wallet…';
     try {
-      await saveWallet(entropy, a.value);
+      try { await saveWallet(entropy, a.value); } finally { way.busy = ''; }
       wipe(entropy);
       seenTx = null;
       toast('Wallet ready');
@@ -424,7 +451,7 @@ function choosePin(entropy) {
     }
   } }, 'Save');
   show(
-    head('Choose a PIN', loadStore() ? settings : null),
+    head('Choose a PIN', from, depth),
     h('p', { class: 'muted' }, 'You enter it to pay or to see your words. It locks the wallet on this phone; your 24 words still work without it.'),
     h('label', {}, 'PIN (6 to 12 digits)', a),
     h('label', {}, 'Same PIN again', b),
@@ -771,7 +798,7 @@ function playScreen() {
   const word = h('b', {}, 'Start');
   const pad = h('button', { class: 'pad', type: 'button' }, word);
   show(h('div', { class: 'playing', 'aria-live': 'off' },
-    h('div', { class: 'play-top' }, back(mineScreen), lives, h('span', { class: 'best' }, 'Best ', best)),
+    h('div', { class: 'play-top' }, back(mineScreen, 2), lives, h('span', { class: 'best' }, 'Best ', best)),
     canvas,
     h('div', { class: 'play-say' }, say, h('span', { class: 'streak' }, 'Streak ', streak)),
     pad,
@@ -893,7 +920,7 @@ function parseRequest(text) {
   return null;
 }
 
-// Scan to pay: a photo of the QR code (works on plain http, where live camera access is blocked).
+// Scan: a photo of the QR code (works on plain http, where live camera access is blocked).
 let scanFor = 'pay'; // what the next photo of a QR code is for: a payment, or (permanent home) a node's code
 function scan(purpose = 'pay') {
   scanFor = purpose;
@@ -992,8 +1019,10 @@ function confirmPay(p) {
     pay.disabled = true;
     pay.replaceChildren(h('span', { class: 'spin' }), ' Signing…');
     err.textContent = '';
+    way.busy = 'Sending your payment. One moment…'; // leaving now could end in paying twice
     try {
-      const txid = await signAndSend(p, pin.value);
+      let txid;
+      try { txid = await signAndSend(p, pin.value); } finally { way.busy = ''; }
       pin.value = '';
       done(p, txid);
     } catch (e) {
@@ -1011,7 +1040,7 @@ function confirmPay(p) {
     }).catch(() => {});
   }
   show(
-    head(p.perk ? 'Use a perk' : 'Check and pay', p.perk ? home : () => send({ to: p.name ? `@${p.name}` : p.to, amount: fmt(p.amount).replace(/,/g, ''), memo: p.memo })),
+    head(p.perk ? 'Use a perk' : 'Check and pay', p.perk ? home : () => send({ to: p.name ? `@${p.name}` : p.to, amount: fmt(p.amount).replace(/,/g, ''), memo: p.memo }), p.perk ? 1 : 2),
     p.perk ? h('div', { class: 'big-total' }, `🎟️ ${p.perk.reward}`) : h('div', { class: 'big-total' }, `${fmt(p.amount)} ${tk()}`),
     p.perk ? h('p', { class: 'muted small center' }, `Uses your full card at ${p.name ? '@' + p.name : 'this shop'}. Show the next screen at the counter; the till shows it too.`) : stampNote,
     h('div', { class: 'card' },
@@ -1091,7 +1120,7 @@ function settings() {
     h('div', { class: 'card stack' },
       h('h2', {}, 'Security'),
       h('button', { class: 'btn', type: 'button', onclick: () => askPin('Show recovery phrase', showWords) }, 'Show my 24 words'),
-      h('button', { class: 'btn', type: 'button', onclick: () => askPin('Change PIN', (entropy) => choosePin(entropy)) }, 'Change PIN'),
+      h('button', { class: 'btn', type: 'button', onclick: () => askPin('Change PIN', (entropy) => choosePin(entropy, settings, 2)) }, 'Change PIN'),
     ),
     h('div', { class: 'card' },
       h('h2', {}, 'Where this wallet lives'),
@@ -1108,7 +1137,7 @@ function settings() {
       h('h2', {}, 'Node'),
       HOSTED ? h('div', { class: 'addr-box mono' }, hostOf(node)) : null,
       h('p', { class: 'muted small' }, `${info.coin} chain ${info.chainId}, block #${(acct?.height ?? info.height).toLocaleString('en-GB')}. ${online ? 'Connected.' : 'Not reachable right now.'}`),
-      HOSTED ? h('button', { class: 'btn', type: 'button', onclick: () => connectScreen() }, 'Change node') : null,
+      HOSTED ? h('button', { class: 'btn', type: 'button', onclick: () => connectScreen('', settings, 2) }, 'Change node') : null,
     ),
     h('button', { class: 'btn danger', type: 'button', onclick: removeWallet }, 'Remove wallet from this phone'),
   );
@@ -1121,8 +1150,10 @@ function askPin(title, then) {
   const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     go.disabled = true;
     go.replaceChildren(h('span', { class: 'spin' }), ' Checking…');
+    const here = way.page;
     try {
       const entropy = await unlock(pin.value);
+      if (way.page !== here) return wipe(entropy); // you went back meanwhile
       then(entropy);
     } catch (e) {
       go.disabled = false;
@@ -1131,7 +1162,7 @@ function askPin(title, then) {
       pin.value = '';
     }
   } }, 'Continue');
-  show(head(title, settings), h('label', {}, 'PIN', pin), err, go);
+  show(head(title, settings, 2), h('label', {}, 'PIN', pin), err, go);
   pin.focus();
 }
 
@@ -1140,7 +1171,7 @@ function showWords(entropy) {
   wipe(entropy);
   screen = 'words';
   show(
-    head('Your 24 words'),
+    head('Your 24 words', settings, 2),
     h('div', { class: 'warnbox' }, 'Make sure nobody is looking. Anyone who sees these words can take your coins.'),
     h('div', { class: 'words' }, words.map((w) => h('span', {}, w))),
     h('button', { class: 'btn primary', type: 'button', onclick: settings }, 'Hide them'),
@@ -1152,7 +1183,7 @@ function removeWallet() {
   const conf = h('input', { autocomplete: 'off', autocapitalize: 'characters', placeholder: 'REMOVE' });
   const err = h('div', { class: 'err' });
   show(
-    head('Remove this wallet?', settings),
+    head('Remove this wallet?', settings, 2),
     h('div', { class: 'warnbox' }, h('b', {}, 'Only your 24 words can bring it back. '), `Any ${tk()} on it stays on the chain, but without the words nobody can ever spend it.`),
     h('label', {}, 'Type REMOVE to confirm', conf),
     err,
@@ -1183,7 +1214,7 @@ async function tryNode(n) {
   } catch { return false; }
 }
 
-function connectScreen(reason = '') {
+function connectScreen(reason = '', from = null, depth = 0) {
   screen = 'connect';
   $('menuBtn').classList.add('hidden');
   const link = h('input', { placeholder: 'https://…', inputmode: 'url', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' });
@@ -1194,14 +1225,17 @@ function connectScreen(reason = '') {
     if (!n) return (err.textContent = "Paste the node's link: it starts with https://");
     go.disabled = true;
     go.replaceChildren(h('span', { class: 'spin' }), ' Connecting…');
-    if (await tryNode(n)) { setNode(n); return start(); }
+    const here = way.page;
+    const works = await tryNode(n);
+    if (way.page !== here) return; // you went back meanwhile
+    if (works) { setNode(n); return start(); }
     go.disabled = false;
     go.textContent = 'Connect';
     err.textContent = `That isn't a working ${HOME_CHAIN.split('-')[0]} node right now. Check the link, and that the PC running it is on.`;
   } }, 'Connect');
   go.className = 'btn';
   show(
-    h('h1', {}, 'Connect to a node'),
+    head('Connect to a node', from, depth),
     reason ? h('div', { class: 'warnbox' }, reason) : null,
     h('p', { class: 'muted' }, "This page is your wallet's permanent home. Your keys are saved here on this phone and stay put, whatever happens to the node."),
     h('p', { class: 'muted' }, 'On the PC running Groat, click 👛 Pocket wallet, then take a picture of its code here:'),
@@ -1210,7 +1244,7 @@ function connectScreen(reason = '') {
     h('label', {}, 'Node link', link),
     err,
     go,
-    node && loadStore() && info ? h('button', { class: 'btn', type: 'button', onclick: home }, `Back to ${hostOf(node)}`) : null,
+    !from && node && loadStore() && info ? h('button', { class: 'btn', type: 'button', onclick: home }, `Back to ${hostOf(node)}`) : null,
   );
 }
 
@@ -1230,7 +1264,7 @@ function confirmNode(n) {
 async function start() {
   if (HOSTED) {
     const linked = nodeFromText(location.hash.slice(1));
-    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+    if (location.hash) history.replaceState(history.state, '', location.pathname + location.search);
     if (linked && linked !== node) {
       if (!node || !loadStore()) setNode(linked);
       else return confirmNode(linked);

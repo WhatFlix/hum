@@ -30,7 +30,7 @@ button { font-family: inherit; cursor: pointer; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 header.top { display: flex; align-items: center; justify-content: space-between; max-width: 520px; margin: 0 auto; padding: 12px 20px 4px; }
-.on-mine header.top, .on-play header.top, .on-receive header.top, .on-send header.top, .on-confirm header.top, .on-done header.top, .on-create header.top,
+.on-mine header.top, .on-play header.top, .on-receive header.top, .on-send header.top, .on-confirm header.top, .on-done header.top, .on-create header.top, .on-quiz header.top,
 .on-restore header.top, .on-pin header.top, .on-askpin header.top, .on-words header.top, .on-remove header.top, .on-settings header.top { display: none; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; }
 .brand small { display: none; }
@@ -142,7 +142,8 @@ h2 + .tx { border-top: 0; }
 
 .net { max-width: 480px; margin: 8px auto; width: calc(100% - 40px); padding: 12px 16px; border-radius: 14px; font-size: 14px; background: #35171f; color: #fecdd3; }
 .toast { position: fixed; left: 50%; bottom: calc(var(--barh) + 20px + env(safe-area-inset-bottom)); transform: translateX(-50%); width: max-content; max-width: 90vw;
-  background: #eceef4; color: #11131c; border-radius: 14px; padding: 12px 18px; font-weight: 600; box-shadow: 0 10px 40px rgba(0,0,0,.5); z-index: 10; }
+  background: #eceef4; color: #11131c; border-radius: 14px; padding: 12px 18px; font-weight: 600; box-shadow: 0 10px 40px rgba(0,0,0,.5); z-index: 10; pointer-events: none; }
+.on-play .toast { bottom: auto; top: calc(56px + env(safe-area-inset-top)); } /* clear of the pad */
 .spin { display: inline-block; width: 18px; height: 18px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .hidden-copy { position: fixed; top: 0; left: 0; opacity: 0; }
@@ -187,8 +188,11 @@ h2 + .perkcard { border-top: 0; padding-top: 4px; }
 .bar i { display: block; width: 0; height: 100%; border-radius: 4px; background: var(--good); transition: width .6s; }
 
 /* The game: the coin at the top, the pad under your thumbs */
-.on-play main { padding-bottom: 12px; }
-.playing { display: flex; flex-direction: column; height: calc(100vh - 28px); height: calc(100dvh - 28px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); min-height: 460px; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
+.on-play { display: flex; flex-direction: column; height: 100vh; height: 100dvh; }
+.on-play main { flex: 1; min-height: 0; width: 100%; padding-bottom: 12px; }
+.on-play .net { flex: none; }
+.net:not(.hidden) ~ main .playing .coin { width: 36vh; } /* room for the notice above */
+.playing { display: flex; flex-direction: column; height: 100%; min-height: 400px; user-select: none; -webkit-user-select: none; touch-action: manipulation; }
 .play-top { display: flex; align-items: center; justify-content: space-between; margin-left: -10px; }
 .play-top .best { min-width: 44px; color: var(--muted); font-size: 15px; }
 .play-top b, .streak b { color: var(--text); font-variant-numeric: tabular-nums; }
