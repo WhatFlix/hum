@@ -29,6 +29,8 @@ const isU32 = (n: unknown): n is number => typeof n === 'number' && Number.isInt
 const isHash = (s: unknown): s is string => typeof s === 'string' && /^[0-9a-f]{64}$/.test(s);
 const now = () => Math.floor(Date.now() / 1000);
 export const FUTURE_BLOCK = 'timestamp too far in the future';
+/** The block is fine but this computer couldn't save it. Never the sender's fault. */
+export const SAVE_FAILED = 'this node could not save the block (is its disk full?)';
 
 export function blockReward(height: number): number {
   const halvings = Math.floor(height / HALVING_INTERVAL);
@@ -162,6 +164,9 @@ export class Chain {
   private readonly checkpoints: Map<number, string>;
   readonly maxReorgDepth: number;
   private readonly keepBodies: number;
+  /** A failed save may have left part of a line at the end of blocks.jsonl, to be cut off before the next one. */
+  private tornEnd = false;
+  private saveLogged = 0;
 
   /** `opts` is for tests: other checkpoints or rewrite limit than the real ones. */
   constructor(dataDir: string, opts: { checkpoints?: ReadonlyArray<readonly [number, string]>; maxReorgDepth?: number; keepBodies?: number } = {}) {
@@ -171,7 +176,7 @@ export class Chain {
     mkdirSync(dataDir, { recursive: true });
     this.blocksFile = join(dataDir, 'blocks.jsonl');
     const genesis = makeGenesis(loadGenesisSpec());
-    this.commit(genesis.block, genesis.overlay, false);
+    this.commit(genesis.block, genesis.overlay, 0);
     this.load();
   }
 
@@ -332,11 +337,37 @@ export class Chain {
     miner.balance += coinbase.amount;
     overlay.set(coinbase.to, miner);
 
-    this.commit({ height, hash, header, txs }, overlay, opts.persist);
+    // Saved before it counts: a block that is in memory but not in the file would leave a hole there, and every
+    // block after it would be lost at the next start.
+    const block: Block = { height, hash, header, txs };
+    const bytes = opts.persist ? this.saveBlock(block) : 0;
+    if (bytes === null) return SAVE_FAILED;
+    this.commit(block, overlay, bytes);
     return null;
   }
 
-  private commit(block: Block, overlay: Overlay, persist: boolean) {
+  /** Adds the block to the end of blocks.jsonl. Returns the bytes added, or null (file as before) if it can't be saved. */
+  private saveBlock(block: Block): number | null {
+    const line = JSON.stringify(block) + '\n';
+    const end = this.fileEnd.at(-1) ?? 0;
+    try {
+      if (this.tornEnd) this.truncateFile(end);
+      this.tornEnd = false;
+      appendDurable(this.blocksFile, line);
+      return Buffer.byteLength(line);
+    } catch (e: any) {
+      this.tornEnd = true;
+      try { this.truncateFile(end); this.tornEnd = false; } catch { /* tried again before the next save */ }
+      if (Date.now() - this.saveLogged > 60_000) {
+        this.saveLogged = Date.now();
+        console.error(`Block #${block.height} could not be saved (${e?.message ?? e}). The chain stays at #${this.height} until there is room on the disk.`);
+      }
+      return null;
+    }
+  }
+
+  /** `saved`: how many bytes the block takes in blocks.jsonl (0 for genesis and while loading). */
+  private commit(block: Block, overlay: Overlay, saved: number) {
     const undo = new Map<string, Account | null>();
     for (const [address, account] of overlay) {
       undo.set(address, this.accounts.get(address) ?? null);
@@ -358,13 +389,7 @@ export class Chain {
         this.addressIndex.get(a)!.push({ height: block.height, index });
       }
     });
-    if (persist) {
-      const line = JSON.stringify(block) + '\n';
-      this.fileEnd.push((this.fileEnd.at(-1) ?? 0) + Buffer.byteLength(line));
-      appendDurable(this.blocksFile, line);
-    } else {
-      this.fileEnd.push(this.fileEnd.at(-1) ?? 0); // load() fills in the real offset
-    }
+    this.fileEnd.push((this.fileEnd.at(-1) ?? 0) + saved); // while loading, load() fills in the real offset
     this.shed(block.height - this.keepBodies);
     this.pruneMempool();
   }
@@ -521,7 +546,10 @@ export class Chain {
         while (this.height > fork) this.disconnectTip();
         if (old.length > 0 || i > 0) this.truncateFile(cut);
         for (const o of old) this.addBlock(o, { persist: true, checkClock: false, checkPow: false });
+        // With no room even for our own blocks, we stop at the last one saved: their payments go back to waiting.
+        for (const o of old) if (!this.heightOf.has(o.hash)) this.refill(o.txs.slice(1));
         this.refill(pending);
+        if (err === SAVE_FAILED) return { error: err, later: true };
         // A block dated a little ahead of our clock isn't proof of a bad peer: our clock may be slow,
         // or the block will simply be fine in a minute. Only real rule breaks count as invalid.
         if (err === FUTURE_BLOCK) return { error: `block ${fork + 1 + i}: ${err}`, later: true };

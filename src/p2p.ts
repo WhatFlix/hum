@@ -30,7 +30,7 @@ import { readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { CHAIN_ID, MAX_FUTURE_DRIFT, MAX_PEERS, MAX_TARGET, MAX_TXS_PER_BLOCK } from './config.ts';
-import { Chain, retargetBits } from './chain.ts';
+import { Chain, retargetBits, SAVE_FAILED } from './chain.ts';
 import { bitsToTarget, meetsTarget, powHashAsync, workForBits, type Block, type BlockHeader } from './block.ts';
 import { normalizeTx, txId, type Tx } from './tx.ts';
 import { BanList, callerIp, cleanIp, dialable, isLoopback, isPrivateIp, isPublicIp, RateLimiter, senderKey, splitHostPort, subnetKey } from './netguard.ts';
@@ -695,6 +695,7 @@ export class P2P {
           let err: string | null;
           try { err = chain.addBlock(block); } catch (e: any) { err = `malformed block (${e?.message ?? e})`; }
           if (!err) this.remember(hash);
+          if (err === SAVE_FAILED) return reply(res, 503, { error: err }); // our disk, not the sender's fault
           if (err) {
             // A block built on our tip with a clock a bit ahead is an honest mistake; anything else is not.
             this.bans.punish(ip, /future/.test(err) ? 10 : 100, `invalid block: ${err}`);

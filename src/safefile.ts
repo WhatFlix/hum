@@ -6,15 +6,32 @@
 // the new one, never a mix. Important files also keep a backup copy that loading falls back to.
 import { appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
 
+/**
+ * Writes every byte of `data`, or throws. One writeSync call may write only part of it and still report success:
+ * that is what a nearly full disk does, and a wallet cut short that way can't be opened again.
+ */
+function writeAll(fd: number, data: Buffer) {
+  for (let at = 0; at < data.length;) {
+    const n = writeSync(fd, data, at, data.length - at);
+    if (!(n > 0)) throw Object.assign(new Error('could not write the whole file (is the disk full?)'), { code: 'ENOSPC' });
+    at += n;
+  }
+}
+
 /** Replaces `file` with `data` in one step, after the new contents are safely on the disk. */
 export function writeFileAtomic(file: string, data: string | Buffer, opts: { mode?: number; backup?: boolean } = {}) {
   const tmp = `${file}.tmp`;
-  const fd = openSync(tmp, 'w', opts.mode ?? 0o644);
   try {
-    writeSync(fd, typeof data === 'string' ? Buffer.from(data) : data);
-    fsyncSync(fd);
-  } finally {
-    closeSync(fd);
+    const fd = openSync(tmp, 'w', opts.mode ?? 0o644);
+    try {
+      writeAll(fd, typeof data === 'string' ? Buffer.from(data) : data);
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+  } catch (e) {
+    removeQuietly(tmp); // cut short: `file` is still the last good version, and stays that way
+    throw e;
   }
   // Keep the previous good version as a backup before replacing it.
   if (opts.backup && existsSync(file) && isReadable(file)) copyDurable(file, `${file}.bak`);
@@ -40,7 +57,7 @@ function renameRetry(from: string, to: string) {
 export function appendDurable(file: string, data: string) {
   const fd = openSync(file, 'a');
   try {
-    writeSync(fd, Buffer.from(data));
+    writeAll(fd, Buffer.from(data));
     fsyncSync(fd);
   } finally {
     closeSync(fd);
