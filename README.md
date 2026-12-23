@@ -38,7 +38,7 @@ differ, don't open it.
   24 words confirmed first. After every restart you type it on the PC before you can send coins; mining, incoming
   payments and the till carry on without it, and what the pool owes phones waits. **Forgotten it?** Your 24 words
   rebuild the wallet, but not addresses that came from other words or an old backup: move those coins to your Main
-  address first. It doesn't cover backup files you downloaded without a password, an old "Hum Data" folder, or
+  address first (Groat lists them, and asks, before it sets a password). It doesn't cover backup files you downloaded without a password, an old "Hum Data" folder, or
   deleted files a specialist could recover from the disk, and it can't stop a virus on the PC while the wallet is unlocked.
   Groat 1.0 can't open a wallet with a password (it stops and changes nothing): remove it before going back.
 - **Older keys.** Wallets from before 0.6 also hold keys made at random, which the phrase can't rebuild.

@@ -247,6 +247,213 @@ describe('a forgotten password', () => {
   });
 });
 
+// ---- a disk that has already gone wrong ------------------------------------------------------
+
+const say = (w: Wallet) => (w as any).notices as string[];
+const quietly = <T>(use: () => T): T => { listen(); try { return use(); } finally { Object.assign(console, { error: real.error, log: real.log }); } };
+const asideOf = (dir: string) => fs.readdirSync(dir).filter((f) => f.startsWith('wallet.json.damaged-'));
+const cutShort = (f: string) => { const t = read(f); fs.writeFileSync(f, t.slice(0, t.length >> 1)); return t.slice(0, t.length >> 1); };
+/** Does something while the twin can't be replaced. */
+function stuckTwin(use: () => void) { cannotReplace('wallet.json.bak'); listen(); try { use(); } finally { restore(); } }
+
+describe('a damaged wallet.json', () => {
+  test('is replaced by the newest copy, not an older twin, and is kept', () => {
+    const { w, file, dir } = made();
+    const old = generateKeyPair();
+    stuckTwin(() => w.importBackup({ keys: [{ label: 'Old', ...old }] }, '', never));
+    assert.equal(w.keys.length, 2);
+    const cut = cutShort(file);
+    const again = quietly(() => new Wallet(file));
+    assert.ok(again.keys.some((k) => k.privateKey === old.privateKey), 'the imported key is still there');
+    assert.deepEqual(asideOf(dir).map((f) => read(join(dir, f))), [cut]);
+    assert.match(say(again).join(), /damaged/);
+    assert.equal(new Wallet(file).keys.length, 2);
+  });
+
+  test('with a password: the new one opens the newest copy, and the earlier one opens nothing', () => {
+    for (const more of [true, false]) {
+      const { w, file, dir } = made();
+      w.setPassword(PW);
+      stuckTwin(() => { w.setPassword(PW2, PW); if (more) w.create('Newer'); });
+      const cut = cutShort(file);
+      const again = quietly(() => new Wallet(file));
+      assert.throws(() => again.unlock(PW), /wrong password/);
+      quietly(() => again.unlock(PW2));
+      assert.equal(again.keys.length, more ? 2 : 1);
+      assert.deepEqual(asideOf(dir).map((f) => read(join(dir, f))), [cut]);
+      const third = new Wallet(file);
+      third.unlock(PW2);
+      assert.equal(third.keys.length, more ? 2 : 1);
+      assert.deepEqual(third.setPassword(PW, PW2).unprotected, [], 'a locked file cut short holds no readable key');
+    }
+  });
+
+  test('never locks out the right password while a good copy is there', () => {
+    const flip = (a: string) => a.slice(0, -1) + (a.endsWith('0') ? '1' : '0');
+    const damage: Record<string, (v: any) => void> = {
+      'salt changed': (v) => { v.lock.salt = randomBytes(16).toString('base64'); },
+      'salt missing': (v) => { delete v.lock.salt; },
+      'n not allowed': (v) => { v.lock.n = 1000; },
+      'n changed': (v) => { v.lock.n = 2 ** 15; },
+      'iv missing': (v) => { delete v.lock.iv; },
+      'an address changed': (v) => { v.keys[0].address = flip(v.keys[0].address); },
+    };
+    for (const [what, spoil] of Object.entries(damage)) {
+      const { w, file, dir } = made();
+      w.setPassword(PW);
+      const v = JSON.parse(read(file));
+      spoil(v);
+      fs.writeFileSync(file, JSON.stringify(v));
+      const again = quietly(() => new Wallet(file));
+      assert.equal(again.keys[0].address, w.keys[0].address, what);
+      assert.throws(() => again.unlock(PW2), /wrong password/, what);
+      quietly(() => again.unlock(PW));
+      assert.equal(again.keys[0].privateKey, w.keys[0].privateKey, what);
+      assert.ok(say(again).length, `${what}: said on the dashboard`);
+      if (what !== 'an address changed') assert.equal(asideOf(dir).length, 1, what);
+      const third = new Wallet(file);
+      third.unlock(PW);
+      assert.deepEqual(say(third), [], `${what}: put right`);
+    }
+  });
+
+  test('is still there when only an unfinished save is left and the disk is full', () => {
+    for (const lock of [false, true]) {
+      const { w, file, dir } = made();
+      if (lock) w.setPassword(PW);
+      fs.renameSync(file, `${file}.tmp`);
+      fs.rmSync(`${file}.bak`);
+      fs.rmSync(join(dir, 'backups'), { recursive: true });
+      diskFull();
+      listen();
+      const again = new Wallet(file);
+      if (lock) again.unlock(PW);
+      restore();
+      assert.equal(again.keys[0].privateKey, w.keys[0].privateKey);
+      const third = quietly(() => new Wallet(file));
+      if (lock) quietly(() => third.unlock(PW));
+      assert.equal(third.keys[0].privateKey, w.keys[0].privateKey);
+    }
+  });
+});
+
+describe('copies of a wallet with a password', () => {
+  test('a dated copy that ends in zero bytes still opens after a password is set', () => {
+    const { w, file, dir } = made();
+    const dated = join(dir, 'backups', fs.readdirSync(join(dir, 'backups')).sort().at(-1)!);
+    fs.appendFileSync(dated, Buffer.alloc(300));
+    w.setPassword(PW);
+    for (const f of fs.readdirSync(join(dir, 'backups'))) if (join(dir, 'backups', f) !== dated) fs.rmSync(join(dir, 'backups', f));
+    fs.rmSync(file);
+    fs.rmSync(`${file}.bak`);
+    const again = quietly(() => new Wallet(file));
+    again.unlock(PW);
+    assert.equal(again.keys[0].privateKey, w.keys[0].privateKey);
+    const other = newWallet();
+    other.importBackup(JSON.parse(read(dated)), PW, never);
+    assert.ok(other.get(w.keys[0].address));
+  });
+
+  test('one sealed with its zero bytes by an earlier version opens too', () => {
+    const { w, file } = made();
+    w.setPassword(PW);
+    const v = JSON.parse(read(file));
+    const iv = randomBytes(12);
+    const c = createCipheriv('aes-256-gcm', scryptSync(PW, Buffer.from(v.lock.salt, 'base64'), 32, { N: v.lock.n, r: 8, p: 1, maxmem: 256 * v.lock.n * 8 }), iv);
+    const plain = JSON.stringify({ version: 2, phrases: w.phrases.map((p) => p.toString('hex')), phraseConfirmed: w.phraseConfirmed, keys: w.keys });
+    const data = Buffer.concat([c.update(plain + '\u0000'.repeat(200), 'utf8'), c.final()]);
+    Object.assign(v.lock, { iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: data.toString('base64') });
+    const alone = join(tempDir(), 'wallet.json');
+    fs.writeFileSync(alone, JSON.stringify(v));
+    const again = new Wallet(alone);
+    again.unlock(PW);
+    assert.equal(again.keys[0].privateKey, w.keys[0].privateKey);
+  });
+
+  test('unlocking names the ones still readable, and clears away a half-written save', () => {
+    const { w, file } = made();
+    const plain = read(file);
+    let set: string[] = [];
+    stuckTwin(() => { set = w.setPassword(PW).unprotected; });
+    assert.deepEqual(set, [`${file}.bak`]);
+    fs.writeFileSync(`${file}.tmp`, plain.slice(0, plain.lastIndexOf('"')));
+    const again = new Wallet(file);
+    let left: any;
+    stuckTwin(() => { left = again.unlock(PW); });
+    assert.deepEqual(left?.unprotected, [`${file}.bak`]);
+    assert.equal(fs.existsSync(`${file}.tmp`), false);
+    assert.equal((again as any).twinStuck, true);
+    again.create('x'); // the twin can be replaced again
+    assert.equal((again as any).twinStuck, false);
+    assert.ok(locked(`${file}.bak`));
+  });
+
+  test('those made by hand are found whatever they are called, in folders too', () => {
+    const { w, file, dir } = made();
+    const plain = read(file);
+    fs.mkdirSync(join(dir, 'backups', 'mine'));
+    const own = ['Copy of wallet.json', 'Wallet copy.json', join('backups', 'mine', 'wallet.json')].map((f) => join(dir, f));
+    for (const f of own) fs.writeFileSync(f, plain);
+    assert.deepEqual(quietly(() => w.setPassword(PW)).unprotected.sort(), [...own].sort());
+    assert.ok(own.every((f) => read(f) === plain));
+  });
+
+  test('a folder that cannot be looked in is named', () => {
+    const { w, dir } = made();
+    const list = fs.readdirSync;
+    (fs as any).readdirSync = (d: string, ...rest: any[]) => { if (String(d) === join(dir, 'backups')) throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); return (list as any)(d, ...rest); };
+    syncBuiltinESMExports();
+    try { assert.deepEqual(quietly(() => w.setPassword(PW)).unprotected, [join(dir, 'backups')]); }
+    finally { (fs as any).readdirSync = list; syncBuiltinESMExports(); }
+  });
+
+  test('unlocking again and again with a stuck twin pushes no dated copy out', () => {
+    const { w, file, dir } = made();
+    w.setPassword(PW);
+    const before = fs.readdirSync(join(dir, 'backups')).sort();
+    fs.writeFileSync(`${file}.bak`, 'garbage');
+    stuckTwin(() => { for (let i = 0; i < 3; i++) new Wallet(file).unlock(PW); });
+    assert.deepEqual(fs.readdirSync(join(dir, 'backups')).sort(), before);
+  });
+
+  test('a forgotten password keeps both locked files when they differ', () => {
+    const { w, words, file, dir } = made();
+    w.setPassword(PW);
+    const v = JSON.parse(read(file));
+    v.lock.data = 'AAAA' + v.lock.data.slice(4);
+    fs.writeFileSync(file, JSON.stringify(v));
+    const again = new Wallet(file);
+    quietly(() => again.resetWithPhrase(words));
+    const kept = fs.readdirSync(dir).filter((f) => f.includes('.forgotten-'));
+    assert.equal(kept.length, 2);
+    const opened = kept.filter((f) => { try { return newWallet().importBackup(JSON.parse(read(join(dir, f))), PW, never).added > 0; } catch { return false; } });
+    assert.equal(opened.length, 1);
+  });
+
+  test('a key an imported file wrongly says these words make never blocks a forgotten password', () => {
+    const { w, words } = made();
+    const odd = generateKeyPair();
+    w.importBackup({ phraseConfirmed: w.phraseConfirmed, phrases: w.phrases.map((p) => p.toString('hex')), keys: [{ label: 'Odd', phrase: 0, index: 7, ...odd }] }, '', never);
+    assert.equal(w.keys[1].phrase, undefined);
+    w.setPassword(PW);
+    const again = new Wallet(w.file);
+    assert.deepEqual(again.resetWithPhrase(words), { lost: [w.keys[1].address] });
+  });
+
+  test('a changed address list outside the locked part is put right, and said', () => {
+    const { w, file } = made();
+    w.setPassword(PW);
+    const v = JSON.parse(read(file));
+    v.keys[0].address = newWallet().main.address;
+    for (const f of [file, `${file}.bak`]) fs.writeFileSync(f, JSON.stringify(v));
+    const again = new Wallet(file);
+    quietly(() => again.unlock(PW));
+    assert.equal(again.main.address, w.main.address);
+    assert.match(say(again).join(), /address/);
+    assert.equal(new Wallet(file).main.address, w.main.address);
+  });
+});
+
 // ---- a real node -----------------------------------------------------------------------------
 
 const freePort = () => new Promise<number>((done) => { const s = createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as any).port; s.close(() => done(p)); }); });
@@ -301,5 +508,24 @@ test('a password is refused while coins sit in addresses made from other words, 
   const refused = await node.call('/api/backup/password', { next: PW });
   assert.equal(refused.status, 400);
   assert.match(refused.body.error, /24 words/);
+  await node.stop();
+});
+
+test('a password asks first about addresses the 24 words cannot rebuild, even with no coins to be seen', { timeout: 120_000 }, async () => {
+  const other = made();
+  const node = await startNode(tempDir());
+  const { words } = (await node.call('/api/backup/phrase', {})).body;
+  await node.call('/api/backup/confirm', { answers: { 1: words[1], 2: words[2], 3: words[3] } });
+  await node.call('/api/wallet/new', { label: 'used' });
+  await node.call('/api/backup/restore', { phrase: other.words });
+  const asked = await node.call('/api/backup/password', { next: PW });
+  assert.equal(asked.status, 409);
+  assert.match(asked.body.error, new RegExp(other.w.main.address.slice(-6)));
+  assert.equal((await node.call('/api/backup/password', { next: PW, uncovered: ['groat00'] })).status, 409);
+  assert.equal((await node.call('/api/backup')).body.password, false);
+  assert.equal((await node.call('/api/backup/password', { next: PW, uncovered: [other.w.main.address] })).status, 200);
+  const { password, warnings } = (await node.call('/api/backup')).body;
+  assert.deepEqual([password, warnings], [true, []]);
+  assert.deepEqual((await node.call('/api/backup/unlock', { password: PW })).body, { locked: false, unprotected: [], warnings: [] });
   await node.stop();
 });

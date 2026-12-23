@@ -57,6 +57,8 @@ findCoins();
 setInterval(findCoins, 10 * 60_000).unref();
 /** Whether this wallet's own 24 words can rebuild a key: not one made at random, or from other words restored beside them. */
 const covered = (k: { phrase?: number }) => k.phrase === 0;
+/** What the dashboard says about the wallet's files. */
+const walletWarnings = () => [...wallet.notices, ...(wallet.twinStuck ? ["The wallet's second copy (wallet.json.bak) couldn't be updated, so it's out of date. Another program may have it open, or the disk may be full. Groat tries again each time the wallet is saved."] : [])];
 
 // ---- automatic chain copies ------------------------------------------------------------
 // If nobody else runs a node, this PC's blocks.jsonl is the only copy of everyone's balances. Two copies
@@ -444,6 +446,7 @@ const routes: Record<string, Handler> = {
       locked: wallet.locked,
       oldKeys: wallet.keys.filter((k) => !covered(k)).map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
       mainAddress: wallet.main.address,
+      warnings: walletWarnings(),
       dataDir: args.data,
       walletCopies: walletCopies.length,
       lastChainCopy: copies[0] ? new Date(statSync(copies[0]).mtimeMs).toISOString() : null,
@@ -651,16 +654,22 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
       const next = String(body?.next ?? '');
       const old = wallet.keys.filter((k) => !covered(k) && (chain.accounts.get(k.address)?.balance ?? 0) > MIN_FEE);
       if (next && old.length) throw new HttpError(400, "move the coins in your OLD KEY and OTHER WORDS addresses to your Main address first: if you forgot the password, this wallet's 24 words couldn't bring those back");
+      // Their coins may just not be here yet: the chain can still be downloading.
+      const accepted = new Set(Array.isArray(body?.uncovered) ? body.uncovered.map(String) : []);
+      const others = wallet.keys.filter((k) => !covered(k));
+      if (next && others.some((k) => !accepted.has(k.address))) throw new HttpError(409, `if you forget the password, this wallet's 24 words won't bring back ${others.length === 1 ? 'the address' : 'the addresses'} ending ${others.map((k) => k.address.slice(-6)).join(', ')}: keep the words or backup file ${others.length === 1 ? 'it' : 'they'} came from, and tick the box to go on`);
       let r: { unprotected: string[] } | undefined;
       try { r = wallet.setPassword(next, String(body?.current ?? '')); } catch (e) { fail(e); }
       console.log(next ? 'The wallet has a new password' : 'The wallet no longer has a password');
       return { ...r, otherFolders: next ? findOldHumData().filter((d) => d !== args.data) : [] };
     }
-    case '/api/backup/unlock':
-      try { wallet.unlock(String(body?.password ?? '')); } catch (e) { fail(e); }
+    case '/api/backup/unlock': {
+      let r: { unprotected: string[] } | undefined;
+      try { r = wallet.unlock(String(body?.password ?? '')); } catch (e) { fail(e); }
       findCoins();
       console.log('Wallet unlocked');
-      return { locked: false };
+      return { locked: false, ...r, warnings: walletWarnings() };
+    }
     case '/api/backup/lock':
       try { wallet.lockNow(); } catch (e) { fail(e); }
       console.log('Wallet locked');

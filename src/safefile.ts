@@ -106,14 +106,6 @@ export function copyDurable(from: string, to: string) {
   }
 }
 
-/** Moves a damaged file aside (kept for inspection) instead of deleting it. */
-export function setAside(file: string, why: string): string {
-  const to = `${file}.damaged-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-  renameSync(file, to);
-  appendFileSync(`${to}.txt`, `${why}\n`);
-  return to;
-}
-
 export function removeQuietly(file: string) {
   try { rmSync(file, { force: true }); } catch { /* ignore */ }
 }

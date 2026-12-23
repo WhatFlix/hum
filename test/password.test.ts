@@ -148,7 +148,7 @@ describe('wallet password', () => {
     assert.equal(a.keys[0].privateKey, secrets[0]);
     const v = JSON.parse(fs.readFileSync(file, 'utf8'));
     v.lock.data = 'AAAA' + v.lock.data.slice(4);
-    for (const f of [file, `${file}.bak`]) fs.writeFileSync(f, JSON.stringify(v));
+    for (const f of allFiles(join(file, '..'))) fs.writeFileSync(f, JSON.stringify(v));
     assert.throws(() => new Wallet(file).unlock(PW), /wrong password/);
   });
 });

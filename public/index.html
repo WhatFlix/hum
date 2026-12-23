@@ -1600,6 +1600,7 @@ async function loadBackup() {
   if (document.body.classList.contains('on-phone')) $('bannerSub').textContent = 'Open Groat on your PC and go to Wallet → Backup & restore. It takes 2 minutes and gets every coin back if the PC is lost.';
   const row = (cls, st, html) => `<div class="bk-row ${cls}"><div class="st">${st}</div><div>${html}</div></div>`;
   $('bkRows').innerHTML = [
+    ...b.warnings.map((w) => row('warn', '!', esc(w))),
     b.phraseConfirmed
       ? row('good', '✓', `<b>Recovery phrase written down</b> on ${new Date(b.phraseConfirmed).toLocaleDateString()}. Keep the paper somewhere safe and private: anyone who reads it can take your coins.`)
       : row('warn', '!', '<b>Recovery phrase not written down yet.</b> If this PC dies, the phrase is how you get your coins back.'),
@@ -1700,7 +1701,7 @@ function restoreWallet() {
     try {
       const r = await api('/api/backup/restore', phrase ? { phrase } : { file, password: $('rsPw').value });
       await loadWallet();
-      openModal(`<h3>✓ Wallet restored</h3><p class="muted">${r.added} address${r.added === 1 ? '' : 'es'} added. Coins show up once this PC has the chain: if your balance looks low, link to a PC or friend that runs Groat (Network tab) and give it a minute to download.</p>${r.password && r.uncovered ? `<div class="warnbox"><b>If you forget this wallet's password, its 24 words won't bring back ${r.uncovered === 1 ? 'this address' : 'these addresses'}.</b> Keep the words or backup file ${r.uncovered === 1 ? 'it' : 'they'} came from, or move the coins to your Main address under Backup &amp; restore.</div>` : ''}<button class="btn primary" data-close style="width:100%">Done</button>`);
+      openModal(`<h3>✓ Wallet restored</h3><p class="muted">${r.added} address${r.added === 1 ? '' : 'es'} added. Coins show up once this PC has the chain: if your balance looks low, link to a PC or friend that runs Groat (Network tab) and give it a minute to download.</p>${r.uncovered ? `<div class="warnbox"><b>${r.password ? "If you forget this wallet's password, its" : "This wallet's"} 24 words won't bring back ${r.uncovered === 1 ? 'this address' : 'these addresses'}.</b> Keep the words or backup file ${r.uncovered === 1 ? 'it' : 'they'} came from, or move the coins to your Main address under Backup &amp; restore.</div>` : ''}<button class="btn primary" data-close style="width:100%">Done</button>`);
     } catch (err) { $('rsMsg').className = 'msg err'; $('rsMsg').textContent = err.message; $('rsGo').disabled = false; }
   };
 }
@@ -1717,9 +1718,10 @@ function unlockWallet() {
     e.preventDefault();
     $('ulGo').disabled = true;
     try {
-      await api('/api/backup/unlock', { password: $('ulPw').value });
+      const r = await api('/api/backup/unlock', { password: $('ulPw').value });
       await loadWallet();
-      openModal(`<h3>✓ Unlocked</h3><p class="muted">You can send coins again.</p><button class="btn primary" data-close style="width:100%">Done</button>`);
+      const warn = [...r.warnings.map(esc), ...(r.unprotected.length ? [`<b>These places on this PC may still hold your keys unlocked:</b><br>${r.unprotected.map((p) => `<span class="mono" style="overflow-wrap:anywhere">${esc(p)}</span>`).join('<br>')}`] : [])];
+      openModal(`<h3>✓ Unlocked</h3><p class="muted">You can send coins again.</p>${warn.map((w) => `<div class="warnbox">${w}</div>`).join('')}<button class="btn primary" data-close style="width:100%">Done</button>`);
     } catch (err) { $('ulMsg').textContent = err.message; $('ulGo').disabled = false; $('ulPw').select(); }
   };
 }
@@ -1752,6 +1754,8 @@ function walletPassword() {
       ${b.password ? '<label>Current password<input type="password" id="pwCur" autocomplete="current-password" required></label>' : ''}
       <label>New password (at least 10 characters)<input type="password" id="pwNew" autocomplete="new-password"${b.password ? ' placeholder="leave empty to remove it"' : ' required'}></label>
       <label>New password again<input type="password" id="pwNew2" autocomplete="new-password"></label>
+      ${b.oldKeys.length ? `<div class="warnbox"><b>Your 24 words can't rebuild ${b.oldKeys.length === 1 ? 'this address' : 'these addresses'}:</b><br>${b.oldKeys.map((k) => `<span class="mono" style="overflow-wrap:anywhere">${esc(k.address)}</span>`).join('<br>')}<br>If you forget the password, only the words or backup file ${b.oldKeys.length === 1 ? 'it' : 'they'} came from can bring ${b.oldKeys.length === 1 ? 'it' : 'them'} back.
+        <label style="display:flex;gap:8px;align-items:flex-start;margin-top:8px"><input type="checkbox" id="pwKept" style="width:auto;margin-top:3px"> <span>I have those words or that backup file</span></label></div>` : ''}
       <p class="muted" style="font-size:12px">A few unrelated words make a good one. <b>If you forget it, only your 24 words bring your coins back.</b></p>
       <div class="msg err" id="pwMsg"></div>
       <div style="display:flex;gap:10px"><button class="btn ghost" type="button" data-close style="flex:1">Cancel</button><button class="btn primary" id="pwGo" style="flex:1">Save</button></div></form>`);
@@ -1759,10 +1763,11 @@ function walletPassword() {
     e.preventDefault();
     const next = $('pwNew').value;
     if (next !== $('pwNew2').value) return ($('pwMsg').textContent = "The new passwords don't match.");
+    if (next && b.oldKeys.length && !$('pwKept').checked) return ($('pwMsg').textContent = 'Tick the box about the addresses your 24 words can\'t rebuild, or move their coins to your Main address first.');
     if (!next && !confirm('Remove the password? Anyone who copies the wallet file could then take your coins.')) return;
     $('pwGo').disabled = true;
     try {
-      const r = await api('/api/backup/password', { current: $('pwCur')?.value ?? '', next });
+      const r = await api('/api/backup/password', { current: $('pwCur')?.value ?? '', next, uncovered: b.oldKeys.map((k) => k.address) });
       await loadBackup();
       const places = [...r.unprotected, ...r.otherFolders];
       const left = next ? `<div class="warnbox"><b>Copies this password doesn't cover:</b> backup files you downloaded without a password, and copies you made yourself.${places.length ? ` These places on this PC may also hold your keys unlocked:<br>${places.map((p) => `<span class="mono" style="overflow-wrap:anywhere">${esc(p)}</span>`).join('<br>')}<br>Check this wallet works after a restart before you delete anything.` : ''}</div>` : '';
