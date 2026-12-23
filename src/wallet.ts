@@ -828,6 +828,7 @@ export class Wallet {
     // On a wallet that has never been used (a new install), the backup simply becomes the wallet.
     // (One with a password never does: its owner's 24 words must stay the way back in.)
     const fresh = !this.hasPassword && this.keys.length <= 1 && this.keys.every((k) => k.phrase === 0 && !seen(k.address));
+    const own = { phrase: this.phrases[0], confirmed: this.phraseConfirmed };
     if (fresh && w.phrases?.length) {
       this.phrases = [];
       this.keys = [];
@@ -853,7 +854,9 @@ export class Wallet {
     if (!w.keys?.length && !phraseMap.size) throw new Error('that backup file has no keys in it');
     if (fresh && w.phrases?.length) {
       // Words that are damaged in the file, or make none of the keys they should, aren't the ones written down.
-      if (!phraseMap.has(0) || (w.keys?.some((k) => k?.phrase === 0) && !this.keys.some((k) => k.phrase === 0))) this.phraseConfirmed = undefined;
+      if (!phraseMap.has(0) || (w.keys?.some((k) => k?.phrase === 0) && !this.keys.some((k) => k.phrase === 0))) {
+        this.phraseConfirmed = this.phrases[0]?.equals(own.phrase) ? own.confirmed : undefined; // unless they're this wallet's already
+      }
       if (!this.phrases.length) this.phrases.push(randomBytes(32));
     }
     this.ownMain();
