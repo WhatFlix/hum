@@ -208,7 +208,30 @@ describe('the mining screen', () => {
   test('styles: a message never takes your taps, and stays clear of the strike pad', () => {
     const css = readFileSync('public/pocket/style.css', 'utf8');
     assert.match(css, /\.toast \{[^}]*pointer-events: none/);
-    assert.match(css, /\.on-play \.toast \{[^}]*bottom: auto; top:/);
+    assert.match(css, /\.on-play \.toast \{[^}]*bottom: auto/);
+  });
+
+  test('a message during the game sits under the coin, and moves back when you leave', async () => {
+    await start();
+    phone.tap('Play Strike');
+    assert.equal(phone.byId('toast')!.style.top, '380px', 'on the line under the coin');
+    await phone.back();
+    assert.equal(phone.byId('toast')!.style.top, '');
+  });
+
+  test('a name found after you went back doesn\'t open the payment', async () => {
+    let answer = () => {};
+    phone.slow.name = new Promise((r) => { answer = r; });
+    phone.tap('Send');
+    const inputs = phone.byId('view')!.all().filter((e) => e.tag === 'input');
+    inputs[0].value = '@alice'; inputs[1].value = '0.5';
+    phone.account = { balance: 900_000_000, pending: [], history: [] };
+    phone.tap('Next');
+    await phone.back();
+    answer();
+    await phone.settle();
+    phone.slow.name = null;
+    assert.ok(onPage('home'));
   });
 
   test('removing the wallet stops the mining', async () => {
@@ -264,6 +287,7 @@ describe('the mining screen', () => {
     await phone.back();
     view.querySelector('.back')!.click();
     assert.ok(!phone.left() && onPage('confirm'), 'it waits for the payment');
+    assert.equal(phone.steps(), 2, 'and the press is undone');
     assert.match(phone.byId('toast')!.textContent, /Sending your payment/);
     answer();
     await until(() => onPage('done'));
@@ -271,5 +295,42 @@ describe('the mining screen', () => {
     phone.tap('Done');
     await phone.settle();
     assert.ok(onPage('home'));
+
+    // One the node refuses lets you go back again, one page at a time.
+    const pay = async () => {
+      phone.tap('Send');
+      type(0, '@alice'); type(1, '2.5');
+      phone.tap('Next');
+      await until(() => onPage('confirm'));
+      type(0, '482915');
+    };
+    phone.slow.send = null;
+    phone.refuse = 'no thanks';
+    await pay();
+    phone.tap('Pay');
+    await until(() => /Not sent: no thanks/.test(view.textContent));
+    await phone.back();
+    assert.ok(onPage('send'));
+    await phone.back();
+    assert.ok(onPage('home'));
+    phone.refuse = '';
+
+    // One the node never answers holds the page for a while, not for good; its answer then comes as a message.
+    phone.slow.send = new Promise((r) => { answer = r; });
+    await pay();
+    const real = globalThis.setTimeout;
+    let waited = () => {};
+    (globalThis as any).setTimeout = (f: () => void, ms: number) => (ms === 20_000 ? ((waited = f), 0) : real(f, ms));
+    phone.tap('Pay');
+    globalThis.setTimeout = real;
+    await until(() => phone.sent.length === 3);
+    waited();
+    assert.match(view.textContent, /check Activity before paying again/);
+    await phone.back();
+    await phone.back();
+    assert.ok(onPage('home'));
+    answer();
+    await until(() => /was sent/.test(phone.byId('toast')!.textContent));
+    assert.ok(onPage('home'), 'without taking you off the page you are on');
   });
 });

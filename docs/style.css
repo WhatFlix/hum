@@ -143,7 +143,7 @@ h2 + .tx { border-top: 0; }
 .net { max-width: 480px; margin: 8px auto; width: calc(100% - 40px); padding: 12px 16px; border-radius: 14px; font-size: 14px; background: #35171f; color: #fecdd3; }
 .toast { position: fixed; left: 50%; bottom: calc(var(--barh) + 20px + env(safe-area-inset-bottom)); transform: translateX(-50%); width: max-content; max-width: 90vw;
   background: #eceef4; color: #11131c; border-radius: 14px; padding: 12px 18px; font-weight: 600; box-shadow: 0 10px 40px rgba(0,0,0,.5); z-index: 10; pointer-events: none; }
-.on-play .toast { bottom: auto; top: calc(56px + env(safe-area-inset-top)); } /* clear of the pad */
+.on-play .toast { bottom: auto; } /* app.js puts it under the coin */
 .spin { display: inline-block; width: 18px; height: 18px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .hidden-copy { position: fixed; top: 0; left: 0; opacity: 0; }

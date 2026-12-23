@@ -28,13 +28,14 @@ class El extends EventTarget {
   all(): El[] { return this.children.flatMap((c) => [c, ...c.all()]); }
   querySelector(sel: string) { return this.all().find((e) => e.classList.contains(sel.slice(1))) ?? null; }
   focus() {}
+  getBoundingClientRect() { return { top: 380, bottom: 420, left: 0, right: 300, width: 300, height: 40 }; }
   click() { touched.now = true; this.dispatchEvent(new Event('click')); }
   getContext() { return ctx; }
 }
 const ctx: any = new Proxy({}, { get: (_t, k) => (/^create\w+Gradient$/.test(String(k)) ? () => ({ addColorStop() {} }) : () => {}), set: () => true });
 
 export interface Phone {
-  back(): Promise<void>; left(): boolean; steps(): number; account: Record<string, unknown>; slow: { send: Promise<void> | null }; sent: unknown[]; body: El; locks: { held: number; asked: number; refuse: boolean }; workers: Set<unknown>; frames: Map<number, (t: number) => void>;
+  back(): Promise<void>; left(): boolean; steps(): number; account: Record<string, unknown>; slow: { send: Promise<void> | null; name: Promise<void> | null }; sent: unknown[]; refuse: string; body: El; locks: { held: number; asked: number; refuse: boolean }; workers: Set<unknown>; frames: Map<number, (t: number) => void>;
   button(text: string): El; tap(text: string): void; byId(id: string): El | null; settle(): Promise<void>; pool: any; doc: any; close(): void;
 }
 
@@ -63,8 +64,9 @@ export async function openPhone(userAgent = 'Android', standalone?: boolean): Pr
     left: () => { const gone = at < 0; if (gone) at = 0; return gone; },
     steps: () => at,
     account: { balance: 0, pending: [], history: [] },
-    slow: { send: null },
+    slow: { send: null, name: null },
     sent: [],
+    refuse: '',
     body, locks, workers, frames, byId, doc,
     pool: { part: 0.02, pending: 0, owed: 0, sending: 0, paid: 0, payoutMin: 5_000_000 },
     button: (text) => { const b = body.all().find((e) => e.tag === 'button' && e.textContent.startsWith(text)); if (!b) throw new Error(`no button "${text}" on: ${byId('view')!.textContent}`); return b; },
@@ -105,7 +107,7 @@ export async function openPhone(userAgent = 'Android', standalone?: boolean): Pr
     requestAnimationFrame: (f: (t: number) => void) => (frames.set(++frame, f), frame),
     cancelAnimationFrame: (n: number) => void frames.delete(n),
     Worker: class { constructor() { workers.add(this); } postMessage() {} terminate() { workers.delete(this); } },
-    fetch: async (u: unknown, how?: { body?: string }) => { if (String(u).endsWith('/p2p/tx')) { phone.sent.push(how?.body); await phone.slow.send; } return { ok: true, status: 200, json: async () => answers[/\/wallet\/api\/(\w+)/.exec(String(u))?.[1] ?? '']?.() ?? {} }; },
+    fetch: async (u: unknown, how?: { body?: string }) => { if (String(u).endsWith('/p2p/tx')) { phone.sent.push(how?.body); await phone.slow.send; } if (String(u).includes('/api/name')) await phone.slow.name; if (String(u).endsWith('/p2p/tx') && phone.refuse) return { ok: false, status: 400, json: async () => ({ error: phone.refuse }) }; return { ok: true, status: 200, json: async () => answers[/\/wallet\/api\/(\w+)/.exec(String(u))?.[1] ?? '']?.() ?? {} }; },
     setInterval: (f: () => void, ms: number) => { const t = every(f, ms); timers.push(t); return t; },
   };
   for (const [k, value] of Object.entries(fake)) Object.defineProperty(globalThis, k, { value, configurable: true, writable: true });

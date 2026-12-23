@@ -67,6 +67,7 @@ function show(...nodes) {
   v.replaceChildren(...nodes.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false));
   if (shown !== screen) v.animate?.([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 220, easing: 'cubic-bezier(.2,.8,.2,1)' });
   shown = screen;
+  placeToast();
   window.scrollTo(0, 0);
   drawBar();
   awake.check();
@@ -97,9 +98,15 @@ function drawTab() {
   bar.tabs.mine.setAttribute('aria-label', mine.on && mine.rate ? `Mine, ${Math.round(mine.rate)} guesses a second` : 'Mine');
   bar.tabs.mine.classList.toggle('live-tab', mine.on);
 }
+/** During the game a message sits on the line under the coin: over the coin it would hide what you're aiming for. */
+function placeToast() {
+  const line = screen === 'play' ? $('playSay') : null;
+  $('toast').style.top = line ? `${Math.round(line.getBoundingClientRect().top)}px` : '';
+}
 function toast(msg, ms = 2600) {
   const t = $('toast');
   t.textContent = msg;
+  placeToast();
   t.classList.remove('hidden');
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => t.classList.add('hidden'), ms);
@@ -321,12 +328,18 @@ function matchHistory() {
 function moved() {
   clearTimeout(way.moving);
   way.moving = 0;
-  matchHistory();
+  if (way.busy && step() < way.depth) stay();
+  else matchHistory();
+}
+/** Undoes a press of the back button: the step it left is still ahead, so nothing needs adding. */
+function stay() {
+  way.moving = setTimeout(() => { way.moving = 0; }, 1000);
+  history.go(way.depth - step());
 }
 window.addEventListener('popstate', () => {
   if (!screen) return;
   if (way.moving) return moved(); // our own doing, not the back button
-  if (way.busy) return toast(way.busy);
+  if (way.busy) { toast(way.busy); return stay(); }
   way.leaving = true;
   while (way.back && way.depth > step()) way.back();
   way.leaving = false;
@@ -800,7 +813,7 @@ function playScreen() {
   show(h('div', { class: 'playing', 'aria-live': 'off' },
     h('div', { class: 'play-top' }, back(mineScreen, 2), lives, h('span', { class: 'best' }, 'Best ', best)),
     canvas,
-    h('div', { class: 'play-say' }, say, h('span', { class: 'streak' }, 'Streak ', streak)),
+    h('div', { class: 'play-say', id: 'playSay' }, say, h('span', { class: 'streak' }, 'Streak ', streak)),
     pad,
     h('p', { class: 'muted small center' }, 'Mining at ', h('span', { id: 'mRate' }, '…'), '/s. Playing doesn’t affect earnings.'),
   ));
@@ -932,13 +945,16 @@ $('scanFile').addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
   toast('Reading the code…', 8000);
+  const here = way.page;
   try {
     const text = await readQr(file);
     if (scanFor === 'node') {
       const n = nodeFromText(text);
       if (!n) return toast(text ? "That code isn't a node's link. On the PC, click 👛 Pocket wallet and scan the code it shows." : 'No QR code found. Try again, closer and in focus.', 5000);
       toast('Connecting…', 10000);
-      if (!(await tryNode(n))) return toast(`${hostOf(n)} isn't answering right now. Is the PC running it on?`, 5000);
+      const works = await tryNode(n);
+      if (way.page !== here) return $('toast').classList.add('hidden'); // you went back meanwhile
+      if (!works) return toast(`${hostOf(n)} isn't answering right now. Is the PC running it on?`, 5000);
       $('toast').classList.add('hidden');
       setNode(n);
       return start();
@@ -982,6 +998,7 @@ function send(prefill = {}) {
   const maxBtn = h('button', { class: 'btn', type: 'button', onclick: () => { if (bal !== null && bal > FEE) amt.value = fmt(bal - FEE).replace(/,/g, ''); } }, 'Max');
   const next = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     err.textContent = '';
+    const here = way.page;
     const units = parseAmount(amt.value);
     if (!units) return (err.textContent = 'Enter an amount, like 2.5');
     let dest = to.value.trim(), name = null;
@@ -989,6 +1006,7 @@ function send(prefill = {}) {
     if (/^@?[a-z0-9_]{3,15}$/i.test(dest) && !dest.toLowerCase().startsWith(ADDRESS_PREFIX)) {
       try { const r = await get(`/wallet/api/name?n=${encodeURIComponent(dest.replace(/^@/, '').toLowerCase())}`); name = r.name; dest = r.address; }
       catch (e) { return (err.textContent = e.message); }
+      if (way.page !== here) return; // you went back meanwhile
     } else {
       dest = dest.toLowerCase().replace(/^groat:/, '').split('?')[0];
       if (!isAddress(dest)) return (err.textContent = "That address isn't right: check for a typo (the last characters are a checksum).");
@@ -1010,6 +1028,7 @@ function send(prefill = {}) {
   (prefill.to ? amt : to).focus();
 }
 
+const PAY_WAIT = 20_000; // how long a payment being sent holds the page
 function confirmPay(p) {
   screen = 'confirm';
   const pin = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12' });
@@ -1020,12 +1039,21 @@ function confirmPay(p) {
     pay.replaceChildren(h('span', { class: 'spin' }), ' Signing…');
     err.textContent = '';
     way.busy = 'Sending your payment. One moment…'; // leaving now could end in paying twice
+    const here = way.page;
+    const slow = setTimeout(() => {
+      way.busy = '';
+      err.textContent = 'No answer from the node yet. The payment may still go through, so check Activity before paying again.';
+    }, PAY_WAIT);
+    const answered = () => { clearTimeout(slow); if (way.page === here) way.busy = ''; };
     try {
-      let txid;
-      try { txid = await signAndSend(p, pin.value); } finally { way.busy = ''; }
+      const txid = await signAndSend(p, pin.value);
+      answered();
       pin.value = '';
+      if (way.page !== here) { toast(`Your payment of ${fmt(p.amount)} ${tk()} was sent`, 5000); return void refresh(); }
       done(p, txid);
     } catch (e) {
+      answered();
+      if (way.page !== here) return toast(`Your payment of ${fmt(p.amount)} ${tk()} wasn't sent: ${e.message}`, 6000);
       pay.disabled = false;
       pay.textContent = p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`;
       err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : `Not sent: ${e.message}`;
