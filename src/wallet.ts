@@ -329,6 +329,8 @@ export class Wallet {
         if (c.text === text) return false;
         const [mine, its] = [savesOf(c.value), savesOf(value)];
         if (mine && its ? mine <= its : when(c) <= twinTime) return false;
+        // Only its date says it's newer, and a clock can be wrong: that's not enough to bring back an earlier password.
+        if (its && !mine && lockOf(c) !== lockOf(twin[0])) return false;
         return usable(c.value) && (mine && its ? addressesOf(c.value).some((x) => has.has(x)) : covers(c.value, value));
       });
     }
@@ -354,8 +356,8 @@ export class Wallet {
     if (this.from !== this.file || !this.saves || !newest || savesOf(newest.value) <= this.saves) return;
     // Only the twin has it, and that's about to be saved over: keep it, as it may hold the only copy of a key.
     if (!this.isDated(newest)) newest.file = this.keep(newest, 'newer') ?? newest.file;
-    const dated = this.isDated(newest);
-    this.notice(`wallet.json is older than its ${dated ? `copy ${newest.file}` : 'newest copy'}, as if an earlier one was put back. Groat is using it as it is: check that your addresses are all here. If one is missing, restore it from its words${dated ? ', or import that copy' : ' or a backup file'}.`);
+    const named = this.isDated(newest) || newest.file.startsWith(`${this.file}.kept-`);
+    this.notice(`wallet.json is older than its ${named ? `copy ${newest.file}` : 'newest copy'}, as if an earlier one was put back. Groat is using it as it is: check that your addresses are all here. If one is missing, restore it from its words${named ? ', or import that copy' : ' or a backup file'}.`);
   }
 
   /**
@@ -504,18 +506,23 @@ export class Wallet {
     const latest = all.filter(later).sort((a, b) => savesOf(b.value) - savesOf(a.value))[0];
     const others = all.filter((c) => !same.includes(c) && (whole ? (later(c) && salt(c) === salt(latest)) || (!sure && !share(first.value, c.value)) : same.length === 1));
     const keys = new Map<string, Buffer>(); // making a key takes half a second, and most copies share one
+    const open = (copy: Copy): { lock: Lock; text: string } => {
+      const box = (copy.value as LockedFile).lock;
+      const { n, r, p } = box;
+      const id = JSON.stringify([box.salt, n, r, p]);
+      const bytes = Buffer.from(box.salt, 'base64');
+      const key = keys.get(id) ?? passwordKey(String(password), bytes, { n, r, p });
+      keys.set(id, key);
+      return { lock: { key, salt: bytes, n, r, p }, text: unseal(box, key) };
+    };
+    const opens = (copy: Copy) => { try { return !!open(copy); } catch { return false; } };
     let opened: { copy: Copy; lock: Lock; inside: WalletFile; relabelled: boolean } | null = null;
     for (const copy of [...same, ...others]) {
       try {
-        const box = (copy.value as LockedFile).lock;
-        const { n, r, p } = box;
-        const id = JSON.stringify([box.salt, n, r, p]);
-        const bytes = Buffer.from(box.salt, 'base64');
-        const key = keys.get(id) ?? passwordKey(String(password), bytes, { n, r, p });
-        keys.set(id, key);
-        const inside = JSON.parse(unseal(box, key)) as WalletFile;
+        const { lock, text } = open(copy);
+        const inside = JSON.parse(text) as WalletFile;
         const { relabelled } = this.adopt(inside);
-        opened = { copy, lock: { key, salt: bytes, n, r, p }, inside, relabelled };
+        opened = { copy, lock, inside, relabelled };
         break;
       } catch { /* the wrong password, or a damaged copy: try the next */ }
     }
@@ -523,7 +530,7 @@ export class Wallet {
       // A dated copy decided, and it may be one brought here from another PC: then the right password was just refused.
       // The others still aren't opened, as this may be an earlier password. But say what to do.
       for (const c of sure ? [] : [twin, ...this.doubt]) {
-        if (!c || !usable(c.value) || lockOf(c) === salt(first) || (isLocked(c.value) && !(sound(c.value) && openWith(c.value, String(password))))) continue;
+        if (!c || !usable(c.value) || lockOf(c) === salt(first) || (isLocked(c.value) && !(sound(c.value) && opens(c)))) continue;
         const ahead = copies.slice(0, copies.indexOf(c)).filter((o) => this.isDated(o) && isLocked(o.value) && lockOf(o) !== lockOf(c)).map((o) => o.file);
         const names = ahead.length > 5 ? `${ahead.slice(0, 5).join(', ')} and ${ahead.length - 5} more` : ahead.join(', ');
         throw new Error(`${WRONG} for the newest ${ahead.length === 1 ? 'copy' : 'copies'} of this wallet: ${names}. ${isLocked(c.value) ? 'It does open an earlier copy, so if you have changed the password since, use the new one' : 'An earlier copy has no password'}. If you put ${ahead.length === 1 ? 'that file' : 'any of those files'} there from another computer, move ${ahead.length === 1 ? 'it' : 'them'} out of the backups folder and start Groat again.`);

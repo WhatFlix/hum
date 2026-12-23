@@ -2,7 +2,7 @@
 import { after, afterEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createCipheriv, randomBytes, scryptSync } from 'node:crypto';
+import crypto, { createCipheriv, randomBytes, scryptSync } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { createServer } from 'node:net';
@@ -887,6 +887,69 @@ describe('copies that do not belong together', () => {
     quietly(() => open.unlock(PW2));
     assert.ok(open.keys.some((k) => k.privateKey === old.key), 'a readable twin\'s key is added');
     assert.ok([b.file, `${b.file}.bak`].every(locked));
+  });
+
+  /** A copy from before saves were numbered, made while the PC's clock was a day fast. */
+  function dayFast(file: string, dir: string, n = 1) {
+    const { saves: _, ...value } = JSON.parse(read(file));
+    for (const f of backupsOf(dir)) fs.rmSync(f);
+    for (let i = 0; i < n; i++) fs.writeFileSync(join(dir, 'backups', `wallet-${new Date(Date.now() + 86_400_000 + i * 1000).toISOString().replace(/[:.]/g, '-')}.json`), JSON.stringify(value));
+  }
+
+  test('a forgotten password never comes back through a copy dated in the future', () => {
+    const { w, words, file, dir } = made();
+    dayFast(file, dir);
+    w.setPassword(PW);
+    w.lockNow();
+    quietly(() => w.resetWithPhrase(words));
+    w.setPassword(PW2);
+    cutShort(file);
+    const again = quietly(() => new Wallet(file));
+    assert.throws(() => again.unlock(PW), /wrong password/);
+    quietly(() => again.unlock(PW2));
+    assert.ok(w.keys.every((k) => again.get(k.address)));
+
+    const b = made();
+    dayFast(b.file, b.dir);
+    b.w.setPassword(PW);
+    b.w.lockNow();
+    quietly(() => b.w.resetWithPhrase(b.words));
+    cutShort(b.file);
+    assert.equal(quietly(() => new Wallet(b.file)).locked, false, 'nor locks a wallet that has none now');
+  });
+
+  test('a wrong password is refused quickly however many copies there are', () => {
+    const { w, words, file, dir } = made();
+    w.importBackup(withKey().file, '', never);
+    dayFast(file, dir, 28);
+    w.setPassword(PW);
+    for (const f of backupsOf(dir)) if (JSON.parse(read(f)).saves) fs.rmSync(f);
+    secondPc(words, dir, PW2);
+    cutShort(file);
+    const again = quietly(() => new Wallet(file));
+    const real = crypto.scryptSync;
+    let runs = 0;
+    (crypto as { scryptSync: unknown }).scryptSync = (...a: Parameters<typeof real>) => { runs++; return real(...a); };
+    syncBuiltinESMExports();
+    try { assert.throws(() => again.unlock('not any of them'), /wrong password/); } finally { (crypto as { scryptSync: unknown }).scryptSync = real; syncBuiltinESMExports(); }
+    assert.ok(runs >= 2 && runs <= 3, `the slow step ran ${runs} times`);
+  });
+
+  test('a copy kept beside wallet.json is named too', () => {
+    const { w, file, dir } = made();
+    w.setPassword(PW);
+    const old = read(file);
+    w.setPassword('', PW);
+    const before = backupsOf(dir);
+    w.importBackup(withKey().file, '', never);
+    for (const f of backupsOf(dir)) if (!before.includes(f)) fs.rmSync(f);
+    fs.writeFileSync(file, old);
+    const again = quietly(() => new Wallet(file));
+    cannotReplace('newer.json');
+    try { quietly(() => again.unlock(PW)); } finally { restore(); }
+    const kept = fs.readdirSync(dir).filter((f) => f.includes('.kept-'));
+    assert.equal(kept.length, 1);
+    assert.ok(say(again).join().includes(kept[0]), say(again).join());
   });
 
   test('one with another password never locks the owner out without saying what to do', () => {
