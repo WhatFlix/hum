@@ -108,14 +108,21 @@ function openWith(file: LockedFile, password: string): { text: string; lock: Loc
 /** Whether a wallet file can be shown and used: every address in a locked one is whole, and every key in a plain one checks out. */
 function usable(v: any): boolean {
   if (isLocked(v)) return v.keys.length > 0 && v.keys.every((k) => isValidAddress(k?.address));
-  return !!v && Array.isArray(v.keys) && v.keys.every((k: WalletKey) => !!k && !!checkKeyPair(k));
+  return !!v && Array.isArray(v.keys) && worked(v).every((a) => !!a);
+}
+/** The address each key in a plain wallet file makes, or null for one that doesn't check out. Slow, so done once for each file read. */
+const workedOut = new WeakMap<object, (string | null)[]>();
+function worked(v: { keys: WalletKey[] }): (string | null)[] {
+  let list = workedOut.get(v);
+  if (!list) workedOut.set(v, list = v.keys.map((k) => (k ? checkKeyPair(k) : null)));
+  return list;
 }
 
 /** A wallet file's save number; 0 if it has none. */
 const savesOf = (v: any): number => (Number.isInteger(v?.saves) && v.saves > 0 && v.saves < 2 ** 50 ? v.saves : 0);
 
 /** The addresses in a wallet file. */
-const addressesOf = (v: any): string[] => (isLocked(v) ? v.keys.map((k) => k?.address) : v.keys.map((k: WalletKey) => checkKeyPair(k) ?? k?.address));
+const addressesOf = (v: any): string[] => (isLocked(v) ? v.keys.map((k) => k?.address) : worked(v).map((a, i) => a ?? v.keys[i]?.address));
 const share = (a: any, b: any): boolean => { const has = new Set(addressesOf(a)); return addressesOf(b).some((x) => has.has(x)); };
 const covers = (a: any, b: any): boolean => { const has = new Set(addressesOf(a)); return addressesOf(b).every((x) => has.has(x)); };
 
@@ -187,6 +194,8 @@ export class Wallet {
   private top = 0;
   /** If the file in use is older than another copy, the copy of this same wallet with the highest one: a dated one if it can be, as the twin is saved over. */
   private newest: Copy | undefined;
+  /** Dated copies without a save number that may be newer than the numbered ones, but don't hold everything those do. */
+  private doubt: Copy[] = [];
   /** The copy the wallet was read from. */
   private from: string;
   readonly file: string;
@@ -242,8 +251,9 @@ export class Wallet {
         renameSync(best.file, file);
         this.from = file;
         this.damaged = false;
-      } else if (missing && !(twin && usable(twin.value) && lockOf(twin) !== lockOf(best))) {
-        // Not if the twin has another password: the copy may be another PC's, and then it mustn't become this wallet by itself.
+      } else if (missing && ![twin, ...this.doubt].some((c) => c && c !== best && usable(c.value) && (lockOf(c) !== lockOf(best!) || !covers(best!.value, c.value)))) {
+        // Not if another copy has another password, or an address this one lacks: this one may be another PC's, and once it's
+        // wallet.json nothing would look at the others again.
         try { writeFileAtomic(file, best.text, { mode: 0o600 }); } catch (e) { console.error(`Could not put wallet.json back: ${(e as Error).message}`); }
       }
       this.usedOlder(best.file, missing ? 'missing' : 'damaged');
@@ -256,7 +266,7 @@ export class Wallet {
     if (wrongWords) this.damaged = existsSync(file); // kept under another name before it's saved over
     if (wrongWords && !phraseFits(best.value, 0)) this.notice("The recovery words in wallet.json were damaged, and no copy had them whole. Your keys are fine, but words you wrote down before may not match this wallet: keep them, save a backup file, and write down the words Groat shows now as well.");
     this.otherWords(best.value);
-    const gathered = this.gather(twin);
+    const gathered = this.gather([twin, ...this.doubt]);
     if (renamed) console.log(`Gave ${renamed} address(es) the current address prefix (same keys)`);
     if (!this.phrases.length) {
       // A wallet from before recovery phrases: give it one, and make its first phrase address the main
@@ -286,7 +296,8 @@ export class Wallet {
    * Newer means a higher save number. Copies from before those go by the clock, which may have been wrong: then a dated
    * one comes first only if it holds every address the twin does. One from another wallet never does. In the same way, a
    * dated copy without a number comes before the numbered ones only if it's later than all of them and holds everything
-   * the newest of them does (an earlier version of Groat was used again for a while).
+   * the newest of them does (an earlier version of Groat was used again for a while), or has nothing to do with them (the
+   * numbered ones are from another wallet). The other later ones are looked at again once a copy is chosen: see `doubt`.
    */
   private copies(): Copy[] {
     const read = (file: string): Copy[] => {
@@ -299,9 +310,12 @@ export class Wallet {
     const numbered = byClock.filter((c) => savesOf(c.value)).sort((a, b) => savesOf(b.value) - savesOf(a.value));
     const last = Math.max(0, ...numbered.map(when));
     let later = numbered.length ? byClock.filter((c) => !savesOf(c.value) && when(c) > last) : [];
-    if (later.length) { // checking keys is slow, so only when there is one
-      const top = numbered.find((c) => usable(c.value));
-      later = top ? later.filter((c) => lockOf(c) === lockOf(top) && usable(c.value) && covers(c.value, top.value)) : later;
+    this.doubt = [];
+    const top = later.length ? numbered.find((c) => usable(c.value)) : undefined; // checking keys is slow, so only when there's one
+    if (top) {
+      const sharing = later.filter((c) => usable(c.value) && share(top.value, c.value));
+      this.doubt = sharing.filter((c) => lockOf(c) !== lockOf(top) || !covers(c.value, top.value));
+      later = later.filter((c) => usable(c.value) && !this.doubt.includes(c));
     }
     const dated = [...later, ...numbered, ...byClock.filter((c) => !savesOf(c.value) && !later.includes(c))];
     const twin = read(`${this.file}.bak`);
@@ -344,23 +358,33 @@ export class Wallet {
     this.notice(`wallet.json is older than its ${dated ? `copy ${newest.file}` : 'newest copy'}, as if an earlier one was put back. Groat is using it as it is: check that your addresses are all here. If one is missing, restore it from its words${dated ? ', or import that copy' : ' or a backup file'}.`);
   }
 
-  /** Keeps a copy that's about to be saved over with the dated ones, never readable if the wallet has a password. Returns its file, or null if it couldn't be. */
+  /**
+   * Keeps a copy that's about to be saved over: with the dated ones, or beside wallet.json if that can't be done. Never
+   * readable if the wallet has a password. Returns its file, or null if it couldn't be kept.
+   */
   private keep(c: Copy, why: string): string | null {
-    const file = join(this.backupDir, `wallet-${stamp()}-${why}.json`);
-    try {
-      mkdirSync(this.backupDir, { recursive: true });
-      writeFileAtomic(file, this.lock && !isLocked(c.value) ? seal(c.text, this.lock) : c.text, { mode: 0o600 });
-      return file;
-    } catch { return null; }
+    const at = stamp();
+    for (const file of [join(this.backupDir, `wallet-${at}-${why}.json`), `${this.file}.kept-${at}`]) {
+      try {
+        mkdirSync(dirname(file), { recursive: true });
+        writeFileAtomic(file, this.lock && !isLocked(c.value) ? seal(c.text, this.lock) : c.text, { mode: 0o600 });
+        return file;
+      } catch { /* try the next place */ }
+    }
+    return null;
   }
 
   /**
-   * After a dated copy was used instead of a damaged or missing wallet.json: the twin, which is about to be saved over, may
-   * have addresses that copy lacks (it can be from another PC with the same words). Adds them if the twin can be opened,
-   * and otherwise keeps it and says so. Returns whether any were added.
+   * After a dated copy was used instead of a damaged or missing wallet.json: the twin, which is about to be saved over, and
+   * any copy that may be newer may have addresses that one lacks (it can be from another PC with the same words). Adds
+   * them if the copy can be opened, and otherwise keeps it and says so. Returns whether any were added.
    */
-  private gather(twin: Copy | undefined): boolean {
-    if (!twin || this.from === this.file || this.from === twin.file || !usable(twin.value)) return false;
+  private gather(copies: (Copy | undefined)[]): boolean {
+    return copies.filter((c) => c && this.gatherFrom(c)).length > 0;
+  }
+
+  private gatherFrom(twin: Copy): boolean {
+    if (this.from === this.file || this.from === twin.file || !usable(twin.value)) return false;
     const has = new Set(this.keys.map((k) => k.address));
     const lacks = addressesOf(twin.value).filter((a) => !has.has(a));
     if (!lacks.length) return false;
@@ -372,8 +396,11 @@ export class Wallet {
         return true;
       }
     } catch { /* it can't be opened after all: keep it */ }
-    const file = this.keep(twin, 'other');
-    this.notice(`${basename(twin.file)} has ${lacks.length} address${lacks.length === 1 ? '' : 'es'} this wallet doesn't, ending ${lacks.slice(0, 5).map((a) => a.slice(-6)).join(', ')}${lacks.length > 5 ? ' and more' : ''}. ${file ? `It's kept as ${file}: to bring ${lacks.length === 1 ? 'it' : 'them'} back, import that file${isLocked(twin.value) ? ' with the password it had' : ''}.` : 'Restore them from their words or a backup file.'}`);
+    const file = this.isDated(twin) ? twin.file : this.keep(twin, 'other');
+    // Its own password was just tried on it, or its checksum is wrong: importing it wouldn't work.
+    const spoilt = isLocked(twin.value) && (!sound(twin.value) || (!!this.lock && lockOf(twin) === this.lock.salt.toString('base64')));
+    if (spoilt) this.notice(`${basename(twin.file)} has ${lacks.length} address${lacks.length === 1 ? '' : 'es'} this wallet doesn't, ending ${lacks.slice(0, 5).map((a) => a.slice(-6)).join(', ')}${lacks.length > 5 ? ' and more' : ''}, but it may be damaged.${file ? ` It's kept as ${file}.` : ''} Restore ${lacks.length === 1 ? 'it' : 'them'} from the words or a backup file, or import an older copy from the backups folder.`);
+    else this.notice(`${basename(twin.file)} has ${lacks.length} address${lacks.length === 1 ? '' : 'es'} this wallet doesn't, ending ${lacks.slice(0, 5).map((a) => a.slice(-6)).join(', ')}${lacks.length > 5 ? ' and more' : ''}. ${file ? `It's kept as ${file}: to bring ${lacks.length === 1 ? 'it' : 'them'} back, import that file${isLocked(twin.value) ? ' with the password it had' : ''}.` : 'Restore them from their words or a backup file.'}`);
     return false;
   }
 
@@ -494,9 +521,12 @@ export class Wallet {
     }
     if (!opened) {
       // A dated copy decided, and it may be one brought here from another PC: then the right password was just refused.
-      // The twin still isn't opened, as this may be an earlier password. But say what to do.
-      if (!sure && twin && usable(twin.value) && lockOf(twin) !== salt(first) && (!isLocked(twin.value) || (sound(twin.value) && openWith(twin.value, String(password))))) {
-        throw new Error(`${WRONG} for the newest copy of this wallet, ${first.file}. ${isLocked(twin.value) ? 'It does open an earlier copy, so if you have changed the password since, use the new one' : 'An earlier copy has no password'}. If you put that newest copy there from another computer, move it out of the backups folder and start Groat again.`);
+      // The others still aren't opened, as this may be an earlier password. But say what to do.
+      for (const c of sure ? [] : [twin, ...this.doubt]) {
+        if (!c || !usable(c.value) || lockOf(c) === salt(first) || (isLocked(c.value) && !(sound(c.value) && openWith(c.value, String(password))))) continue;
+        const ahead = copies.slice(0, copies.indexOf(c)).filter((o) => this.isDated(o) && isLocked(o.value) && lockOf(o) !== lockOf(c)).map((o) => o.file);
+        const names = ahead.length > 5 ? `${ahead.slice(0, 5).join(', ')} and ${ahead.length - 5} more` : ahead.join(', ');
+        throw new Error(`${WRONG} for the newest ${ahead.length === 1 ? 'copy' : 'copies'} of this wallet: ${names}. ${isLocked(c.value) ? 'It does open an earlier copy, so if you have changed the password since, use the new one' : 'An earlier copy has no password'}. If you put ${ahead.length === 1 ? 'that file' : 'any of those files'} there from another computer, move ${ahead.length === 1 ? 'it' : 'them'} out of the backups folder and start Groat again.`);
       }
       throw new Error(WRONG);
     }
@@ -516,7 +546,7 @@ export class Wallet {
       this.notice("The list of addresses kept outside the wallet's locked part was damaged or had been changed, so an address shown while it was locked may not have been yours. It's right now. If you gave one out or mined to it before unlocking, check it against the list here.");
     }
     this.otherWords(inside);
-    const gathered = this.gather(twin);
+    const gathered = this.gather([twin, ...this.doubt]);
     const changed = (this.phrases.length > 0 && this.ownMain()) || opened.relabelled || gathered || this.saves < this.top;
     // Only wallet.json and its twin: nothing in the wallet has changed, so another dated copy would just push out an old one.
     if (changed) {
@@ -620,7 +650,7 @@ export class Wallet {
       const unfinished = beside && (is === `${name}.tmp` || is === `${name}.bak.tmp`);
       const inBackups = dirname(f) === this.backupDir;
       // Never through a link: the file it leads to would stay as it is.
-      const ours = !link && (unfinished || (inBackups && /^wallet-.*\.json(\.tmp)?$/.test(is)) || (beside && is.startsWith(`${name}.forgotten-`)));
+      const ours = !link && (unfinished || (inBackups && /^wallet-.*\.json(\.tmp)?$/.test(is)) || (beside && (is.startsWith(`${name}.forgotten-`) || is.startsWith(`${name}.kept-`))));
       const v = parsed(f);
       if (isLocked(v)) {
         if (ours && old && v.lock.salt === old.salt.toString('base64')) {
@@ -681,6 +711,7 @@ export class Wallet {
     const kept = [...new Set([this.file, `${this.file}.bak`, `${this.file}.tmp`, this.from])].map((file) => ({ file, value: parsed(file) })).filter((c) => isLocked(c.value))
       .filter((c, i, all) => all.findIndex((o) => JSON.stringify(o.value) === JSON.stringify(c.value)) === i);
     const at = stamp();
+    const twin = this.copies().find((c) => c.file === `${this.file}.bak`);
     kept.forEach((c, i) => copyDurable(c.file, `${this.file}.forgotten-${at}${i ? `-${i + 1}` : ''}`));
     const before = { keys: this.keys, confirmed: this.phraseConfirmed, saves: this.saves };
     try {
@@ -689,12 +720,13 @@ export class Wallet {
       this.phraseConfirmed = new Date().toISOString(); // they just typed it in
       this.hasPassword = false;
       if (this.newest && !isLocked(this.newest.value)) this.olderInUse(); // a readable twin isn't one of those kept above
+      this.gather([twin, ...this.doubt]);
       this.save();
     } catch (e) {
       Object.assign(this, { keys: before.keys, phraseConfirmed: before.confirmed, saves: before.saves, phrases: [], hasPassword: true });
       throw e;
     }
-    return { lost };
+    return { lost: lost.filter((a) => !this.get(a)) };
   }
 
   /** A brand-new wallet: one phrase, one address. */
