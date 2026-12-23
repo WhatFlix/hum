@@ -700,6 +700,99 @@ describe('recovery words', () => {
   });
 });
 
+describe('a password that is not this wallet\'s any more', () => {
+  test('never brings back the wallet from before a forgotten password', () => {
+    for (const early of [false, true]) for (const more of [false, true]) {
+      const { w, words, file, dir } = made();
+      w.importBackup(withKey().file, '', never); // the words can't rebuild this one, so the reset leaves it behind
+      w.setPassword(PW);
+      const again = new Wallet(file);
+      quietly(() => again.resetWithPhrase(words));
+      again.setPassword(PW2);
+      if (more) again.create('Newer');
+      if (early) unnumbered(dir);
+      const main = read(file);
+      const third = quietly(() => new Wallet(file));
+      assert.throws(() => third.unlock(PW), /wrong password/, `without numbers ${early}`);
+      assert.equal(read(file), main);
+      quietly(() => third.unlock(PW2));
+      assert.equal(third.keys.length, more ? 2 : 1);
+      assert.deepEqual(asideOf(dir), []);
+    }
+  });
+
+  test('nor another wallet whose copy is in the backups folder', () => {
+    const { w, file, dir } = made();
+    w.setPassword(PW);
+    const other = made();
+    other.w.setPassword(PW2);
+    for (let i = 0; i < 5; i++) other.w.create('x');
+    fs.copyFileSync(other.file, join(dir, 'backups', 'wallet-2027-01-01T00-00-00-000Z.json'));
+    const main = read(file);
+    const again = quietly(() => new Wallet(file));
+    assert.throws(() => again.unlock(PW2), /wrong password/);
+    assert.equal(read(file), main);
+    quietly(() => again.unlock(PW));
+  });
+
+  test('but the current one still opens the newest copy after an older wallet.json is put back', () => {
+    for (const more of [false, true]) {
+      const { w, file } = made();
+      w.setPassword(PW);
+      const old = read(file);
+      w.setPassword(PW2, PW);
+      if (more) w.create('Newer');
+      fs.writeFileSync(file, old);
+      const again = quietly(() => new Wallet(file));
+      quietly(() => again.unlock(PW2));
+      assert.equal(again.keys.length, more ? 2 : 1);
+    }
+  });
+});
+
+describe('starting', () => {
+  test('goes on while another program has the twin open', () => {
+    const { w, file } = made();
+    const open = fs.readFileSync;
+    (fs as any).readFileSync = (f: any, ...rest: any[]) => { if (String(f) === `${file}.bak`) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); return (open as any)(f, ...rest); };
+    syncBuiltinESMExports();
+    try { assert.equal(quietly(() => new Wallet(file)).main.address, w.main.address); } finally { (fs as any).readFileSync = open; syncBuiltinESMExports(); }
+  });
+
+  test('says so when wallet.json is older than its copies', () => {
+    const { w, file } = made();
+    const old = read(file);
+    w.create('x');
+    fs.writeFileSync(file, old);
+    assert.match(say(quietly(() => new Wallet(file))).join(), /older than the newest copy/);
+    assert.deepEqual(say(new Wallet(file)), []);
+  });
+
+  test('never calls this wallet\'s own words damaged because of another phrase\'s key', () => {
+    const { w, words, file, dir } = made();
+    const v = JSON.parse(read(file));
+    v.phrases.push(randomBytes(32).toString('hex'));
+    v.keys.push({ label: 'Odd', created: v.keys[0].created, phrase: 1, index: 0, ...generateKeyPair() });
+    for (const f of [file, `${file}.bak`, ...backupsOf(dir)]) fs.writeFileSync(f, JSON.stringify(v));
+    const again = quietly(() => new Wallet(file));
+    assert.deepEqual(say(again), []);
+    assert.ok(again.phraseConfirmed && again.phraseWords().join(' ') === words && again.keys.length === 2 && again.main.address === w.main.address);
+  });
+});
+
+test('a backup file whose words are damaged still brings its keys back, and asks for words to be written down', () => {
+  for (const bad of [`x${'0'.repeat(63)}`, '0'.repeat(64)]) {
+    const { w } = made();
+    const file = w.exportBackup('') as any;
+    file.wallet.phrases[0] = bad;
+    const other = newWallet();
+    other.importBackup(file, '', never);
+    assert.ok(other.keys.some((k) => k.privateKey === w.keys[0].privateKey));
+    assert.equal(other.phraseConfirmed, undefined);
+    assert.throws(() => other.setPassword(PW), /recovery phrase first/);
+  }
+});
+
 // ---- a real node -----------------------------------------------------------------------------
 
 const freePort = () => new Promise<number>((done) => { const s = createServer().listen(0, '127.0.0.1', () => { const p = (s.address() as any).port; s.close(() => done(p)); }); });
