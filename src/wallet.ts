@@ -116,6 +116,7 @@ const savesOf = (v: any): number => (Number.isInteger(v?.saves) && v.saves > 0 &
 
 /** The addresses in a wallet file. */
 const addressesOf = (v: any): string[] => (isLocked(v) ? v.keys.map((k) => k?.address) : v.keys.map((k: WalletKey) => checkKeyPair(k) ?? k?.address));
+const share = (a: any, b: any): boolean => { const has = new Set(addressesOf(a)); return addressesOf(b).some((x) => has.has(x)); };
 const covers = (a: any, b: any): boolean => { const has = new Set(addressesOf(a)); return addressesOf(b).every((x) => has.has(x)); };
 
 /** Whether these words make this key at the number it says. */
@@ -182,6 +183,8 @@ export class Wallet {
   /** This wallet's save number, and the highest in any of its copies. */
   private saves = 0;
   private top = 0;
+  /** The copy of this same wallet with the highest one: a dated one if it can be, as the twin is saved over. */
+  private newest: Copy | undefined;
   /** The copy the wallet was read from. */
   private from: string;
   readonly file: string;
@@ -203,6 +206,8 @@ export class Wallet {
       wrongWords = !whole;
     }
     this.top = Math.max(0, ...all.map((c) => savesOf(c.value)));
+    if (best) this.newest = all.filter((c) => savesOf(c.value) && usable(c.value) && share(best.value, c.value))
+      .sort((a, b) => savesOf(b.value) - savesOf(a.value) || Number(this.isDated(b)) - Number(this.isDated(a)))[0];
     if (!best) {
       if (!own.some((f) => existsSync(f))) {
         this.start();
@@ -306,8 +311,15 @@ export class Wallet {
     console.log(text);
   }
 
+  private isDated(c: Copy): boolean {
+    return dirname(c.file) === this.backupDir;
+  }
+
   private olderInUse() {
-    if (this.saves && this.saves < this.top) this.notice('wallet.json is older than the newest copy in "backups", as if an earlier one was put back. Groat is using it as it is: check that your addresses are all here. If one is missing, restore it from its words, or import the newest copy from before today.');
+    const { newest } = this;
+    if (this.from !== this.file || !this.saves || !newest || savesOf(newest.value) <= this.saves) return;
+    const dated = this.isDated(newest);
+    this.notice(`wallet.json is older than its ${dated ? `copy ${newest.file}` : 'newest copy'}, as if an earlier one was put back. Groat is using it as it is: check that your addresses are all here. If one is missing, restore it from its words${dated ? ', or import that copy' : ' or a backup file'}.`);
   }
 
   private usedOlder(from: string, why: string) {
@@ -391,17 +403,17 @@ export class Wallet {
     const all = this.copies().filter((c) => isLocked(c.value));
     // The first undamaged copy decides which password is the right one, by its salt. One with another salt has an earlier
     // password: opening it would lose what was saved since, and let that password back in. So one of those only gets a try:
-    // - if it's a later save of this wallet, by its number (an older wallet.json was put back by hand);
-    // - if both wallet.json and its twin are damaged and it holds an address the first doesn't, which may be another wallet's;
+    // - if it has the password of this wallet's latest save, by its number (an older wallet.json was put back by hand);
+    // - if both wallet.json and its twin are damaged and it shares no address with the first, which may be another wallet's;
     // - if nothing says which copies are damaged.
     const salt = (c: Copy) => (c.value as LockedFile).lock.salt;
     const whole = all.find((c) => sound(c.value));
     const first = whole ?? all[0];
     const same = all.filter((c) => salt(c) === salt(first));
     const sure = first.file === this.file || first.file === `${this.file}.bak`;
-    const has = new Set(addressesOf(first.value));
-    const later = (c: Copy) => sound(c.value) && savesOf(first.value) > 0 && savesOf(c.value) > savesOf(first.value) && addressesOf(c.value).some((x) => has.has(x));
-    const others = all.filter((c) => !same.includes(c) && (whole ? later(c) || (!sure && !covers(first.value, c.value)) : same.length === 1));
+    const later = (c: Copy) => sound(c.value) && savesOf(first.value) > 0 && savesOf(c.value) > savesOf(first.value) && share(first.value, c.value);
+    const latest = all.filter(later).sort((a, b) => savesOf(b.value) - savesOf(a.value))[0];
+    const others = all.filter((c) => !same.includes(c) && (whole ? (later(c) && salt(c) === salt(latest)) || (!sure && !share(first.value, c.value)) : same.length === 1));
     const keys = new Map<string, Buffer>(); // making a key takes half a second, and most copies share one
     let opened: { copy: Copy; lock: Lock; inside: WalletFile; relabelled: boolean } | null = null;
     for (const copy of [...same, ...others]) {
@@ -424,8 +436,10 @@ export class Wallet {
     this.from = copy.file;
     let rewrite = copy.file !== this.file || !sound(copy.value);
     if (copy.file !== this.file) {
-      this.damaged = existsSync(this.file);
-      this.usedOlder(copy.file, this.damaged ? 'damaged' : 'missing');
+      this.damaged = existsSync(this.file); // kept, whatever is wrong with it
+      const main = parsed(this.file);
+      if (isLocked(main) && sound(main) && savesOf(main) < savesOf(copy.value)) this.notice(`wallet.json was an older one, as if it had been put back by hand, so Groat used its newer copy ${basename(copy.file)}. The older one is kept beside it.`);
+      else this.usedOlder(copy.file, this.damaged ? 'damaged' : 'missing');
     }
     const list = (keys: Partial<WalletKey>[]) => JSON.stringify(keys.map((k, i) => [k?.address, inside.keys[i]?.phrase, inside.keys[i]?.index]));
     if (JSON.stringify((copy.value as LockedFile).keys.map((k) => [k?.address, k?.phrase, k?.index])) !== list(this.keys)) {

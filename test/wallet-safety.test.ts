@@ -746,6 +746,27 @@ describe('a password that is not this wallet\'s any more', () => {
       const again = quietly(() => new Wallet(file));
       quietly(() => again.unlock(PW2));
       assert.equal(again.keys.length, more ? 2 : 1);
+      assert.match(say(again).join(), /was an older one/);
+    }
+  });
+
+  test('nor when wallet.json and its twin are both damaged, or an even older wallet.json is put back', () => {
+    const PW3 = 'a third password';
+    for (const what of ['both damaged', 'put back']) {
+      const { w, words, file } = made();
+      w.setPassword(PW3);
+      const oldest = read(file);
+      w.setPassword(PW, PW3);
+      w.importBackup(withKey().file, '', never);
+      const again = new Wallet(file);
+      quietly(() => again.resetWithPhrase(words));
+      again.setPassword(PW2);
+      if (what === 'put back') fs.writeFileSync(file, oldest);
+      else for (const f of [file, `${file}.bak`]) cutShort(f);
+      const third = quietly(() => new Wallet(file));
+      assert.throws(() => third.unlock(PW), /wrong password/, what);
+      quietly(() => third.unlock(PW2));
+      assert.equal(third.keys.length, 1);
     }
   });
 });
@@ -760,11 +781,12 @@ describe('starting', () => {
   });
 
   test('says so when wallet.json is older than its copies', () => {
-    const { w, file } = made();
+    const { w, file, dir } = made();
     const old = read(file);
     w.create('x');
     fs.writeFileSync(file, old);
-    assert.match(say(quietly(() => new Wallet(file))).join(), /older than the newest copy/);
+    const newest = backupsOf(dir).at(-1)!; // before starting, which saves another
+    assert.ok(say(quietly(() => new Wallet(file))).join().includes(`older than its copy ${newest},`));
     assert.deepEqual(say(new Wallet(file)), []);
   });
 
