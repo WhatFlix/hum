@@ -71,7 +71,7 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
   const g = createGame();
   const ctx = canvas.getContext('2d');
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let size = 0, frame = 0, last = 0, drawn = 0, flash = 0, flashColor = C.ember, ring = 0, overAt = 0, sparks = [];
+  let size = 0, frame = 0, last = 0, drawn = 0, flash = 0, flashColor = C.ember, ring = 0, overAt = -500, sparks = [];
   const at = (turns, r) => [Math.cos(turns * TAU - TAU / 4) * r, Math.sin(turns * TAU - TAU / 4) * r];
 
   function fit() {
@@ -189,6 +189,7 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
     flashColor = C.bad;
     if (g.phase === 'over') {
       overAt = performance.now();
+      canvas.style.touchAction = '';
       onOver(g);
     }
     onChange(g);
@@ -206,13 +207,28 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
     sparks = sparks.filter((s) => s.life > 0);
     draw(now);
   }
-  function press(e) {
-    if (e.type === 'keydown' && e.key !== ' ' && e.key !== 'Enter') return;
-    if (e.type === 'keydown' && e.repeat) return;
+  // A strike counts the moment you touch. A round starts only on a whole tap, so scrolling past the coin doesn't
+  // start one; during a round the page doesn't scroll from the coin.
+  let struck = false; // this touch was a strike, so the click that ends it is not another tap
+  function down(e) {
+    if (!e.isPrimary || e.button !== 0) return;
+    struck = g.phase === 'play';
+    if (struck) press();
+  }
+  function click() {
+    if (!struck) press();
+    struck = false;
+  }
+  function key(e) {
+    if (e.key !== ' ' && e.key !== 'Enter') return;
     e.preventDefault();
+    if (!e.repeat) press();
+  }
+  function press() {
     if (g.phase !== 'play') {
       if (performance.now() - overAt < 500) return; // a late tap from the last round doesn't start a new one
       g.start();
+      canvas.style.touchAction = 'none';
       last = performance.now();
       onChange(g);
       return;
@@ -223,8 +239,9 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
     navigator.vibrate?.(result === 'miss' ? 60 : 12);
     after(result);
   }
-  canvas.addEventListener('pointerdown', press);
-  canvas.addEventListener('keydown', press);
+  canvas.addEventListener('pointerdown', down);
+  canvas.addEventListener('click', click);
+  canvas.addEventListener('keydown', key);
   const watch = new ResizeObserver(fit);
   fit();
   watch.observe(canvas);

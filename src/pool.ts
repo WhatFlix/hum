@@ -324,6 +324,7 @@ export class Pool {
       part: this.shares().get(address) ?? 0,
       pending: this.state.pending.reduce((s, p) => s + (p.split[address] ?? 0), 0),
       owed: Math.max(0, this.state.owed[address] ?? 0),
+      sending: this.state.payouts.reduce((s, p) => s + (p.to === address && p.status === 'sent' ? p.amount : 0), 0), // paid, not yet confirmed
       paid: this.state.paid[address] ?? 0,
       payoutMin: PAYOUT_MIN,
     };

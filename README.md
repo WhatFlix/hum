@@ -202,7 +202,7 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
   since Safari on iPhone reports fewer cores than the phone has. Blocks it finds pay straight to the pocket wallet's address. The node hands out the work
   (`/wallet/api/work`) and checks each found block (`POST /wallet/api/found`, rate-limited) like any other.
   While it mines, the page keeps the screen on where the browser allows it (it needs https, so the permanent home or a
-  tunnel, and a phone that isn't saving battery). Phones still pause web pages when you lock the screen or switch apps,
+  tunnel, a phone that isn't saving battery, and iOS 18.4 or later on an iPhone). Phones still pause web pages when you lock the screen or switch apps,
   so keep it open on a charger. To pass the time, the mining screen has *Strike*, a one-tap coin-striking game: it's
   just for fun and doesn't change what the phone earns. A phone does a
   few hundred guesses a second; a PC with a graphics card does tens of thousands, so a phone's share is small,

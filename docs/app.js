@@ -12,6 +12,7 @@ import { scryptAsync } from './lib/@noble/hashes/scrypt.js';
 import { gcm } from './lib/@noble/ciphers/aes.js';
 import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from './lib/@scure/bip39/index.js';
 import { wordlist } from './lib/@scure/bip39/wordlists/english.js';
+import { stayAwake } from './awake.js';
 import { LIVES, mountGame } from './game.js';
 
 const STORE = 'groat.pocket.v1';
@@ -46,6 +47,7 @@ function show(...nodes) {
   game = null;
   v.replaceChildren(...nodes.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false));
   window.scrollTo(0, 0);
+  awake.check();
 }
 function toast(msg, ms = 2600) {
   const t = $('toast');
@@ -466,12 +468,11 @@ function startMining() {
   mine.timer = setInterval(getWork, 4000);
   mine.tick = setInterval(updateMineCard, 1000);
   startTuning();
-  holdScreen();
   mineScreen();
 }
 function stopMining() {
   mine.on = false;
-  holdScreen();
+  awake.check();
   stopTuning();
   clearInterval(mine.timer);
   clearInterval(mine.tick);
@@ -483,23 +484,9 @@ function stopMining() {
   if (screen === 'mine') home();
   else if (screen === 'home') renderHome();
 }
-// Keeps the screen from sleeping while mining, where the browser can (it needs https and enough battery). The
-// browser lets go whenever the page is hidden, so it's asked again when you come back.
-const wake = { lock: null, asking: false };
-async function holdScreen() {
-  if (!mine.on) return void wake.lock?.release();
-  if (wake.lock || wake.asking || document.hidden || !navigator.wakeLock) return;
-  wake.asking = true;
-  try {
-    const lock = await navigator.wakeLock.request('screen');
-    wake.lock = lock;
-    lock.addEventListener('release', () => { wake.lock = null; updateMineCard(); });
-    if (!mine.on) lock.release();
-  } catch { /* battery saver, or not allowed here: the screen says to keep it on yourself */ }
-  wake.asking = false;
-  updateMineCard();
-}
-document.addEventListener('visibilitychange', holdScreen);
+// The screen stays on while you mine, but only on the wallet and mining pages: anywhere else, such as the page with
+// your 24 words, the phone sleeps and locks as usual.
+const awake = stayAwake(() => mine.on && (screen === 'home' || screen === 'mine'), () => updateMineCard());
 function spawnWorkers() {
   for (const w of mine.workers) w.terminate();
   mine.workers = Array.from({ length: threadCount() }, () => {
@@ -531,9 +518,11 @@ async function getWork(stopping = false) {
   try {
     const w = await get(`/wallet/api/work?a=${s.address}&rate=${stopping ? 0 : Math.round(mine.rate)}${mine.slow ? `&slow=${encodeURIComponent(mine.slow)}` : ''}&cores=${navigator.hardwareConcurrency || 0}&threads=${mine.workers.length}${tune.results.length ? `&tune=${tune.results.join(',')}${tune.on ? '' : ',done'}` : ''}`);
     setOnline(true);
+    awake.check(); // it may have been refused before (battery saver)
     mine.net = w.networkRate;
     mine.reward = w.reward;
     mine.pool = w.pool;
+    updateMineCard();
     if (mine.on && (!mine.job || mine.job.id !== w.id)) {
       mine.job = w;
       sendJob();
@@ -634,16 +623,16 @@ function updateMineCard() {
   $('mPool')?.classList.toggle('hidden', !p);
   if (p && $('mPool')) {
     const waiting = p.pending + p.owed;
-    set('mPaid', `${fmt(p.paid)} ${tk()} paid`);
+    set('mPaid', p.sending ? `${fmt(p.sending)} ${tk()} on its way` : `${fmt(p.paid)} ${tk()} paid`);
     set('mWaiting', `${fmt(waiting)} ${tk()} waiting`);
-    $('mBar').style.width = `${Math.min(100, (waiting / p.payoutMin) * 100)}%`;
-    set('mPart', `Your part of the pool's recent work: ${p.part ? (p.part < 0.001 ? 'under 0.1' : (p.part * 100).toFixed(p.part < 0.1 ? 2 : 1)) : '0'}%. Paid here once ${fmt(p.payoutMin)} ${tk()} is confirmed.`);
+    $('mBar').style.width = `${Math.min(100, (p.owed / p.payoutMin) * 100)}%`;
+    set('mPart', `Your part of the pool's recent work: ${p.part ? (p.part < 0.001 ? 'under 0.1' : (p.part * 100).toFixed(p.part < 0.1 ? 2 : 1)) : '0'}%. The bar fills with what's confirmed, and you're paid at ${fmt(p.payoutMin)} ${tk()}.`);
   }
   set('mEta', !sh ? 'Warming up…'
     : tune.on ? `Finding the best number of threads for this phone (now ${mine.workers.length})…`
     : p ? `About ${day} a day at this speed, from the blocks the pool finds.`
     : `A block ${every(info.blockTime / sh)} at this speed, or about ${day} a day.`);
-  set('mAwake', wake.lock ? 'The screen stays on while you mine. Keep the charger in.'
+  set('mAwake', awake.on ? 'The screen stays on while you mine. Keep the charger in.'
     : 'Keep this page open and the charger in. If your screen turns itself off, mining pauses.');
 }
 const plural = (n, pre, word) => `${pre}${n}${word}${n === 1 ? '' : 's'}`;
@@ -699,7 +688,7 @@ function mineScreen() {
   const lives = h('span', { class: 'lives', role: 'img', 'aria-label': `${LIVES} lives` }, Array.from({ length: LIVES }, () => h('i')));
   const best = h('b', {}, String(bestScore()));
   const streak = h('b', {}, '0');
-  const say = h('p', { class: 'say' }, 'Tap the coin to play');
+  const say = h('p', { class: 'say', role: 'status' }, 'Tap the coin to play');
   show(h('div', { class: 'mining', 'aria-live': 'off' },
     h('div', { class: 'mining-top' }, h('button', { class: 'back', type: 'button', onclick: home }, '← Wallet'), h('span', { class: 'live' }, 'Live')),
     rateHead(),
@@ -1096,6 +1085,7 @@ function removeWallet() {
     err,
     h('button', { class: 'btn danger', type: 'button', onclick: () => {
       if (conf.value.trim().toUpperCase() !== 'REMOVE') return (err.textContent = 'Type REMOVE to confirm.');
+      if (mine.on) stopMining(); // it was mining for this wallet
       localStorage.removeItem(STORE);
       acct = null; seenTx = null;
       toast('Removed from this phone');

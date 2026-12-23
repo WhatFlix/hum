@@ -100,7 +100,9 @@ describe('pool', () => {
     assert.equal(s.sent.length, 1);
     assert.equal(s.sent[0].amount, owed - PAYOUT_FEE);
     assert.equal(s.pool.member(phone).owed, 0);
+    assert.equal(s.pool.member(phone).sending, owed - PAYOUT_FEE, 'it is on its way, not gone');
     for (let i = 0; i <= CONFIRMS; i++) mineTo(s, who().addr);
+    assert.equal(s.pool.member(phone).sending, 0);
     assert.equal(s.c.accounts.get(phone)?.balance, owed - PAYOUT_FEE);
     assert.equal(s.pool.member(phone).paid, owed - PAYOUT_FEE);
     // after a restart (or power cut) the pool remembers what it paid

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { describe, test } from 'node:test';
 // @ts-ignore the page's own script, plain JavaScript
-import { createGame, GOLD_POINTS, LIVES } from '../public/pocket/game.js';
+import { createGame, GOLD_POINTS, LIVES, mountGame } from '../public/pocket/game.js';
 
 const FRAME = 1 / 60;
 const gap = (g: any) => Math.abs(((((g.at - g.pos + 0.5) % 1) + 1) % 1) - 0.5);
@@ -74,6 +74,57 @@ describe('the coin-striking game', () => {
     toArc(g); g.tap();
     assert.equal(g.score - before, GOLD_POINTS);
     assert.equal(g.gold, false);
+  });
+
+  test('each hit turns the marker round, eight in a row double the points, and just outside the arc is a miss', () => {
+    const g = createGame(seeded());
+    g.start();
+    for (let i = 1; i <= 8; i++) {
+      const way = g.dir;
+      toArc(g); g.tap();
+      assert.equal(g.dir, -way);
+      assert.equal(g.multiplier(), i < 8 ? 1 : 2);
+    }
+    for (const [past, result] of [[-0.002, 'hit'], [0.002, 'miss']] as const) {
+      g.pos = (((g.at - g.dir * (g.half + past)) % 1) + 1) % 1;
+      assert.equal(g.tap(), result);
+    }
+  });
+
+  test('no arc can slip by between two frames, on a slow phone or a fast one', () => {
+    for (const fps of [20, 60, 120]) {
+      const g = createGame(seeded(fps));
+      g.start();
+      for (let hits = 0; hits < 300; hits++) {
+        let i = 0;
+        while (gap(g) > g.half) {
+          assert.equal(g.step(1 / fps), null, `${fps} fps, arc ${hits}`);
+          assert.ok(i++ < 2000);
+        }
+        g.tap();
+      }
+    }
+  });
+
+  test('on the page: a tap starts a round and strikes, a scroll or a second finger does neither', () => {
+    const ctx: any = new Proxy({}, { get: (_t, k) => (k === 'createLinearGradient' ? () => ({ addColorStop() {} }) : () => {}), set: () => true });
+    const canvas: any = Object.assign(new EventTarget(), { clientWidth: 300, style: {}, getContext: () => ctx });
+    Object.assign(globalThis, { devicePixelRatio: 1, matchMedia: () => ({ matches: true }), ResizeObserver: class { observe() {} disconnect() {} }, requestAnimationFrame: () => 1, cancelAnimationFrame() {} });
+    let g: any = null;
+    const game = mountGame(canvas, { onChange: (x: any) => { g = x; } });
+    const send = (type: string, more = {}) => canvas.dispatchEvent(Object.assign(new Event(type, { cancelable: true }), { isPrimary: true, button: 0, ...more }));
+    send('pointerdown'); // the start of a scroll: no click follows
+    assert.equal(g, null);
+    send('pointerdown'); send('click');
+    assert.equal(g.phase, 'play');
+    assert.equal(canvas.style.touchAction, 'none', 'and during a round the page keeps still');
+    send('pointerdown', { isPrimary: false });
+    send('pointerdown', { button: 2 });
+    assert.equal(g.lives, LIVES);
+    for (let left = LIVES - 1; left >= 0; left--) { send('pointerdown'); send('click'); assert.equal(g.lives, left, 'one tap, one strike'); }
+    assert.equal(g.phase, 'over');
+    assert.notEqual(canvas.style.touchAction, 'none');
+    game.stop();
   });
 
   test('has no way to the wallet, the miner, storage or the network', () => {
