@@ -29,7 +29,7 @@ const README = `This folder holds your Groat wallet and your copy of the Groat b
 
 KEEP IT. Deleting it deletes your wallet. Updating or reinstalling Groat never touches it.
 
-- wallet.json          your keys: anyone with this file can spend your coins
+- wallet.json          your keys: anyone with this file can spend your coins, unless you set a password on it
 - backups\\             automatic copies of your wallet and chain
 - blocks.jsonl         the blockchain (other nodes can give it back to you)
 

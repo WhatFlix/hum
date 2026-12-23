@@ -11,14 +11,14 @@ import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
 import { addressFromPublicKey, BURN_ADDRESS, isValidAddress, SIGNATURE_BYTES, SIGNATURE_SCHEME } from './crypto.ts';
 import { COINBASE, formatCoins, parseCoins, signTx, txId, type Tx } from './tx.ts';
-import { Wallet } from './wallet.ts';
+import { LockedError, Wallet } from './wallet.ts';
 import QRCode from 'qrcode';
 import { claimMemo, isAvatar, NAME_PRICE, NAME_RE, NameIndex, profile } from './social.ts';
 import { cleanIp, isLoopback } from './netguard.ts';
 import { PortMapper } from './upnp.ts';
 import { makeSharePackage } from './share.ts';
 import { execFile } from 'node:child_process';
-import { DEFAULT_DATA_DIR, prepareDataDir } from './paths.ts';
+import { DEFAULT_DATA_DIR, findOldHumData, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
 import { Pool } from './pool.ts';
 import { counterSign, inviteSheet } from './kit.ts';
@@ -45,8 +45,20 @@ console.log(`Loading ${COIN_NAME} chain from ${args.data} ...`);
 const chain = new Chain(args.data!);
 const wallet = new Wallet(join(args.data!, 'wallet.json'));
 const seen = (address: string) => chain.accounts.has(address);
-if (wallet.rescan(seen)) console.log('Found coins on more of your recovery-phrase addresses');
-setInterval(() => wallet.rescan(seen), 10 * 60_000).unref();
+/** Looks for coins on more of the phrase's addresses. A wallet that can't be saved now must never stop the node. */
+function findCoins() {
+  try {
+    if (wallet.rescan(seen)) console.log('Found coins on more of your recovery-phrase addresses');
+  } catch (e) {
+    console.error(`Found coins on more of your recovery-phrase addresses, but the wallet could not be saved: ${(e as Error).message}. Trying again in 10 minutes.`);
+  }
+}
+findCoins();
+setInterval(findCoins, 10 * 60_000).unref();
+/** Whether this wallet's own 24 words can rebuild a key: not one made at random, or from other words restored beside them. */
+const covered = (k: { phrase?: number }) => k.phrase === 0;
+/** What the dashboard says about the wallet's files. */
+const walletWarnings = () => [...wallet.notices, ...(wallet.twinStuck ? ["The wallet's second copy (wallet.json.bak) couldn't be updated, so it's out of date. Another program may have it open, or the disk may be full. Groat tries again each time the wallet is saved."] : [])];
 
 // ---- automatic chain copies ------------------------------------------------------------
 // If nobody else runs a node, this PC's blocks.jsonl is the only copy of everyone's balances. Two copies
@@ -159,6 +171,7 @@ function shopView(tx: Tx, height?: number) {
 }
 
 function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string) {
+  if (wallet.locked) throw new LockedError();
   const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
@@ -187,6 +200,7 @@ const pool = new Pool({
   file: join(args.data!, 'pool.json'),
   address: () => wallet.main.address,
   pay: (to, amount, fee, memo) => sendFrom(wallet.main, to, amount, fee, memo),
+  ready: () => !wallet.locked,
   log: (m) => console.log(m),
 });
 pocket.pool = pool;
@@ -420,7 +434,7 @@ const routes: Record<string, Handler> = {
 
   // Built-in wallet
   'GET /api/wallet': () =>
-    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, recoverable: k.phrase !== undefined, main: k === wallet.main })),
+    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, otherWords: (k.phrase ?? 0) > 0, recoverable: covered(k), main: k === wallet.main })),
 
   // Backup status is safe for phones too; the phrase and backup files are PC-only (see handle()).
   'GET /api/backup': () => {
@@ -428,8 +442,11 @@ const routes: Record<string, Handler> = {
     const copies = chainCopies();
     return {
       phraseConfirmed: wallet.phraseConfirmed ?? null,
-      oldKeys: wallet.keys.filter((k) => k.phrase === undefined).map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
+      password: wallet.hasPassword,
+      locked: wallet.locked,
+      oldKeys: wallet.keys.filter((k) => !covered(k)).map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
       mainAddress: wallet.main.address,
+      warnings: walletWarnings(),
       dataDir: args.data,
       walletCopies: walletCopies.length,
       lastChainCopy: copies[0] ? new Date(statSync(copies[0]).mtimeMs).toISOString() : null,
@@ -625,11 +642,44 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
       return wallet.exportBackup(typeof body?.password === 'string' ? body.password : '');
     case '/api/backup/restore': {
       let r: { added: number; replaced?: boolean } | undefined;
+      const had = new Set(wallet.keys.map((k) => k.address));
       try {
         r = body?.phrase !== undefined ? wallet.restorePhrase(body.phrase, seen) : wallet.importBackup(body?.file, String(body?.password ?? ''), seen);
       } catch (e) { fail(e); }
       console.log(`Wallet restored: ${r!.added} address(es) added`);
-      return { ...r, mainAddress: wallet.main.address };
+      return { ...r, uncovered: wallet.keys.filter((k) => !covered(k) && !had.has(k.address)).length, password: wallet.hasPassword, mainAddress: wallet.main.address };
+    }
+    // The wallet's password (see wallet.ts). Typed on the PC only: the phone dashboard's connection isn't encrypted.
+    case '/api/backup/password': {
+      const next = String(body?.next ?? '');
+      const old = wallet.keys.filter((k) => !covered(k) && (chain.accounts.get(k.address)?.balance ?? 0) > MIN_FEE);
+      if (next && old.length) throw new HttpError(400, "move the coins in your OLD KEY and OTHER WORDS addresses to your Main address first: if you forgot the password, this wallet's 24 words couldn't bring those back");
+      // Their coins may just not be here yet: the chain can still be downloading.
+      const accepted = new Set(Array.isArray(body?.uncovered) ? body.uncovered.map(String) : []);
+      const others = wallet.keys.filter((k) => !covered(k));
+      if (next && others.some((k) => !accepted.has(k.address))) throw new HttpError(409, `if you forget the password, this wallet's 24 words won't bring back ${others.length === 1 ? 'the address' : 'the addresses'} ending ${others.map((k) => k.address.slice(-6)).join(', ')}: keep the words or backup file ${others.length === 1 ? 'it' : 'they'} came from, and tick the box to go on`);
+      let r: { unprotected: string[] } | undefined;
+      try { r = wallet.setPassword(next, String(body?.current ?? '')); } catch (e) { fail(e); }
+      console.log(next ? 'The wallet has a new password' : 'The wallet no longer has a password');
+      return { ...r, otherFolders: next ? findOldHumData().filter((d) => d !== args.data) : [] };
+    }
+    case '/api/backup/unlock': {
+      let r: { unprotected: string[] } | undefined;
+      try { r = wallet.unlock(String(body?.password ?? '')); } catch (e) { fail(e); }
+      findCoins();
+      console.log('Wallet unlocked');
+      return { locked: false, ...r, warnings: walletWarnings() };
+    }
+    case '/api/backup/lock':
+      try { wallet.lockNow(); } catch (e) { fail(e); }
+      console.log('Wallet locked');
+      return { locked: true };
+    case '/api/backup/forgot': {
+      let r: { lost: string[] } | undefined;
+      try { r = wallet.resetWithPhrase(String(body?.phrase ?? '')); } catch (e) { fail(e); }
+      findCoins();
+      console.log('Wallet rebuilt from its recovery phrase, without a password');
+      return r;
     }
     case '/api/backup/folder':
       execFile(process.platform === 'win32' ? 'explorer.exe' : 'open', [args.data!], () => {});
@@ -956,7 +1006,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     if (result === undefined) throw new HttpError(404, 'not found');
     send(res, 200, result);
   } catch (e) {
-    const status = e instanceof HttpError ? e.status : 500;
+    const status = e instanceof HttpError ? e.status : e instanceof LockedError ? 423 : 500;
     if (status === 500) console.error(e);
     send(res, status, { error: e instanceof Error ? e.message : String(e) });
   }
@@ -966,6 +1016,7 @@ createServer((req, res) => handle(req, res, false)).listen(port, '127.0.0.1', ()
   console.log(`\n${COIN_NAME} node running:  http://127.0.0.1:${port}`);
   console.log(`Mining rewards go to:   ${wallet.main.address}`);
   console.log(`Your wallet and chain:  ${args.data}`);
+  if (wallet.locked) console.log('The wallet is locked. Mining and incoming payments carry on; enter its password on the Wallet tab to send coins.');
   if (p2p.enabled) console.log(`Other PCs can connect to: ${p2p.publicAddresses().join(', ') || `this PC's IP, port ${args['p2p-port']}`}`);
   console.log(`Start the miner in another terminal:  npm run mine\n`);
 });

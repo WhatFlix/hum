@@ -9,7 +9,7 @@ permissions:
   contents: read
 concurrency:
   group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }} # every change to main is tested to the end
 jobs:
   test:
     strategy:

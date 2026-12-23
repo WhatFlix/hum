@@ -53,6 +53,8 @@ export interface PoolDeps {
   address: () => string | null;
   /** Sends a payment from the pool address; returns the txid or throws. */
   pay: (to: string, amount: number, fee: number, memo: string) => string;
+  /** Whether payments can be sent right now (false while the wallet waits for its password). */
+  ready?: () => boolean;
   log?: (msg: string) => void;
 }
 
@@ -293,6 +295,7 @@ export class Pool {
   }
 
   private payOut(now: number): boolean {
+    if (this.d.ready && !this.d.ready()) return false; // what's owed is kept, and paid once it can be
     let changed = false;
     let sent = 0;
     const unconfirmed = new Set(this.state.payouts.filter((p) => p.status === 'sent').map((p) => p.to));

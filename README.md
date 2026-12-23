@@ -33,8 +33,17 @@ differ, don't open it.
   missing, Groat brings it back from those copies by itself.
 - **Backup file.** Wallet → Backup & restore → Download backup file saves every key in one small file,
   optionally locked with a password (scrypt + AES-256-GCM). Keep it on a USB stick or another device.
+- **Wallet password (optional).** Wallet → Backup & restore → Set a password locks `wallet.json` and its automatic
+  copies (scrypt + AES-256-GCM), so a copied file is useless without it. It's off until you set one, and needs your
+  24 words confirmed first. After every restart you type it on the PC before you can send coins; mining, incoming
+  payments and the till carry on without it, and what the pool owes phones waits. **Forgotten it?** Your 24 words
+  rebuild the wallet, but not addresses that came from other words or an old backup: move those coins to your Main
+  address first (Groat lists them, and asks, before it sets a password). It doesn't cover backup files you downloaded without a password, an old "Hum Data" folder, or
+  deleted files a specialist could recover from the disk, and it can't stop a virus on the PC while the wallet is unlocked.
+  Groat 1.0 can't open a wallet with a password (it stops and changes nothing): remove it before going back.
 - **Older keys.** Wallets from before 0.6 also hold keys made at random, which the phrase can't rebuild.
-  The dashboard marks them OLD KEY and has a button that moves their coins to your Main address.
+  The dashboard marks them OLD KEY and has a button that moves their coins to your Main address. Addresses from other
+  24 words you restored are marked OTHER WORDS, and the same button moves theirs.
 - **Updating.** Unzip the new version anywhere and start it: it stops the old one by itself and uses the
   same Groat Data.
 - **Coming from Hum.** The first start copies your Hum wallet (same keys, same recovery phrase) into
@@ -392,7 +401,7 @@ Groat is built to survive the power going off at any moment:
 
 ## Things to know
 
-- **`Groat Data/wallet.json` holds your private keys and recovery phrase unencrypted** (quantum-safe doesn't help if someone copies the file). Anyone with a copy can spend the coins, so never send that folder to anyone.
+- **`Groat Data/wallet.json` holds your private keys and recovery phrase unencrypted unless you set a password** (quantum-safe doesn't help if someone copies the file). Anyone with a copy can spend the coins, so never send that folder to anyone.
 - The wallet/web UI port (7777) only listens on 127.0.0.1 and refuses requests from other websites, so only you
   can use the wallet. The P2P port (7778) is open to your network but only serves public chain data.
 - The internet protections above make Groat much harder to knock over. Its code has had an automated security

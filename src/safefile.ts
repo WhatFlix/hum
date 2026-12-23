@@ -29,13 +29,13 @@ export function writeFileAtomic(file: string, data: string | Buffer, opts: { mod
     } finally {
       closeSync(fd);
     }
+    // Keep the previous good version as a backup before replacing it.
+    if (opts.backup && existsSync(file) && isReadable(file)) copyDurable(file, `${file}.bak`);
+    renameRetry(tmp, file);
   } catch (e) {
-    removeQuietly(tmp); // cut short: `file` is still the last good version, and stays that way
+    removeQuietly(tmp); // `file` is still the last good version, and stays that way. A leftover could hold keys.
     throw e;
   }
-  // Keep the previous good version as a backup before replacing it.
-  if (opts.backup && existsSync(file) && isReadable(file)) copyDurable(file, `${file}.bak`);
-  renameRetry(tmp, file);
 }
 
 /**
@@ -95,18 +95,15 @@ function isReadable(file: string): boolean {
 
 export function copyDurable(from: string, to: string) {
   const tmp = `${to}.tmp`;
-  copyFileSync(from, tmp);
-  const fd = openSync(tmp, 'r+');
-  try { fsyncSync(fd); } finally { closeSync(fd); }
-  renameSync(tmp, to);
-}
-
-/** Moves a damaged file aside (kept for inspection) instead of deleting it. */
-export function setAside(file: string, why: string): string {
-  const to = `${file}.damaged-${new Date().toISOString().replace(/[:.]/g, '-')}`;
-  renameSync(file, to);
-  appendFileSync(`${to}.txt`, `${why}\n`);
-  return to;
+  try {
+    copyFileSync(from, tmp);
+    const fd = openSync(tmp, 'r+');
+    try { fsyncSync(fd); } finally { closeSync(fd); }
+    renameRetry(tmp, to);
+  } catch (e) {
+    removeQuietly(tmp);
+    throw e;
+  }
 }
 
 export function removeQuietly(file: string) {

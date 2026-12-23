@@ -5,14 +5,17 @@
 // and all its files are gone. Wallets from before 0.6 also hold older keys that were made at random; the
 // phrase can't rebuild those, but backup files and the automatic copies in "backups" hold them.
 //
-// Private keys are stored UNENCRYPTED in wallet.json: anyone who copies that file can spend the coins.
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from 'node:crypto';
-import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+// Private keys are stored UNENCRYPTED in wallet.json, unless the owner sets a password: anyone who copies the
+// unencrypted file can spend the coins. With a password, the keys and phrases in wallet.json, its .bak twin and
+// the dated copies are encrypted (scrypt + AES-256-GCM). Addresses stay readable, so that after a restart the node
+// can mine, take payments and show balances while it waits for the password. Only spending needs it.
+import { createCipheriv, createDecipheriv, createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
-import { cleanText, readJsonSafe, writeFileAtomic } from './safefile.ts';
-import { checkKeyPair, derivedKeyPair, generateKeyPair, type KeyPair } from './crypto.ts';
+import { cleanText, copyDurable, removeQuietly, writeFileAtomic } from './safefile.ts';
+import { checkKeyPair, derivedKeyPair, isValidAddress, type KeyPair } from './crypto.ts';
 
 export interface WalletKey extends KeyPair {
   label: string;
@@ -29,56 +32,226 @@ interface WalletFile {
   phrases: string[];
   /** Set once the owner has shown they wrote [0] down. */
   phraseConfirmed?: string;
+  /** Goes up with every change, so the newest copy can be told without trusting the PC's clock. Absent before 1.1. */
+  saves?: number;
   keys: WalletKey[];
+}
+
+/** The encrypted part of a wallet with a password: everything a plain wallet.json holds. */
+interface LockBox { kdf: 'scrypt'; n: number; r: number; p: number; salt: string; iv: string; tag: string; data: string; sum?: string }
+interface LockedFile {
+  version: 3;
+  phraseConfirmed?: string;
+  saves?: number;
+  /** Addresses and labels only, for showing while locked. The real list is inside `lock`. */
+  keys: Pick<WalletKey, 'label' | 'address' | 'created' | 'phrase' | 'index'>[];
+  lock: LockBox;
+}
+/** The key a password makes and the settings it was made with, kept in memory while the wallet is unlocked. */
+interface Lock { key: Buffer; salt: Buffer; n: number; r: number; p: number }
+
+export const MIN_PASSWORD = 10;
+const SCRYPT = { n: 2 ** 17, r: 8, p: 1 }; // 128 MB and about half a second per guess
+/** Spending or changing the wallet needs its password first. */
+export class LockedError extends Error {
+  constructor() { super('the wallet is locked: enter its password on your PC first (Wallet tab)'); }
+}
+const WRONG = 'wrong password';
+
+const isLocked = (v: any): v is LockedFile => !!v && typeof v.lock?.data === 'string' && Array.isArray(v.keys);
+
+/** A checksum of a locked file, kept in it: it tells a damaged file from a wrong password. It holds nothing secret. */
+const sumOf = (v: LockedFile): string => {
+  const { n, r, p, salt, iv, tag, data } = v.lock;
+  return createHash('sha256').update(JSON.stringify([n, r, p, salt, iv, tag, data, v.keys])).digest('hex');
+};
+const sound = (v: LockedFile) => v.lock.sum === sumOf(v);
+
+function passwordKey(password: string, salt: Buffer, box: { n: number; r: number; p: number }): Buffer {
+  // The settings come from a file: refuse ones that would eat all the memory, or that aren't scrypt settings at all.
+  if (![2 ** 15, 2 ** 16, 2 ** 17, 2 ** 18, 2 ** 19].includes(box.n) || box.r !== 8 || box.p !== 1) throw new Error('unknown password settings in the wallet file');
+  return scryptSync(password.normalize('NFKC'), salt, 32, { N: box.n, r: box.r, p: box.p, maxmem: 256 * box.n * box.r });
+}
+
+/** A plain wallet file's text, locked. Zero bytes a power cut left in it are taken out first: inside the lock nothing would. */
+function seal(raw: string, lock: Lock): string {
+  const text = cleanText(raw);
+  const v = JSON.parse(text);
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', lock.key, iv);
+  const data = Buffer.concat([c.update(text, 'utf8'), c.final()]);
+  const file: LockedFile = {
+    version: 3, phraseConfirmed: v.phraseConfirmed, saves: savesOf(v) || undefined,
+    // Worked out again: copies from Hum have "hum…" addresses.
+    keys: v.keys.map((k: WalletKey) => ({ label: k.label, address: checkKeyPair(k) ?? k.address, created: k.created, phrase: k.phrase, index: k.index })),
+    lock: { kdf: 'scrypt', n: lock.n, r: lock.r, p: lock.p, salt: lock.salt.toString('base64'), iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: data.toString('base64') },
+  };
+  file.lock.sum = sumOf(JSON.parse(JSON.stringify(file)));
+  return JSON.stringify(file, null, 2);
+}
+
+/** The plain text inside a locked file. Throws if the key is wrong or the file was changed. */
+function unseal(box: LockBox, key: Buffer): string {
+  const d = createDecipheriv('aes-256-gcm', key, Buffer.from(box.iv, 'base64'), { authTagLength: 16 });
+  d.setAuthTag(Buffer.from(box.tag, 'base64'));
+  return cleanText(Buffer.concat([d.update(Buffer.from(box.data, 'base64')), d.final()]).toString('utf8'));
+}
+
+/** Opens a locked file with a password: its contents and the key, or null if the password is wrong. */
+function openWith(file: LockedFile, password: string): { text: string; lock: Lock } | null {
+  const salt = Buffer.from(file.lock.salt, 'base64');
+  const { n, r, p } = file.lock;
+  const key = passwordKey(password, salt, { n, r, p });
+  try { return { text: unseal(file.lock, key), lock: { key, salt, n, r, p } }; } catch { return null; }
+}
+
+/** Whether a wallet file can be shown and used: every address in a locked one is whole, and every key in a plain one checks out. */
+function usable(v: any): boolean {
+  if (isLocked(v)) return v.keys.length > 0 && v.keys.every((k) => isValidAddress(k?.address));
+  return !!v && Array.isArray(v.keys) && v.keys.every((k: WalletKey) => !!k && !!checkKeyPair(k));
+}
+
+/** A wallet file's save number; 0 if it has none. */
+const savesOf = (v: any): number => (Number.isInteger(v?.saves) && v.saves > 0 && v.saves < 2 ** 50 ? v.saves : 0);
+
+/** The addresses in a wallet file. */
+const addressesOf = (v: any): string[] => (isLocked(v) ? v.keys.map((k) => k?.address) : v.keys.map((k: WalletKey) => checkKeyPair(k) ?? k?.address));
+const share = (a: any, b: any): boolean => { const has = new Set(addressesOf(a)); return addressesOf(b).some((x) => has.has(x)); };
+const covers = (a: any, b: any): boolean => { const has = new Set(addressesOf(a)); return addressesOf(b).every((x) => has.has(x)); };
+
+/** Whether these words make this key at the number it says. */
+const makes = (phrase: Buffer | undefined, k: WalletKey): boolean => (
+  !!phrase && Number.isInteger(k.index) && k.index! >= 0 && derivedKeyPair(phrase, k.index!).publicKey === k.publicKey);
+const phraseIn = (hex: unknown): Buffer | undefined => (typeof hex === 'string' && /^[0-9a-f]{64}$/.test(hex) ? Buffer.from(hex, 'hex') : undefined);
+
+/** Whether a plain wallet's recovery phrases are whole: each makes at least one of the keys said to come from it. */
+function phrasesFit(v: WalletFile): boolean {
+  const phrases = v.phrases ?? [];
+  return phrases.every((_, i) => phraseFits(v, i)) && v.keys.every((k) => k.phrase === undefined || k.phrase in phrases);
+}
+function phraseFits(v: WalletFile, i: number): boolean {
+  const said = v.keys.filter((k) => k.phrase === i);
+  const p = phraseIn(v.phrases?.[i]);
+  return !!p && (!said.length || said.some((k) => makes(p, k)));
+}
+
+/** "24 words" as typed -> the 32 bytes they stand for. */
+function phraseBytes(text: string): Buffer {
+  const words = String(text ?? '').toLowerCase().trim().split(/[\s,]+/).filter(Boolean).join(' ');
+  if (words.split(' ').length !== 24) throw new Error(`a recovery phrase is 24 words (you entered ${words ? words.split(' ').length : 0})`);
+  if (!validateMnemonic(words, wordlist)) throw new Error("those words aren't a valid recovery phrase: check the spelling and order");
+  return Buffer.from(mnemonicToEntropy(words, wordlist));
 }
 
 const GAP = 20; // addresses checked past the last used one when looking for coins
 const KEEP_BACKUPS = 30;
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-');
+const parsed = (file: string): any => { try { return JSON.parse(cleanText(readFileSync(file, 'utf8'))); } catch { return null; } };
+/** When a dated copy was made, from its name (the file's own time changes when its password does). 0 if the name doesn't say. */
+const madeAt = (name: string): number => {
+  const m = /^wallet-(\d{4}-\d\d-\d\d)T(\d\d)-(\d\d)-(\d\d)-(\d{3})Z\.json$/.exec(name);
+  return m ? Date.parse(`${m[1]}T${m[2]}:${m[3]}:${m[4]}.${m[5]}Z`) : 0;
+};
+/** Whether a file can be opened and what's in it is cut short or damaged. */
+const halfWritten = (file: string): boolean => {
+  let text: string;
+  try { text = cleanText(readFileSync(file, 'utf8')); } catch { return false; }
+  try { JSON.parse(text); return false; } catch { return true; }
+};
+/** Whether a damaged file is what's left of a locked one, so it holds no key anyone can read. */
+const lockedPart = (file: string): boolean => {
+  try { const t = readFileSync(file, 'utf8'); return /^\s*\{\s*"version":\s*3\b/.test(t) && !/privateKey|phrases/.test(t); } catch { return false; }
+};
+interface Copy { file: string; text: string; value: any }
+/** What a readable key or phrase looks like, in a file of any name. */
+const KEYS = /"privateKey"\s*:\s*"[A-Za-z0-9+/=]{100}|"phrases"\s*:\s*\[\s*"[0-9a-f]{64}/;
+const MOST = 8 * 1024 * 1024; // a wallet of a thousand keys. Bigger files are the chain's.
 
 export class Wallet {
   keys: WalletKey[] = [];
   phrases: Buffer[] = [];
   phraseConfirmed: string | undefined;
+  /** Whether this wallet has a password, and the key it makes while unlocked. */
+  hasPassword = false;
+  private lock: Lock | null = null;
+  /** Things that went wrong with the wallet's files since the start, for the owner to read on the dashboard. */
+  readonly notices: string[] = [];
+  /** The twin (wallet.json.bak) couldn't be written, so it's out of date. */
+  twinStuck = false;
+  /** wallet.json on the disk is damaged and hasn't been kept under another name yet: the next save does that first. */
+  private damaged = false;
+  /** This wallet's save number, and the highest in any of its copies. */
+  private saves = 0;
+  private top = 0;
+  /** If the file in use is older than another copy, the copy of this same wallet with the highest one: a dated one if it can be, as the twin is saved over. */
+  private newest: Copy | undefined;
+  /** The copy the wallet was read from. */
+  private from: string;
   readonly file: string;
   readonly backupDir: string;
 
   constructor(file: string) {
     this.file = file;
+    this.from = file;
     this.backupDir = join(dirname(file), 'backups');
-    const copies = [file, `${file}.bak`, `${file}.tmp`];
-    if (!copies.some((f) => existsSync(f))) {
-      // wallet.json and its twin are gone (deleted by hand?): bring back the newest dated copy, if any.
-      const saved = existsSync(this.backupDir) ? readdirSync(this.backupDir).filter((f) => /^wallet-.*\.json$/.test(f)).sort().reverse() : [];
-      const good = saved.find((f) => Array.isArray(readJsonSafe<any>(join(this.backupDir, f), null).value?.keys));
-      if (!good) {
+    const own = [file, `${file}.bak`, `${file}.tmp`];
+    const all = this.copies();
+    let best = all.find((c) => usable(c.value));
+    let wrongWords = false;
+    if (best && !isLocked(best.value) && !phrasesFit(best.value)) {
+      // Its keys are fine but its recovery words are damaged. A whole copy is better, if it has every key this one has.
+      const { value } = best;
+      const whole = all.find((c) => usable(c.value) && !isLocked(c.value) && phrasesFit(c.value) && covers(c.value, value));
+      best = whole ?? best;
+      wrongWords = !whole;
+    }
+    this.top = Math.max(0, ...all.map((c) => savesOf(c.value)));
+    if (best && savesOf(best.value) && savesOf(best.value) < this.top) {
+      // Only looked for when it's needed: checking every key in every copy is slow.
+      const { value } = best;
+      this.newest = all.filter((c) => savesOf(c.value) > savesOf(value))
+        .sort((a, b) => savesOf(b.value) - savesOf(a.value) || Number(this.isDated(b)) - Number(this.isDated(a)))
+        .find((c) => usable(c.value) && share(value, c.value));
+    }
+    if (!best) {
+      if (!own.some((f) => existsSync(f))) {
         this.start();
         return;
       }
-      writeFileAtomic(file, readFileSync(join(this.backupDir, good)), { mode: 0o600 });
-      console.log(`wallet.json was missing: restored it from backups/${good}`);
+      if (!existsSync(file) && !existsSync(`${file}.bak`) && parsed(`${file}.tmp`)?.keys === undefined) {
+        // Only an unfinished first save exists (power cut while the wallet was first created). Its keys
+        // were never shown or used, so set it aside and make a new wallet.
+        renameSync(`${file}.tmp`, `${file}.tmp.damaged-${stamp()}`);
+        this.start();
+        return;
+      }
+      // Never carry on with an empty wallet here: a new one would be saved over the damaged file.
+      throw new Error(`${file} is damaged and no copy of it could be read either. Nothing was changed; restore it from your recovery phrase or a backup file (see "backups" in the same folder).`);
     }
-    if (!existsSync(file) && !existsSync(`${file}.bak`) && readJsonSafe<any>(`${file}.tmp`, null).value?.keys === undefined) {
-      // Only an unfinished first save exists (power cut while the wallet was first created). Its keys
-      // were never shown or used, so set it aside and make a new wallet.
-      renameSync(`${file}.tmp`, `${file}.tmp.damaged-${stamp()}`);
-      this.start();
+    this.from = best.file;
+    const restored = best.file === file ? null : basename(best.file);
+    if (restored) {
+      const missing = !existsSync(file);
+      this.damaged = !missing;
+      if (best.file === `${file}.tmp`) {
+        // Saving writes to this very file first, and removes it if the disk is full: give it its own name before that.
+        if (this.damaged) renameSync(file, `${file}.damaged-${stamp()}`);
+        renameSync(best.file, file);
+        this.from = file;
+        this.damaged = false;
+      } else if (missing) {
+        try { writeFileAtomic(file, best.text, { mode: 0o600 }); } catch (e) { console.error(`Could not put wallet.json back: ${(e as Error).message}`); }
+      }
+      this.usedOlder(best.file, missing ? 'missing' : 'damaged');
+    }
+    if (isLocked(best.value)) {
+      this.showLocked(best.value);
       return;
     }
-    const { value, restored } = readJsonSafe<Partial<WalletFile> | null>(file, null);
-    if (!value || !Array.isArray(value.keys)) {
-      // Never carry on with an empty wallet here: a new one would be saved over the damaged file.
-      throw new Error(`${file} is damaged and its backup could not be read either. Nothing was changed; restore it from your recovery phrase or a backup file (see "backups" in the same folder).`);
-    }
-    // Addresses are worked out from each key again, so keys saved under Groat's earlier name (Hum, "hum…"
-    // addresses) carry over with the same keys and new "groat…" addresses.
-    const renamed = value.keys.filter((k) => { const a = checkKeyPair(k); return a !== null && a !== k.address; }).length;
-    this.keys = value.keys.filter((k) => checkKeyPair(k) !== null).map((k) => ({ ...k, address: checkKeyPair(k)! }));
-    if (this.keys.length !== value.keys.length) throw new Error(`${file} holds keys that don't check out. Nothing was changed; restore from a backup.`);
-    this.phrases = (value.phrases ?? []).filter((p) => /^[0-9a-f]{64}$/.test(p)).map((p) => Buffer.from(p, 'hex'));
-    this.phraseConfirmed = value.phraseConfirmed;
+    const { renamed, relabelled } = this.adopt(best.value as WalletFile);
+    if (wrongWords) this.damaged = existsSync(file); // kept under another name before it's saved over
+    if (wrongWords && !phraseFits(best.value, 0)) this.notice("The recovery words in wallet.json were damaged, and no copy had them whole. Your keys are fine, but words you wrote down before may not match this wallet: keep them, save a backup file, and write down the words Groat shows now as well.");
     if (renamed) console.log(`Gave ${renamed} address(es) the current address prefix (same keys)`);
-    if (restored) console.log(`Wallet file was damaged (probably a power cut); restored ${this.keys.length} keys from ${restored}`);
     if (!this.phrases.length) {
       // A wallet from before recovery phrases: give it one, and make its first phrase address the main
       // one, so new mining rewards can always be recovered from the words.
@@ -87,14 +260,383 @@ export class Wallet {
       this.keys.unshift(this.derive(0, 0, 'Main'));
       console.log('Your wallet now has a recovery phrase: open the dashboard to write it down.');
       this.save();
-    } else if (renamed || restored || !existsSync(`${file}.bak`) || cleanText(readFileSync(`${file}.bak`, 'utf8')) !== cleanText(readFileSync(file, 'utf8'))) {
+    } else if (this.ownMain() || relabelled || this.saves < this.top) {
+      // Another copy has a higher number than the file in use (one put back by hand, say): this one is what counts now.
+      this.olderInUse();
+      try { this.save(); } catch (e) { console.error(`Could not save the wallet: ${(e as Error).message}`); }
+    } else if (renamed || restored || !existsSync(`${file}.bak`) || !this.twinIsSame()) {
       try {
-        this.save(); // refresh the backup copy
+        this.save(false); // refresh the backup copy
       } catch (e) {
         // Every key is loaded and the file they came from is untouched: a full disk mustn't lock you out of them.
         console.error(`Could not refresh the wallet's backup copy: ${(e as Error).message}`);
       }
     }
+  }
+
+  /**
+   * Every copy of the wallet that can be read, the most trusted first: wallet.json, then whichever is newer of its twin
+   * and the dated copies (the twin can be stuck in the past while another program holds it), then an unfinished save.
+   * Newer means a higher save number. Copies from before those go by the clock, which may have been wrong: then a dated
+   * one comes first only if it holds every address the twin does. One from another wallet never does.
+   */
+  private copies(): Copy[] {
+    const read = (file: string): Copy[] => {
+      try { const text = cleanText(readFileSync(file, 'utf8')); return [{ file, text, value: JSON.parse(text) }]; } catch { return []; }
+    };
+    let names: string[] = [];
+    try { names = readdirSync(this.backupDir).filter((f) => /^wallet-.*\.json$/.test(f)); } catch { /* none, or it can't be looked in */ }
+    const when = (c: Copy) => madeAt(basename(c.file));
+    const dated = names.flatMap((f) => read(join(this.backupDir, f))).sort((a, b) => (
+      (savesOf(a.value) && savesOf(b.value) && savesOf(b.value) - savesOf(a.value)) || when(b) - when(a) || (a.file < b.file ? 1 : -1)));
+    const twin = read(`${this.file}.bak`);
+    let newer: Copy[] = [];
+    if (twin.length && usable(twin[0].value)) {
+      const { value, text } = twin[0];
+      let twinTime = 0;
+      try { twinTime = statSync(`${this.file}.bak`).mtimeMs; } catch { /* gone */ }
+      const has = new Set(addressesOf(value));
+      newer = dated.filter((c) => {
+        if (c.text === text) return false;
+        const [mine, its] = [savesOf(c.value), savesOf(value)];
+        if (mine && its ? mine <= its : when(c) <= twinTime) return false;
+        return usable(c.value) && (mine && its ? addressesOf(c.value).some((x) => has.has(x)) : covers(c.value, value));
+      });
+    }
+    return [...read(this.file), ...newer, ...twin, ...read(`${this.file}.tmp`), ...dated.filter((c) => !newer.includes(c))];
+  }
+
+  /** Whether the twin holds what wallet.json does. One that can't be opened (another program has it) doesn't. */
+  private twinIsSame(): boolean {
+    try { return cleanText(readFileSync(`${this.file}.bak`, 'utf8')) === cleanText(readFileSync(this.file, 'utf8')); } catch { return false; }
+  }
+
+  private notice(text: string) {
+    if (!this.notices.includes(text)) this.notices.push(text);
+    console.log(text);
+  }
+
+  private isDated(c: Copy): boolean {
+    return dirname(c.file) === this.backupDir;
+  }
+
+  private olderInUse() {
+    const { newest } = this;
+    if (this.from !== this.file || !this.saves || !newest || savesOf(newest.value) <= this.saves) return;
+    if (!this.isDated(newest) && (isLocked(newest.value) || !isLocked(parsed(this.file)))) {
+      // Only the twin has it, and that's about to be saved over: keep it, as it may hold the only copy of a key.
+      const file = join(this.backupDir, `wallet-${stamp()}-newer.json`);
+      try {
+        mkdirSync(this.backupDir, { recursive: true });
+        writeFileAtomic(file, newest.text, { mode: 0o600 });
+        newest.file = file;
+      } catch { /* the warning then names no file */ }
+    }
+    const dated = this.isDated(newest);
+    this.notice(`wallet.json is older than its ${dated ? `copy ${newest.file}` : 'newest copy'}, as if an earlier one was put back. Groat is using it as it is: check that your addresses are all here. If one is missing, restore it from its words${dated ? ', or import that copy' : ' or a backup file'}.`);
+  }
+
+  private usedOlder(from: string, why: string) {
+    this.notice(`wallet.json was ${why}, so Groat used its copy ${basename(from)}. That copy may be older: check that your addresses are all here. If one is missing, restore it from its words or a backup file.`);
+  }
+
+  /**
+   * Takes over a plain wallet file's keys and phrases, checking every key, and that the words really make the keys said to
+   * come from them: the 24 words are the way back from a forgotten password. Returns how many keys got a new address
+   * prefix, and whether any turned out not to come from the words.
+   */
+  private adopt(value: WalletFile): { renamed: number; relabelled: boolean } {
+    // Addresses are worked out from each key again, so keys saved under Groat's earlier name (Hum, "hum…"
+    // addresses) carry over with the same keys and new "groat…" addresses.
+    const checked = value.keys.map((k) => ({ ...k, address: checkKeyPair(k)! }));
+    if (checked.some((k) => !k.address)) throw new Error(`${this.file} holds keys that don't check out. Nothing was changed; restore from a backup.`);
+    const phrases: Buffer[] = [];
+    const at = new Map<number, number>();
+    for (const [i, hex] of (value.phrases ?? []).entries()) {
+      const p = phraseIn(hex);
+      if (p) at.set(i, phrases.push(p) - 1);
+    }
+    let relabelled = false;
+    const keys = checked.map((k): WalletKey => {
+      if (k.phrase === undefined) return k;
+      const phrase = at.get(k.phrase);
+      if (phrase !== undefined && makes(phrases[phrase], k)) return phrase === k.phrase ? k : { ...k, phrase };
+      relabelled = true;
+      const { phrase: _p, index: _i, ...rest } = k;
+      return rest;
+    });
+    // Words that make none of the keys they should aren't the ones written down.
+    const own = value.keys.some((k) => k.phrase === 0) && !keys.some((k) => k.phrase === 0);
+    this.keys = keys;
+    this.phrases = phrases;
+    this.phraseConfirmed = own || !at.has(0) ? undefined : value.phraseConfirmed;
+    this.saves = savesOf(value);
+    return { renamed: keys.filter((k, i) => k.address !== value.keys[i].address).length, relabelled };
+  }
+
+  /** If a key here is the one these words make at this number, says so on it. True if it is. */
+  private claim(made: WalletKey): boolean {
+    const i = this.keys.findIndex((k) => k.address === made.address);
+    if (i < 0) return false;
+    this.keys[i] = { ...this.keys[i], phrase: made.phrase, index: made.index };
+    return true;
+  }
+
+  /** The words must always make at least one address: rewards go there, and it's how a forgotten password is checked. */
+  private ownMain(): boolean {
+    if (this.keys.some((k) => k.phrase === 0)) return false;
+    const main = this.derive(0, 0, 'Main');
+    if (!this.claim(main)) this.keys.unshift(main);
+    return true;
+  }
+
+  // ---- password ----------------------------------------------------------------------------
+
+  get locked(): boolean {
+    return this.hasPassword && !this.lock;
+  }
+
+  private needUnlocked() {
+    if (this.locked) throw new LockedError();
+  }
+
+  /** Shows a locked wallet's addresses. They have no keys until unlock(). */
+  private showLocked(v: LockedFile) {
+    if (!v.keys.length || v.keys.some((k) => !isValidAddress(k.address))) throw new Error(`${this.file} is damaged. Nothing was changed; restore from your recovery phrase or a backup file.`);
+    this.hasPassword = true;
+    this.lock = null;
+    this.phrases = [];
+    this.phraseConfirmed = v.phraseConfirmed;
+    this.saves = savesOf(v);
+    this.keys = v.keys.map(({ label, address, created, phrase, index }) => ({ label, address, created, phrase, index, publicKey: '', privateKey: '' }));
+  }
+
+  /** Returns files that may still hold keys without a password, for the owner to look at. */
+  unlock(password: string): { unprotected: string[] } {
+    if (!this.locked) return { unprotected: [] };
+    const all = this.copies().filter((c) => isLocked(c.value));
+    // The first undamaged copy decides which password is the right one, by its salt. One with another salt has an earlier
+    // password: opening it would lose what was saved since, and let that password back in. So one of those only gets a try:
+    // - if it has the password of this wallet's latest save, by its number (an older wallet.json was put back by hand);
+    // - if both wallet.json and its twin are damaged and it shares no address with the first, which may be another wallet's;
+    // - if nothing says which copies are damaged.
+    const salt = (c: Copy) => (c.value as LockedFile).lock.salt;
+    const whole = all.find((c) => sound(c.value));
+    const first = whole ?? all[0];
+    const same = all.filter((c) => salt(c) === salt(first));
+    const sure = first.file === this.file || first.file === `${this.file}.bak`;
+    const later = (c: Copy) => sound(c.value) && savesOf(first.value) > 0 && savesOf(c.value) > savesOf(first.value) && share(first.value, c.value);
+    const latest = all.filter(later).sort((a, b) => savesOf(b.value) - savesOf(a.value))[0];
+    const others = all.filter((c) => !same.includes(c) && (whole ? (later(c) && salt(c) === salt(latest)) || (!sure && !share(first.value, c.value)) : same.length === 1));
+    const keys = new Map<string, Buffer>(); // making a key takes half a second, and most copies share one
+    let opened: { copy: Copy; lock: Lock; inside: WalletFile; relabelled: boolean } | null = null;
+    for (const copy of [...same, ...others]) {
+      try {
+        const box = (copy.value as LockedFile).lock;
+        const { n, r, p } = box;
+        const id = JSON.stringify([box.salt, n, r, p]);
+        const bytes = Buffer.from(box.salt, 'base64');
+        const key = keys.get(id) ?? passwordKey(String(password), bytes, { n, r, p });
+        keys.set(id, key);
+        const inside = JSON.parse(unseal(box, key)) as WalletFile;
+        const { relabelled } = this.adopt(inside);
+        opened = { copy, lock: { key, salt: bytes, n, r, p }, inside, relabelled };
+        break;
+      } catch { /* the wrong password, or a damaged copy: try the next */ }
+    }
+    if (!opened) throw new Error(WRONG);
+    this.lock = opened.lock;
+    const { copy, inside } = opened;
+    this.from = copy.file;
+    let rewrite = copy.file !== this.file || !sound(copy.value);
+    if (copy.file !== this.file) {
+      this.damaged = existsSync(this.file); // kept, whatever is wrong with it
+      const main = parsed(this.file);
+      if (isLocked(main) && sound(main) && savesOf(main) < savesOf(copy.value)) this.notice(`wallet.json was an older one, as if it had been put back by hand, so Groat used its newer copy ${basename(copy.file)}. The older one is kept beside it.`);
+      else this.usedOlder(copy.file, this.damaged ? 'damaged' : 'missing');
+    }
+    const list = (keys: Partial<WalletKey>[]) => JSON.stringify(keys.map((k, i) => [k?.address, inside.keys[i]?.phrase, inside.keys[i]?.index]));
+    if (JSON.stringify((copy.value as LockedFile).keys.map((k) => [k?.address, k?.phrase, k?.index])) !== list(this.keys)) {
+      rewrite = true;
+      this.notice("The list of addresses kept outside the wallet's locked part was damaged or had been changed, so an address shown while it was locked may not have been yours. It's right now. If you gave one out or mined to it before unlocking, check it against the list here.");
+    }
+    const changed = (this.phrases.length > 0 && this.ownMain()) || opened.relabelled || this.saves < this.top;
+    // Only wallet.json and its twin: nothing in the wallet has changed, so another dated copy would just push out an old one.
+    if (changed) {
+      this.olderInUse();
+      try { this.save(); } catch (e) { console.error(`Could not save the wallet: ${(e as Error).message}`); }
+    } else try {
+      const text = rewrite ? seal(this.json(), this.lock) : readFileSync(this.file, 'utf8');
+      if (rewrite) this.writeMain(text);
+      this.writeTwin(text);
+    } catch (e) { console.error(`Could not refresh the wallet's files: ${(e as Error).message}`); }
+    return { unprotected: this.convertCopies(null) };
+  }
+
+  /** Forgets the keys until the password is entered again. */
+  lockNow() {
+    if (!this.hasPassword) throw new Error('this wallet has no password');
+    if (this.locked) return;
+    this.lock = null;
+    this.phrases = [];
+    this.keys = this.keys.map((k) => ({ ...k, publicKey: '', privateKey: '' }));
+  }
+
+  /**
+   * Sets, changes or (with an empty `next`) removes the password, on wallet.json, its twin and every dated copy.
+   * Returns files that may still hold keys without a password, for the owner to look at.
+   */
+  setPassword(next: string, current = ''): { unprotected: string[] } {
+    this.needUnlocked();
+    const old = this.lock;
+    if (old && !timingSafeEqual(passwordKey(String(current), old.salt, old), old.key)) throw new Error(WRONG);
+    if (!old && !next) throw new Error('this wallet has no password');
+    // The words are the only way back from a forgotten password, so they come first.
+    if (next && !this.phraseConfirmed) throw new Error('write down your 24-word recovery phrase first: it is the only way back in if you forget the password');
+    if (next && next.normalize('NFKC').length < MIN_PASSWORD) throw new Error(`use at least ${MIN_PASSWORD} characters`);
+    const before = this.saves;
+    this.number();
+    const plain = this.json();
+    let lock: Lock | null = null;
+    let text = plain;
+    try {
+      if (next) {
+        const salt = randomBytes(16);
+        lock = { ...SCRYPT, salt, key: passwordKey(next, salt, SCRYPT) };
+        text = seal(plain, lock);
+        // Never replace a good file with one that has not been shown to open again with this very password.
+        if (openWith(JSON.parse(text), next)?.text !== plain) throw new Error('the locked wallet could not be opened again, so nothing was changed');
+      }
+      this.writeMain(text);
+    } catch (e) {
+      this.saves = before;
+      throw e;
+    }
+    this.lock = lock;
+    this.hasPassword = !!lock;
+    this.writeTwin(text);
+    const unprotected = this.convertCopies(old);
+    this.writeDated(text); // so the newest dated copy always has the newest password
+    return { unprotected: lock ? unprotected : [] };
+  }
+
+  /**
+   * Gives every copy Groat made (dated ones, and any left by an unfinished save) the password the wallet has now (or
+   * none): plain ones, and ones locked with `old`. Copies are rewritten, never deleted: one may hold a key the wallet no
+   * longer has. Returns every other place that may still hold readable keys: copies made by hand, whatever they're called,
+   * and folders that weren't looked in (ones that can't be opened, are links to somewhere else, or are very deep).
+   */
+  private convertCopies(old: Lock | null): string[] {
+    const plain: string[] = [];
+    const name = basename(this.file);
+    const list = (dir: string, depth = 0): { f: string; link: boolean }[] => {
+      try {
+        return readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+          const f = join(dir, e.name);
+          const link = e.isSymbolicLink(); // Windows folder junctions too
+          let folder = e.isDirectory();
+          if (link) try { folder = statSync(f).isDirectory(); } catch { return []; } // it leads nowhere
+          if (!folder) return [{ f, link }];
+          // Groat's own backups folder is always looked in, wherever it really is.
+          if (f === this.backupDir || (!link && depth < 4)) return list(f, depth + 1);
+          plain.push(f);
+          return [];
+        });
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'ENOENT') plain.push(dir); // whatever is in it can't be checked
+        return [];
+      }
+    };
+    /** A file that isn't called a wallet counts if there are keys in it. */
+    const holdsKeys = (f: string) => {
+      try { const s = statSync(f); return s.isFile() && s.size <= MOST && KEYS.test(readFileSync(f, 'utf8')); } catch { return false; }
+    };
+    const main = parsed(this.file);
+    const saved = usable(main) && isLocked(main) === !!this.lock;
+    const now = this.lock?.salt.toString('base64');
+    let earlier = 0;
+    for (const { f, link } of list(dirname(this.file))) {
+      const is = basename(f);
+      const beside = dirname(f) === dirname(this.file);
+      if ((beside && is === name) || /\.damaged-.*\.txt$/.test(is)) continue; // saved already; a note about a damaged file
+      if (!/wallet/i.test(is) && !(this.lock && holdsKeys(f))) continue;
+      const unfinished = beside && (is === `${name}.tmp` || is === `${name}.bak.tmp`);
+      const inBackups = dirname(f) === this.backupDir;
+      // Never through a link: the file it leads to would stay as it is.
+      const ours = !link && (unfinished || (inBackups && /^wallet-.*\.json(\.tmp)?$/.test(is)) || (beside && is.startsWith(`${name}.forgotten-`)));
+      const v = parsed(f);
+      if (isLocked(v)) {
+        if (ours && old && v.lock.salt === old.salt.toString('base64')) {
+          try {
+            const inside = unseal(v.lock, old.key);
+            writeFileAtomic(f, this.lock ? seal(inside, this.lock) : inside, { mode: 0o600 });
+          } catch { earlier++; } // still locked, with the password it had
+        } else if (now && v.lock.salt !== now && !is.includes('.forgotten-')) earlier++;
+        continue;
+      }
+      if (!this.lock || (v?.groat ?? v?.hum) === 'wallet-backup' && v.encrypted) continue; // no password to put on, or locked with its own
+      if (v === null) {
+        // Half a save of Groat's own, cut off by a power cut: wallet.json is whole, so this is only half of what it already
+        // has. Never a file with another name, or one that just couldn't be opened: it may hold the only copy of a key.
+        if (saved && ours && (unfinished || (inBackups && madeAt(is.replace(/\.tmp$/, '')) && is.endsWith('.tmp'))) && halfWritten(f)) removeQuietly(f);
+        if (!existsSync(f) || lockedPart(f)) continue;
+      }
+      let done = false;
+      if (ours && Array.isArray(v?.keys)) {
+        try {
+          writeFileAtomic(f, seal(readFileSync(f, 'utf8'), this.lock), { mode: 0o600 });
+          done = true;
+        } catch { /* said below */ }
+      }
+      if (done) continue;
+      plain.push(f);
+      // Never the reason: an error about a file that can't be read can quote what's in it.
+      console.error(`Could not put the wallet's password on ${f}: it may still hold keys anyone can read`);
+    }
+    if (earlier) console.log(`${earlier} wallet cop${earlier === 1 ? 'y' : 'ies'} beside this one still open${earlier === 1 ? 's' : ''} only with an earlier password`);
+    return plain;
+  }
+
+  /** Makes a change that ends in a save. If any of it fails, the wallet in memory goes back to what it was. */
+  private change<T>(make: () => T): T {
+    const before = { keys: [...this.keys], phrases: [...this.phrases], phraseConfirmed: this.phraseConfirmed, saves: this.saves };
+    try {
+      return make();
+    } catch (e) {
+      Object.assign(this, before);
+      throw e;
+    }
+  }
+
+  /**
+   * Forgotten password: the 24 words rebuild this wallet's own addresses, without a password. The locked file is kept
+   * beside it. Returns addresses the words can't rebuild (random older keys, or ones from another phrase).
+   */
+  resetWithPhrase(text: string): { lost: string[] } {
+    if (!this.locked) throw new Error('the wallet is not locked');
+    const bytes = phraseBytes(text);
+    const own = this.keys.filter((k) => k.phrase === 0);
+    const rebuilt = own.map((k) => ({ ...k, ...derivedKeyPair(bytes, k.index!) }));
+    if (!own.length || rebuilt.some((k) => checkKeyPair(k) !== k.address)) throw new Error("those words belong to a different wallet, so nothing was changed");
+    const lost = this.keys.filter((k) => k.phrase !== 0).map((k) => k.address);
+    // Never a readable file: that would leave its keys lying about. All that differ: one may be damaged. The copy in use
+    // too, if it's a dated one: those are cleared away in time.
+    const kept = [...new Set([this.file, `${this.file}.bak`, `${this.file}.tmp`, this.from])].map((file) => ({ file, value: parsed(file) })).filter((c) => isLocked(c.value))
+      .filter((c, i, all) => all.findIndex((o) => JSON.stringify(o.value) === JSON.stringify(c.value)) === i);
+    const at = stamp();
+    kept.forEach((c, i) => copyDurable(c.file, `${this.file}.forgotten-${at}${i ? `-${i + 1}` : ''}`));
+    const before = { keys: this.keys, confirmed: this.phraseConfirmed, saves: this.saves };
+    try {
+      this.keys = rebuilt;
+      this.phrases = [bytes];
+      this.phraseConfirmed = new Date().toISOString(); // they just typed it in
+      this.hasPassword = false;
+      this.save();
+    } catch (e) {
+      Object.assign(this, { keys: before.keys, phraseConfirmed: before.confirmed, saves: before.saves, phrases: [], hasPassword: true });
+      throw e;
+    }
+    return { lost };
   }
 
   /** A brand-new wallet: one phrase, one address. */
@@ -110,18 +652,52 @@ export class Wallet {
   }
 
   private json(): string {
-    const data: WalletFile = { version: 2, phrases: this.phrases.map((p) => p.toString('hex')), phraseConfirmed: this.phraseConfirmed, keys: this.keys };
+    const data: WalletFile = { version: 2, phrases: this.phrases.map((p) => p.toString('hex')), phraseConfirmed: this.phraseConfirmed, saves: this.saves || undefined, keys: this.keys };
     return JSON.stringify(data, null, 2);
   }
 
   /**
    * Saves power-cut safely: wallet.json, its .bak twin, and a dated copy in backups/ whenever anything
    * changed (the newest 30 are kept), so even a deleted or overwritten wallet.json can be brought back.
+   * It has worked once wallet.json is saved: a copy that can't be written is said, and tried again next time.
+   * `changed` is false when only the copies need refreshing.
    */
-  private save() {
-    const text = this.json();
+  private save(changed = true) {
+    this.needUnlocked(); // a locked wallet has no keys in memory: saving it would lose them
+    if (changed) this.number();
+    const text = this.lock ? seal(this.json(), this.lock) : this.json();
+    this.writeMain(text);
+    this.writeTwin(text);
+    this.writeDated(text);
+  }
+
+  /** The next save number: higher than any copy has. */
+  private number() {
+    this.saves = Math.max(this.saves, this.top) + 1;
+  }
+
+  /** wallet.json itself. A damaged one is kept under another name first, whatever is being saved. */
+  private writeMain(text: string) {
+    if (this.damaged && existsSync(this.file)) copyDurable(this.file, `${this.file}.damaged-${stamp()}`);
     writeFileAtomic(this.file, text, { mode: 0o600 });
-    writeFileAtomic(`${this.file}.bak`, text, { mode: 0o600 });
+    this.damaged = false;
+    this.top = Math.max(this.top, this.saves);
+  }
+
+  private writeTwin(text: string) {
+    const twin = `${this.file}.bak`;
+    try {
+      let there = '';
+      try { there = readFileSync(twin, 'utf8'); } catch { /* none */ }
+      if (there !== text) writeFileAtomic(twin, text, { mode: 0o600 });
+      this.twinStuck = false;
+    } catch (e) {
+      this.twinStuck = true;
+      console.error(`Could not refresh the wallet's backup copy: ${(e as Error).message}`);
+    }
+  }
+
+  private writeDated(text: string) {
     try {
       mkdirSync(this.backupDir, { recursive: true });
       const old = readdirSync(this.backupDir).filter((f) => /^wallet-.*\.json$/.test(f)).sort();
@@ -136,16 +712,18 @@ export class Wallet {
 
   /** A new address from this wallet's own phrase. */
   create(label: string): WalletKey {
-    const used = this.keys.filter((k) => k.phrase === 0).map((k) => k.index!);
-    const key = this.derive(0, used.length ? Math.max(...used) + 1 : 0, label.slice(0, 40) || `Address ${this.keys.length + 1}`);
-    this.keys.push(key);
-    try {
+    this.needUnlocked();
+    // Not saved: don't show an address the wallet file doesn't have.
+    return this.change(() => {
+      let key: WalletKey;
+      do {
+        const used = this.keys.filter((k) => k.phrase === 0).map((k) => k.index!);
+        key = this.derive(0, used.length ? Math.max(...used) + 1 : 0, label.slice(0, 40) || `Address ${this.keys.length + 1}`);
+      } while (this.claim(key)); // already here, without saying it came from the words
+      this.keys.push(key);
       this.save();
-    } catch (e) {
-      this.keys.pop(); // not saved: don't show an address the wallet file doesn't have
-      throw e;
-    }
-    return key;
+      return key;
+    });
   }
 
   get(address: string): WalletKey | undefined {
@@ -160,6 +738,7 @@ export class Wallet {
   // ---- recovery phrase -------------------------------------------------------------------
 
   phraseWords(): string[] {
+    this.needUnlocked();
     return entropyToMnemonic(this.phrases[0], wordlist).split(' ');
   }
 
@@ -168,10 +747,7 @@ export class Wallet {
     const words = this.phraseWords();
     const entries = Object.entries(answers ?? {});
     const ok = entries.length >= 3 && entries.every(([i, w]) => words[Number(i)] === String(w).trim().toLowerCase());
-    if (ok) {
-      this.phraseConfirmed = new Date().toISOString();
-      this.save();
-    }
+    if (ok) this.change(() => { this.phraseConfirmed = new Date().toISOString(); this.save(); });
     return ok;
   }
 
@@ -180,6 +756,17 @@ export class Wallet {
    * that the chain has seen, until 20 in a row are unused. Returns how many addresses were added.
    */
   rescan(seen: (address: string) => boolean): number {
+    if (this.locked) return 0; // done as soon as it's unlocked
+    return this.change(() => {
+      const before = [...this.keys];
+      const added = this.look(seen);
+      if (added || this.keys.some((k, i) => k !== before[i])) this.save();
+      return added;
+    });
+  }
+
+  /** rescan() without the save. */
+  private look(seen: (address: string) => boolean): number {
     let added = 0;
     for (let p = 0; p < this.phrases.length; p++) {
       let unused = 0;
@@ -187,7 +774,8 @@ export class Wallet {
         let key = this.keys.find((k) => k.phrase === p && k.index === i);
         if (!key) {
           const candidate = this.derive(p, i, p === 0 ? `Address ${i + 1}` : `Restored ${p}.${i + 1}`);
-          if (seen(candidate.address) || (p > 0 && i === 0)) {
+          if (this.claim(candidate)) key = this.get(candidate.address);
+          else if (seen(candidate.address) || (p > 0 && i === 0)) {
             this.keys.push(candidate);
             added++;
             key = candidate;
@@ -196,7 +784,6 @@ export class Wallet {
         unused = key && seen(key.address) ? 0 : unused + 1;
       }
     }
-    if (added) this.save();
     return added;
   }
 
@@ -205,28 +792,27 @@ export class Wallet {
    * otherwise the phrase is added beside it, so nothing already here is lost either way.
    */
   restorePhrase(text: string, seen: (address: string) => boolean): { added: number; replaced: boolean } {
-    const words = String(text ?? '').toLowerCase().trim().split(/[\s,]+/).filter(Boolean).join(' ');
-    if (words.split(' ').length !== 24) throw new Error(`a recovery phrase is 24 words (you entered ${words ? words.split(' ').length : 0})`);
-    if (!validateMnemonic(words, wordlist)) throw new Error("those words aren't a valid recovery phrase: check the spelling and order");
-    const bytes = Buffer.from(mnemonicToEntropy(words, wordlist));
+    this.needUnlocked();
+    const bytes = phraseBytes(text);
     if (this.phrases.some((p) => p.equals(bytes))) return { added: this.rescan(seen), replaced: false };
     const fresh = this.keys.every((k) => k.phrase === 0 && !seen(k.address)) && this.keys.length <= 1;
-    if (fresh) {
-      this.phrases = [bytes];
-      this.keys = [this.derive(0, 0, 'Main')];
-      this.phraseConfirmed = new Date().toISOString(); // they just typed it in
+    return this.change(() => {
+      if (fresh) {
+        this.phrases = [bytes];
+        this.keys = [this.derive(0, 0, 'Main')];
+        this.phraseConfirmed = new Date().toISOString(); // they just typed it in
+      } else this.phrases.push(bytes);
+      const added = this.look(seen) + (fresh ? 1 : 0);
       this.save();
-      return { added: this.rescan(seen) + 1, replaced: true };
-    }
-    this.phrases.push(bytes);
-    this.save();
-    return { added: this.rescan(seen), replaced: false };
+      return { added, replaced: fresh };
+    });
   }
 
   // ---- backup files ------------------------------------------------------------------------
 
   /** Everything needed to rebuild this wallet. With a password it's encrypted (scrypt + AES-256-GCM). */
   exportBackup(password: string): object {
+    this.needUnlocked();
     const plain = Buffer.from(this.json());
     const base = { groat: 'wallet-backup', version: 1, created: new Date().toISOString(), addresses: this.keys.map((k) => k.address) };
     if (!password) return { ...base, encrypted: false, wallet: JSON.parse(plain.toString()) };
@@ -240,6 +826,7 @@ export class Wallet {
 
   /** Adds every key and phrase from a backup file. Never removes anything. */
   importBackup(file: any, password: string, seen: (address: string) => boolean): { added: number } {
+    this.needUnlocked();
     const kind = file?.groat ?? file?.hum; // Hum was Groat's earlier name; its backups work too
     if (kind !== 'wallet-backup' && !Array.isArray(file?.keys)) throw new Error("that isn't a Groat wallet backup file");
     let w: Partial<WalletFile>;
@@ -253,11 +840,23 @@ export class Wallet {
       } catch {
         throw new Error('wrong password (or the file is damaged)');
       }
+    } else if (isLocked(file)) {
+      // A copy of a wallet.json that has a password.
+      if (!password) throw new Error('this wallet file is locked: enter its password');
+      const opened = openWith(file, password);
+      if (!opened) throw new Error('wrong password (or the file is damaged)');
+      w = JSON.parse(opened.text);
     } else {
       w = kind === 'wallet-backup' ? file.wallet : file; // a plain backup, or a copy of wallet.json itself
     }
+    return this.change(() => this.merge(w, seen));
+  }
+
+  private merge(w: Partial<WalletFile>, seen: (address: string) => boolean): { added: number } {
     // On a wallet that has never been used (a new install), the backup simply becomes the wallet.
-    const fresh = this.keys.length <= 1 && this.keys.every((k) => k.phrase === 0 && !seen(k.address));
+    // (One with a password never does: its owner's 24 words must stay the way back in.)
+    const fresh = !this.hasPassword && this.keys.length <= 1 && this.keys.every((k) => k.phrase === 0 && !seen(k.address));
+    const own = { phrase: this.phrases[0], confirmed: this.phraseConfirmed };
     if (fresh && w.phrases?.length) {
       this.phrases = [];
       this.keys = [];
@@ -275,11 +874,22 @@ export class Wallet {
     for (const k of w.keys ?? []) {
       const address = checkKeyPair(k); // worked out again: backups from Hum have "hum…" addresses
       if (!address || this.get(address)) continue;
-      const phrase = k.phrase === undefined ? undefined : phraseMap.get(k.phrase);
+      let phrase = k.phrase === undefined ? undefined : phraseMap.get(k.phrase);
+      // Believed only if the words really make this key: the 24 words are the way back from a forgotten password.
+      if (phrase !== undefined && !makes(this.phrases[phrase], k)) phrase = undefined;
       this.keys.push({ label: String(k.label ?? 'Restored').slice(0, 40), address, created: String(k.created ?? new Date().toISOString()), publicKey: k.publicKey, privateKey: k.privateKey, ...(phrase === undefined ? {} : { phrase, index: k.index }) });
     }
     if (!w.keys?.length && !phraseMap.size) throw new Error('that backup file has no keys in it');
+    if (fresh && w.phrases?.length) {
+      // Words that are damaged in the file, or make none of the keys they should, aren't the ones written down.
+      if (!phraseMap.has(0) || (w.keys?.some((k) => k?.phrase === 0) && !this.keys.some((k) => k.phrase === 0))) {
+        this.phraseConfirmed = this.phrases[0]?.equals(own.phrase) ? own.confirmed : undefined; // unless they're this wallet's already
+      }
+      if (!this.phrases.length) this.phrases.push(randomBytes(32));
+    }
+    this.ownMain();
+    this.look(seen);
     this.save();
-    return { added: this.keys.length - before + this.rescan(seen) };
+    return { added: this.keys.length - before };
   }
 }
