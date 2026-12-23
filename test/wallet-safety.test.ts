@@ -790,6 +790,32 @@ describe('starting', () => {
     assert.deepEqual(say(new Wallet(file)), []);
   });
 
+  test('keeps the newest save when only the twin has it, as that may be the only copy of a key', () => {
+    for (const password of [false, true]) {
+      const { w, file, dir } = made();
+      if (password) w.setPassword(PW);
+      const old = read(file);
+      const before = backupsOf(dir);
+      const key = withKey();
+      w.importBackup(key.file, '', never);
+      const added = w.keys.at(-1)!.address;
+      const twin = read(`${file}.bak`);
+      for (const f of backupsOf(dir)) if (!before.includes(f)) fs.rmSync(f);
+      fs.writeFileSync(file, old);
+      const again = quietly(() => new Wallet(file));
+      if (password) quietly(() => again.unlock(PW));
+      const kept = backupsOf(dir).find((f) => read(f) === twin);
+      assert.ok(kept, `with a password ${password}`);
+      assert.ok(again.get(added) || say(again).join().includes(kept));
+    }
+  });
+
+  test('never checks every key in every copy when wallet.json is the newest', () => {
+    const { w, file } = made();
+    for (let i = 0; i < 4; i++) w.create('x');
+    assert.equal((quietly(() => new Wallet(file)) as any).newest, undefined);
+  });
+
   test('never calls this wallet\'s own words damaged because of another phrase\'s key', () => {
     const { w, words, file, dir } = made();
     const v = JSON.parse(read(file));

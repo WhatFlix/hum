@@ -183,7 +183,7 @@ export class Wallet {
   /** This wallet's save number, and the highest in any of its copies. */
   private saves = 0;
   private top = 0;
-  /** The copy of this same wallet with the highest one: a dated one if it can be, as the twin is saved over. */
+  /** If the file in use is older than another copy, the copy of this same wallet with the highest one: a dated one if it can be, as the twin is saved over. */
   private newest: Copy | undefined;
   /** The copy the wallet was read from. */
   private from: string;
@@ -206,8 +206,13 @@ export class Wallet {
       wrongWords = !whole;
     }
     this.top = Math.max(0, ...all.map((c) => savesOf(c.value)));
-    if (best) this.newest = all.filter((c) => savesOf(c.value) && usable(c.value) && share(best.value, c.value))
-      .sort((a, b) => savesOf(b.value) - savesOf(a.value) || Number(this.isDated(b)) - Number(this.isDated(a)))[0];
+    if (best && savesOf(best.value) && savesOf(best.value) < this.top) {
+      // Only looked for when it's needed: checking every key in every copy is slow.
+      const { value } = best;
+      this.newest = all.filter((c) => savesOf(c.value) > savesOf(value))
+        .sort((a, b) => savesOf(b.value) - savesOf(a.value) || Number(this.isDated(b)) - Number(this.isDated(a)))
+        .find((c) => usable(c.value) && share(value, c.value));
+    }
     if (!best) {
       if (!own.some((f) => existsSync(f))) {
         this.start();
@@ -318,6 +323,15 @@ export class Wallet {
   private olderInUse() {
     const { newest } = this;
     if (this.from !== this.file || !this.saves || !newest || savesOf(newest.value) <= this.saves) return;
+    if (!this.isDated(newest) && (isLocked(newest.value) || !isLocked(parsed(this.file)))) {
+      // Only the twin has it, and that's about to be saved over: keep it, as it may hold the only copy of a key.
+      const file = join(this.backupDir, `wallet-${stamp()}-newer.json`);
+      try {
+        mkdirSync(this.backupDir, { recursive: true });
+        writeFileAtomic(file, newest.text, { mode: 0o600 });
+        newest.file = file;
+      } catch { /* the warning then names no file */ }
+    }
     const dated = this.isDated(newest);
     this.notice(`wallet.json is older than its ${dated ? `copy ${newest.file}` : 'newest copy'}, as if an earlier one was put back. Groat is using it as it is: check that your addresses are all here. If one is missing, restore it from its words${dated ? ', or import that copy' : ' or a backup file'}.`);
   }
