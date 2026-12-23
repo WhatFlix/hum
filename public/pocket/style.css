@@ -110,15 +110,42 @@ input.pin { font-size: 26px; letter-spacing: .4em; text-align: center; font-fami
 .center { text-align: center; }
 
 /* Mining */
-.mine .seg { display: flex; gap: 6px; background: var(--raise); padding: 4px; border-radius: 14px; margin: 4px 0 12px; }
-.mine .seg button { flex: 1; border: 0; border-radius: 10px; padding: 9px 6px; background: transparent; color: var(--muted); font-weight: 600; font-size: 13px; font-family: inherit; }
-.mine .seg button.on { background: var(--panel); color: var(--text, #eee); box-shadow: 0 1px 4px rgba(0,0,0,.4); }
-.mine .live { font-size: 11px; font-weight: 800; letter-spacing: 1px; color: #4ade80; border: 1px solid rgba(74,222,128,.5); border-radius: 6px; padding: 1px 6px; vertical-align: 3px; animation: pulse 1.6s ease-in-out infinite; }
-@keyframes pulse { 50% { opacity: .45; } }
-.mstats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 6px 0 10px; }
-.mstat { background: var(--raise); border-radius: 14px; padding: 10px 8px; text-align: center; }
-.mstat b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
-.mstat span { font-size: 11.5px; color: var(--muted); }
+.mine h2 { display: flex; align-items: center; justify-content: space-between; }
+.live { display: inline-flex; align-items: center; gap: 7px; font-size: 13px; font-weight: 600; color: var(--good); }
+.live::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; animation: pulse 1.6s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .35; } }
+.rate { display: flex; align-items: flex-end; justify-content: space-between; gap: 16px; margin-bottom: 12px; }
+.rate b { display: block; font-size: 40px; font-weight: 750; line-height: 1; letter-spacing: -.03em; font-variant-numeric: tabular-nums; }
+.rate span { font-size: 13px; color: var(--muted); }
+.rate canvas { flex: 1; min-width: 0; max-width: 190px; height: 48px; }
+.mine .seg { display: flex; gap: 4px; background: rgba(0,0,0,.35); padding: 4px; border-radius: 14px; margin: 12px 0; }
+.mine .seg button { flex: 1; min-height: 52px; border: 0; border-radius: 10px; padding: 6px; background: transparent; color: var(--muted); font: 13px var(--sans); }
+.mine .seg button b { display: block; font-size: 15px; }
+.mine .seg button.on { background: rgba(255,255,255,.1); color: var(--text); }
+.note { margin: 12px 0 0; }
+.mstats { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; padding: 12px 0; margin-bottom: 14px; border: solid var(--line); border-width: 1px 0; }
+.mstat b { display: block; font-size: 18px; font-variant-numeric: tabular-nums; }
+.mstat span { font-size: 12.5px; color: var(--muted); }
 .tipbox { background: rgba(96,165,250,.1); border: 1px solid rgba(96,165,250,.35); border-radius: 14px; padding: 12px 14px; font-size: 13.5px; line-height: 1.45; margin: 4px 0 14px; }
+.pool { margin: 0 0 14px; }
+.pool-top { display: flex; justify-content: space-between; gap: 12px; font-size: 14px; }
+.pool-top span { color: var(--muted); }
+.bar { height: 6px; margin: 8px 0; border-radius: 3px; background: rgba(255,255,255,.08); overflow: hidden; }
+.bar i { display: block; width: 0; height: 100%; border-radius: 3px; background: var(--good); transition: width .6s; }
 
-.mine .pool { background: rgba(120, 200, 140, .12); border-radius: 12px; padding: 10px 12px; margin: 8px 0; line-height: 1.5; }
+/* The mining screen and its game */
+.mining-top { display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px; }
+.mining-top .back { min-height: 44px; margin: 0; }
+.strike { margin-bottom: 16px; user-select: none; -webkit-user-select: none; }
+.strike-top { display: flex; align-items: center; justify-content: space-between; font-size: 14px; color: var(--muted); }
+.strike-top b { color: var(--text); font-variant-numeric: tabular-nums; }
+.strike-top > span { min-width: 84px; }
+.strike-top > span:last-child { text-align: right; }
+.strike-top .lives { display: flex; justify-content: center; gap: 6px; }
+.lives i { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); }
+.lives i.gone { background: rgba(255,255,255,.14); }
+.coin { display: block; width: min(100%, 320px, 46vh); aspect-ratio: 1; margin: 4px auto; border-radius: 50%; touch-action: manipulation; cursor: pointer; }
+.coin:focus { outline: none; }
+.coin:focus-visible { outline: 2px solid rgba(255,122,69,.6); }
+.say { margin: 0; min-height: 24px; text-align: center; font-size: 14px; color: var(--muted); }
+@media (prefers-reduced-motion: reduce) { .live::before { animation: none; } .bar i { transition: none; } }

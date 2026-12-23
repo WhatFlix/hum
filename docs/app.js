@@ -12,6 +12,7 @@ import { scryptAsync } from './lib/@noble/hashes/scrypt.js';
 import { gcm } from './lib/@noble/ciphers/aes.js';
 import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from './lib/@scure/bip39/index.js';
 import { wordlist } from './lib/@scure/bip39/wordlists/english.js';
+import { LIVES, mountGame } from './game.js';
 
 const STORE = 'groat.pocket.v1';
 const FEE = 10_000; // 0.0001, the same fee the PC dashboard uses
@@ -41,6 +42,8 @@ function h(tag, attrs = {}, ...kids) {
 }
 function show(...nodes) {
   const v = $('view');
+  game?.stop(); // whatever comes next, the mining screen's game is gone
+  game = null;
   v.replaceChildren(...nodes.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false));
   window.scrollTo(0, 0);
 }
@@ -238,6 +241,7 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 // ---- screens -------------------------------------------------------------------------------------------
 
 let screen = '';
+let game = null; // the mining screen's game, while it's showing
 const back = (to = home) => h('button', { class: 'back', type: 'button', onclick: () => to() }, '← Back');
 
 /** An iPhone/iPad page opened in the browser rather than from a Home Screen icon (they keep separate storage). */
@@ -371,6 +375,7 @@ function renderHome() {
   const a = acct && acct.address === s.address ? acct : null;
   const pendingIn = a ? a.pending.filter((t) => t.to === s.address && t.from !== s.address).reduce((t, x) => t + x.amount, 0) : 0;
   const list = a ? [...a.pending, ...a.history] : [];
+  const y = $('view').querySelector('.balance') ? window.scrollY : 0; // a refresh keeps your place
   show(
     h('div', { class: 'card balance' },
       h('div', { class: 'muted small' }, a?.name ? `@${a.name}` : 'Balance'),
@@ -395,13 +400,15 @@ function renderHome() {
         : list.slice(0, 30).map((t) => txRow(t, s.address)),
     ),
   );
+  window.scrollTo(0, y);
+  updateMineCard();
 }
 
 // ---- mining: the phone joins in the proof of work --------------------------------------------
 // Web Workers hash block headers (Argon2d, like every Groat miner) for work the node hands out. A block
 // found pays its reward straight to this wallet's address; no keys are needed to mine.
 const MINE_PREF = 'groat.pocket.minepower';
-const mine = { on: false, workers: [], power: localStorage.getItem(MINE_PREF) === 'full' ? 'full' : 'gentle', job: null, hashes: 0, rate: 0, lastRateAt: 0, found: 0, net: 0, reward: 0, timer: 0, tick: 0, slow: '', pool: null, shares: 0 };
+const mine = { on: false, workers: [], power: localStorage.getItem(MINE_PREF) === 'full' ? 'full' : 'gentle', job: null, hashes: 0, rate: 0, lastRateAt: 0, found: 0, net: 0, reward: 0, timer: 0, tick: 0, slow: '', pool: null, shares: 0, rates: [] };
 const cores = () => Math.max(1, Math.min(8, navigator.hardwareConcurrency || 2));
 // Full mode doesn't trust the browser's core count (Safari on iPhone reports fewer than the phone has): it adds
 // one thread at a time while the total speed keeps rising, then settles on the best count and remembers it.
@@ -452,16 +459,19 @@ function startMining() {
   mine.on = true;
   mine.hashes = 0;
   mine.rate = 0;
+  mine.rates = [];
   mine.lastRateAt = performance.now();
   spawnWorkers();
   getWork();
   mine.timer = setInterval(getWork, 4000);
   mine.tick = setInterval(updateMineCard, 1000);
   startTuning();
-  if (screen === 'home') renderHome();
+  holdScreen();
+  mineScreen();
 }
 function stopMining() {
   mine.on = false;
+  holdScreen();
   stopTuning();
   clearInterval(mine.timer);
   clearInterval(mine.tick);
@@ -470,8 +480,26 @@ function stopMining() {
   mine.job = null;
   mine.rate = 0;
   getWork.call(null, true); // tell the node this phone stopped
-  if (screen === 'home') renderHome();
+  if (screen === 'mine') home();
+  else if (screen === 'home') renderHome();
 }
+// Keeps the screen from sleeping while mining, where the browser can (it needs https and enough battery). The
+// browser lets go whenever the page is hidden, so it's asked again when you come back.
+const wake = { lock: null, asking: false };
+async function holdScreen() {
+  if (!mine.on) return void wake.lock?.release();
+  if (wake.lock || wake.asking || document.hidden || !navigator.wakeLock) return;
+  wake.asking = true;
+  try {
+    const lock = await navigator.wakeLock.request('screen');
+    wake.lock = lock;
+    lock.addEventListener('release', () => { wake.lock = null; updateMineCard(); });
+    if (!mine.on) lock.release();
+  } catch { /* battery saver, or not allowed here: the screen says to keep it on yourself */ }
+  wake.asking = false;
+  updateMineCard();
+}
+document.addEventListener('visibilitychange', holdScreen);
 function spawnWorkers() {
   for (const w of mine.workers) w.terminate();
   mine.workers = Array.from({ length: threadCount() }, () => {
@@ -498,6 +526,7 @@ async function getWork(stopping = false) {
     mine.rate = mine.rate ? mine.rate * 0.6 + r * 0.4 : r;
     mine.hashes = 0;
     mine.lastRateAt = now;
+    mine.rates = [...mine.rates, mine.rate].slice(-45);
   }
   try {
     const w = await get(`/wallet/api/work?a=${s.address}&rate=${stopping ? 0 : Math.round(mine.rate)}${mine.slow ? `&slow=${encodeURIComponent(mine.slow)}` : ''}&cores=${navigator.hardwareConcurrency || 0}&threads=${mine.workers.length}${tune.results.length ? `&tune=${tune.results.join(',')}${tune.on ? '' : ',done'}` : ''}`);
@@ -537,6 +566,7 @@ async function submitShare(m) {
     const body = await r.json().catch(() => ({}));
     if (r.ok && body.share) {
       mine.shares++;
+      game?.share();
       if (body.height) {
         mine.found++;
         toast(`⛏ Your phone found block #${body.height} for the pool!`, 5000);
@@ -557,64 +587,150 @@ function every(sec) {
   if (sec < 172800) return `about every ${(sec / 3600).toFixed(sec < 36000 ? 1 : 0)} hours`;
   return `about every ${Math.round(sec / 86400)} days`;
 }
+// The rate over the last few minutes, as a line.
+function drawRates(c) {
+  const w = c.clientWidth, ht = c.clientHeight, dpr = Math.min(3, devicePixelRatio || 1);
+  if (!w) return;
+  c.width = w * dpr;
+  c.height = ht * dpr;
+  const g = c.getContext('2d');
+  g.scale(dpr, dpr);
+  const r = mine.rates;
+  if (r.length < 2) return;
+  const top = Math.max(...r) * 1.15;
+  const pts = r.map((v, i) => [w - 3 - (r.length - 1 - i) * ((w - 6) / Math.max(12, r.length - 1)), ht - 3 - (v / top) * (ht - 8)]);
+  g.beginPath();
+  pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
+  g.strokeStyle = '#ff7a45';
+  g.lineWidth = 2;
+  g.lineJoin = 'round';
+  g.stroke();
+  g.lineTo(pts.at(-1)[0], ht);
+  g.lineTo(pts[0][0], ht);
+  const fade = g.createLinearGradient(0, 0, 0, ht);
+  fade.addColorStop(0, 'rgba(255,122,69,.28)');
+  fade.addColorStop(1, 'rgba(255,122,69,0)');
+  g.fillStyle = fade;
+  g.fill();
+}
+/** Fills in the live numbers, on the home card or the mining screen, whichever is showing. */
 function updateMineCard() {
   if (!mine.on || !$('mRate')) return;
   const sh = share();
-  $('mRate').textContent = mine.rate ? Math.round(mine.rate).toLocaleString() : '…';
-  $('mShare').textContent = sh ? (sh < 0.001 ? '<0.1%' : `${(sh * 100).toFixed(sh < 0.1 ? 1 : 0)}%`) : '…';
-  $('mFound').textContent = String(mine.found);
-  if (tune.on) $('mEta').textContent += ` Finding the best number of threads for this phone (now ${mine.workers.length})…`;
+  const set = (id, v) => { const el = $(id); if (el && el.textContent !== v) el.textContent = v; };
+  set('mRate', mine.rate ? Math.round(mine.rate).toLocaleString() : '…');
+  set('mShare', sh ? (sh < 0.001 ? '<0.1%' : `${(sh * 100).toFixed(sh < 0.1 ? 1 : 0)}%`) : '…');
+  set('mFound', String(mine.found));
+  if ($('mGraph')) drawRates($('mGraph'));
   const slow = $('mSlow');
   if (slow) {
     slow.classList.toggle('hidden', !mine.slow);
-    slow.textContent = mine.slow ? `🐢 Slow mode: this browser wouldn't run the fast engine (${mine.slow}). Mining still works, just slower.` : '';
+    set('mSlow', mine.slow ? `Slow mode: this browser wouldn't run the fast engine (${mine.slow}). Mining still works, just slower.` : '');
   }
+  const day = `${fmt(Math.round((86400 / info.blockTime) * sh * (mine.reward || 0) / 1e6) * 1e6)} ${tk()}`;
   const p = mine.pool;
-  const poolBox = $('mPool');
-  if (poolBox) {
-    poolBox.classList.toggle('hidden', !p);
-    if (p) {
-      poolBox.replaceChildren(
-        h('div', {}, h('b', {}, '🤝 Pool on'), ` · ${mine.shares.toLocaleString()} shares sent · your part ${p.part ? (p.part < 0.001 ? '<0.1' : (p.part * 100).toFixed(p.part < 0.1 ? 2 : 1)) : '0'}%`),
-        h('div', {}, `Earned: ${fmt(p.pending + p.owed)} ${tk()} waiting · ${fmt(p.paid)} ${tk()} paid. Paid to this wallet at ${fmt(p.payoutMin)} ${tk()}.`),
-      );
-    }
+  set('mShares', mine.shares.toLocaleString());
+  $('mSharesBox')?.classList.toggle('hidden', !p);
+  $('mPool')?.classList.toggle('hidden', !p);
+  if (p && $('mPool')) {
+    const waiting = p.pending + p.owed;
+    set('mPaid', `${fmt(p.paid)} ${tk()} paid`);
+    set('mWaiting', `${fmt(waiting)} ${tk()} waiting`);
+    $('mBar').style.width = `${Math.min(100, (waiting / p.payoutMin) * 100)}%`;
+    set('mPart', `Your part of the pool's recent work: ${p.part ? (p.part < 0.001 ? 'under 0.1' : (p.part * 100).toFixed(p.part < 0.1 ? 2 : 1)) : '0'}%. Paid here once ${fmt(p.payoutMin)} ${tk()} is confirmed.`);
   }
-  $('mEta').textContent = !sh ? 'Warming up…'
-    : p ? `Your phone's work is pooled with the network's other miners, so it earns a little from every block the pool finds: about ${fmt(Math.round((86400 / info.blockTime) * sh * (mine.reward || 0) / 1e6) * 1e6)} ${tk()} a day.`
-    : `At this speed your phone finds a block ${every(info.blockTime / sh)}, earning about ${fmt(Math.round((86400 / info.blockTime) * sh * (mine.reward || 0) / 1e6) * 1e6)} ${tk()} a day.`;
+  set('mEta', !sh ? 'Warming up…'
+    : tune.on ? `Finding the best number of threads for this phone (now ${mine.workers.length})…`
+    : p ? `About ${day} a day at this speed, from the blocks the pool finds.`
+    : `A block ${every(info.blockTime / sh)} at this speed, or about ${day} a day.`);
+  set('mAwake', wake.lock ? 'The screen stays on while you mine. Keep the charger in.'
+    : 'Keep this page open and the charger in. If your screen turns itself off, mining pauses.');
 }
 const plural = (n, pre, word) => `${pre}${n}${word}${n === 1 ? '' : 's'}`;
+function powerSwitch() {
+  const pick = (p) => {
+    mine.power = p;
+    localStorage.setItem(MINE_PREF, p);
+    if (p !== 'full') stopTuning();
+    if (mine.on) { spawnWorkers(); startTuning(); }
+    renderHome();
+  };
+  const full = mine.on && mine.power === 'full' ? mine.workers.length : mine.fullThreads || Math.max(1, cores() - 1);
+  return h('div', { class: 'seg', role: 'group', 'aria-label': 'Mining power' },
+    [['gentle', 'Gentle', 'Cooler, 1 thread'], ['full', 'Full', plural(full, 'Faster, ', ' thread')]].map(([p, name, what]) =>
+      h('button', { type: 'button', class: mine.power === p ? 'on' : '', 'aria-pressed': String(mine.power === p), onclick: () => pick(p) }, h('b', {}, name), h('span', {}, what))));
+}
+const mineStat = (id, label, box) => h('div', { class: 'mstat', id: box }, h('b', { id }, '…'), h('span', {}, label));
+const rateHead = () => h('div', { class: 'rate' },
+  h('div', {}, h('b', { id: 'mRate' }, '…'), h('span', {}, 'guesses a second')),
+  h('canvas', { id: 'mGraph', 'aria-hidden': 'true' }));
+const poolBox = () => h('div', { class: 'pool hidden', id: 'mPool' },
+  h('div', { class: 'pool-top' }, h('b', { id: 'mWaiting' }, '…'), h('span', { id: 'mPaid' }, '')),
+  h('div', { class: 'bar' }, h('i', { id: 'mBar' })),
+  h('div', { class: 'muted small', id: 'mPart' }));
+
 function mineCard() {
-  const power = h('div', { class: 'seg' },
-    ['gentle', 'full'].map((p) => h('button', { type: 'button', class: mine.power === p ? 'on' : '', onclick: () => {
-      mine.power = p;
-      localStorage.setItem(MINE_PREF, p);
-      if (p !== 'full') stopTuning();
-      if (mine.on) { spawnWorkers(); startTuning(); }
-      renderHome();
-    } }, p === 'gentle' ? 'Gentle · 1 thread' : plural(mine.on && mine.power === 'full' ? mine.workers.length : mine.fullThreads || Math.max(1, cores() - 1), 'Full · ', ' thread'))));
   if (!mine.on) {
     return h('div', { class: 'card mine' },
-      h('h2', {}, '⛏ Mining'),
-      h('p', { class: 'muted small' }, `Help secure ${info?.coin ?? 'Groat'}: your phone joins in the proof of work that locks in every payment. Whoever finds a block earns its reward, paid straight to this wallet.`),
-      power,
+      h('h2', {}, 'Mine on this phone'),
+      h('p', { class: 'muted small' }, `Your phone joins in the proof of work that locks in every ${info?.coin ?? 'Groat'} payment, and what it earns is paid to this wallet.`),
+      powerSwitch(),
       h('button', { class: 'btn primary', type: 'button', onclick: startMining }, 'Start mining'),
-      h('p', { class: 'muted small' }, 'Keep this screen open and your charger plugged in: phones pause web pages when the screen locks or you switch apps.'),
+      h('p', { class: 'muted small note' }, 'Plug the charger in first. Mining pauses if you switch apps or lock the phone.'),
     );
   }
-  const stat = (id, label) => h('div', { class: 'mstat' }, h('b', { id }, '…'), h('span', {}, label));
-  const card = h('div', { class: 'card mine on' },
-    h('h2', {}, '⛏ Mining ', h('span', { class: 'live' }, 'LIVE')),
-    h('div', { class: 'mstats' }, stat('mRate', 'guesses / sec'), stat('mShare', 'of the network'), stat('mFound', 'blocks found')),
+  return h('div', { class: 'card mine on' },
+    h('h2', {}, 'Mining', h('span', { class: 'live' }, 'Live')),
+    rateHead(),
     h('p', { class: 'muted small', id: 'mEta' }, 'Warming up…'),
-    h('div', { class: 'small pool hidden', id: 'mPool' }),
     h('p', { class: 'small hidden', id: 'mSlow' }),
-    power,
+    h('button', { class: 'btn primary', type: 'button', onclick: mineScreen }, 'Open mining screen'),
+    powerSwitch(),
     h('button', { class: 'btn', type: 'button', onclick: stopMining }, 'Stop mining'),
   );
-  setTimeout(updateMineCard, 0);
-  return card;
+}
+
+// ---- the mining screen: live numbers, and a game to pass the time (game.js) ----------------------------
+const BEST_KEY = 'groat.pocket.strike';
+const bestScore = () => Math.max(0, Math.floor(Number(localStorage.getItem(BEST_KEY)) || 0));
+function mineScreen() {
+  screen = 'mine';
+  const canvas = h('canvas', { class: 'coin', tabindex: '0', role: 'button', 'aria-label': 'Strike, a timing game. Tap as the marker crosses the glowing arc.' });
+  const lives = h('span', { class: 'lives', role: 'img', 'aria-label': `${LIVES} lives` }, Array.from({ length: LIVES }, () => h('i')));
+  const best = h('b', {}, String(bestScore()));
+  const streak = h('b', {}, '0');
+  const say = h('p', { class: 'say' }, 'Tap the coin to play');
+  show(h('div', { class: 'mining', 'aria-live': 'off' },
+    h('div', { class: 'mining-top' }, h('button', { class: 'back', type: 'button', onclick: home }, '← Wallet'), h('span', { class: 'live' }, 'Live')),
+    rateHead(),
+    h('div', { class: 'mstats' }, mineStat('mShare', 'of the network'), mineStat('mFound', 'blocks found'), mineStat('mShares', 'shares sent', 'mSharesBox')),
+    h('div', { class: 'strike' },
+      h('div', { class: 'strike-top' }, h('span', {}, 'Best ', best), lives, h('span', {}, 'Streak ', streak)),
+      canvas, say),
+    poolBox(),
+    h('p', { class: 'muted small', id: 'mEta' }, 'Warming up…'),
+    h('p', { class: 'small hidden', id: 'mSlow' }),
+    h('p', { class: 'muted small', id: 'mAwake' }),
+    h('button', { class: 'btn', type: 'button', onclick: stopMining }, 'Stop mining'),
+    h('p', { class: 'muted small note' }, 'The game is just for fun: playing it doesn’t change what you earn.'),
+  ));
+  game = mountGame(canvas, {
+    onChange(g) {
+      streak.textContent = String(g.streak);
+      [...lives.children].forEach((el, i) => el.classList.toggle('gone', i >= g.lives));
+      lives.setAttribute('aria-label', `${g.lives} ${g.lives === 1 ? 'life' : 'lives'}`);
+      if (g.phase === 'play') say.textContent = mine.pool ? 'Tap on the arc. Shares you send turn it gold.' : 'Tap as the marker crosses the arc';
+    },
+    onOver(g) {
+      const record = g.score > bestScore();
+      if (record) {
+        localStorage.setItem(BEST_KEY, String(g.score));
+        best.textContent = String(g.score);
+      }
+      say.textContent = record ? 'New best!' : `${g.score} points`;
+    },
+  });
+  updateMineCard();
 }
 
 function perkCard(c) {
