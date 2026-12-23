@@ -13,7 +13,8 @@ import { gcm } from './lib/@noble/ciphers/aes.js';
 import { entropyToMnemonic, mnemonicToEntropy, validateMnemonic } from './lib/@scure/bip39/index.js';
 import { wordlist } from './lib/@scure/bip39/wordlists/english.js';
 import { stayAwake } from './awake.js';
-import { LIVES, mountGame } from './game.js';
+// The number changes with the file, so a phone never pairs this page with an older saved copy of the game.
+import { LIVES, mountGame, paintCoin } from './game.js?v=2';
 
 const STORE = 'groat.pocket.v1';
 const FEE = 10_000; // 0.0001, the same fee the PC dashboard uses
@@ -41,17 +42,71 @@ function h(tag, attrs = {}, ...kids) {
   for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
   return el;
 }
+// Line icons, drawn on a 24 by 24 grid.
+const ICONS = {
+  down: 'M12 4v15M6 13l6 6 6-6', up: 'M12 20V5M6 11l6-6 6 6', back: 'M15 5l-7 7 7 7', next: 'M9 5l7 7-7 7', check: 'M5 12.5l4.5 4.5L19 7.5',
+  scan: 'M4 8V5.5A1.5 1.5 0 0 1 5.5 4H8M16 4h2.5A1.5 1.5 0 0 1 20 5.5V8M20 16v2.5a1.5 1.5 0 0 1-1.5 1.5H16M8 20H5.5A1.5 1.5 0 0 1 4 18.5V16M4 12h16',
+  wallet: 'M4 7.5A2.5 2.5 0 0 1 6.5 5H17v3M4 7.5A1.5 1.5 0 0 0 5.5 8H18a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM16 14h.01',
+  mine: 'M4 9.5c4-5.3 12-5.3 16 0M12 5.6V20', copy: 'M9 9h10v11H9zM5 15V4h10',
+};
+function icon(name) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const el = document.createElementNS(NS, 'svg'), path = document.createElementNS(NS, 'path');
+  for (const [k, v] of Object.entries({ viewBox: '0 0 24 24', class: 'ico', 'aria-hidden': 'true' })) el.setAttribute(k, v);
+  path.setAttribute('d', ICONS[name]);
+  el.append(path);
+  return el;
+}
+let shown = ''; // the screen on show, to tell a new page from the same one refreshing
 function show(...nodes) {
   const v = $('view');
-  game?.stop(); // whatever comes next, the mining screen's game is gone
+  game?.stop(); // whatever comes next, the game is gone
   game = null;
+  homeKey = '';
+  keepWay();
   v.replaceChildren(...nodes.flat(Infinity).filter((n) => n !== null && n !== undefined && n !== false));
+  if (shown !== screen) v.animate?.([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: matchMedia('(prefers-reduced-motion: reduce)').matches ? 0 : 220, easing: 'cubic-bezier(.2,.8,.2,1)' });
+  shown = screen;
+  placeToast();
   window.scrollTo(0, 0);
+  drawBar();
   awake.check();
+}
+// The bar at the bottom: the wallet, scanning, and mining, on the pages you move between. Every other page is one
+// step with a way back, so it has neither the bar nor the logo.
+const bar = { nav: null, tabs: {}, speed: null };
+function drawBar() {
+  if (!bar.nav) {
+    const tab = (name, label, go, cls = '') => (bar.tabs[name] = h('button', { type: 'button', class: cls, onclick: go }, icon(name), label));
+    bar.nav = h('nav', { class: 'bar-nav', 'aria-label': 'Main' }, tab('wallet', 'Wallet', home), tab('scan', 'Scan', () => scan(), 'scan'), tab('mine', (bar.speed = h('span', {}, 'Mine')), mineScreen));
+    document.body.append(bar.nav);
+  }
+  const main = ['home', 'mine', 'settings'].includes(screen);
+  bar.nav.classList.toggle('hidden', !main);
+  document.body.className = `${main ? 'has-bar' : ''} on-${screen}`;
+  for (const [name, on] of [['wallet', screen === 'home'], ['mine', screen === 'mine']]) {
+    bar.tabs[name].classList.toggle('on', on);
+    bar.tabs[name].setAttribute('aria-current', on ? 'page' : 'false');
+  }
+  drawTab();
+}
+/** The Mine tab carries the live speed, so you can see it's working from anywhere. */
+function drawTab() {
+  if (!bar.nav) return;
+  const text = mine.on ? (mine.rate ? `${Math.round(mine.rate).toLocaleString()}/s` : 'Starting') : 'Mine';
+  if (bar.speed.textContent !== text) bar.speed.textContent = text;
+  bar.tabs.mine.setAttribute('aria-label', mine.on && mine.rate ? `Mine, ${Math.round(mine.rate)} guesses a second` : 'Mine');
+  bar.tabs.mine.classList.toggle('live-tab', mine.on);
+}
+/** During the game a message sits on the line under the coin: over the coin it would hide what you're aiming for. */
+function placeToast() {
+  const line = screen === 'play' ? $('playSay') : null;
+  $('toast').style.top = line ? `${Math.round(line.getBoundingClientRect().top)}px` : '';
 }
 function toast(msg, ms = 2600) {
   const t = $('toast');
   t.textContent = msg;
+  placeToast();
   t.classList.remove('hidden');
   clearTimeout(toast.timer);
   toast.timer = setTimeout(() => t.classList.add('hidden'), ms);
@@ -244,7 +299,61 @@ document.addEventListener('visibilitychange', () => { if (!document.hidden) refr
 
 let screen = '';
 let game = null; // the mining screen's game, while it's showing
-const back = (to = home) => h('button', { class: 'back', type: 'button', onclick: () => to() }, '← Back');
+let homeKey = ''; // what the wallet page last showed: an unchanged one isn't redrawn under your finger
+// Android's own back button goes back a page too, instead of closing the wallet. The browser's history holds one step
+// for each page you are in from a starting page. Going in adds a step, always from your tap; going back only takes
+// steps away, because a browser skips any step a page added by itself, and would leave the wallet.
+const way = { next: null, back: null, depth: 0, page: 0, moving: 0, leaving: false, busy: '' };
+/** The arrow back to a page. `depth` is how many pages in this one is. While something mustn't be left half done, `way.busy` says what. */
+const back = (to = home, depth = 1) => {
+  way.next = { to, depth };
+  return h('button', { class: 'back', type: 'button', 'aria-label': 'Back', onclick: () => (way.busy ? toast(way.busy) : to()) }, icon('back'));
+};
+const head = (title, to, depth) => h('div', { class: 'head' }, to ? back(to, depth) : null, h('h1', {}, title));
+/** Notes the way back from the page about to show, and matches the history to it. */
+function keepWay() {
+  const next = way.next ?? (['mine', 'done'].includes(screen) ? { to: home, depth: 1 } : { to: null, depth: 0 });
+  Object.assign(way, { next: null, back: next.to, depth: next.depth, page: way.page + 1 });
+  matchHistory();
+}
+const step = () => history.state?.step ?? 0;
+function matchHistory() {
+  if (way.moving || way.leaving) return;
+  for (let s = step() + 1; s <= way.depth; s++) history.pushState({ step: s }, '');
+  if (way.depth < step()) {
+    way.moving = setTimeout(moved, 1000); // in case the browser never says it has
+    history.go(way.depth - step());
+  }
+}
+function moved() {
+  clearTimeout(way.moving);
+  way.moving = 0;
+  if (way.busy && step() < way.depth) stay();
+  else matchHistory();
+}
+/** Undoes a press of the back button: the step it left is still ahead, so nothing needs adding. */
+function stay() {
+  way.moving = setTimeout(() => { way.moving = 0; }, 1000);
+  history.go(way.depth - step());
+}
+window.addEventListener('popstate', () => {
+  if (!screen) return;
+  if (way.moving) return moved(); // our own doing, not the back button
+  if (way.busy) { toast(way.busy); return stay(); }
+  way.leaving = true;
+  while (way.back && way.depth > step()) way.back();
+  way.leaving = false;
+  matchHistory();
+});
+/** The silver groat, `px` across, with its slow gleam. `on` lights the ring that turns while the phone mines. */
+function heroCoin(px, on = false) {
+  return h('div', { class: `groat${on ? ' on' : ''}` }, paintCoin(h('canvas', { class: `c${px}`, 'aria-hidden': 'true' }), px), h('i', { class: 'gleam' }));
+}
+/** An amount with its small change set smaller, so the whole coins read first. */
+function money(units) {
+  const [whole, part] = fmt(units).split('.');
+  return [whole, part ? h('span', { class: 'part' }, `.${part}`) : null];
+}
 
 /** An iPhone/iPad page opened in the browser rather than from a Home Screen icon (they keep separate storage). */
 function iphoneInBrowser() {
@@ -257,14 +366,14 @@ function welcome() {
   screen = 'welcome';
   $('menuBtn').classList.add('hidden');
   show(
-    h('div', { class: 'hero-ico' }, '👛'),
+    h('div', { class: 'hero' }, heroCoin(184)),
     h('h1', { class: 'center' }, `A ${info.coin} wallet in your pocket`),
-    h('p', { class: 'center muted' }, 'Your keys are made on this phone and never leave it. Pay and get paid anywhere your node can be reached, and ⛏ mine to help secure the network.'),
+    h('p', { class: 'center muted' }, 'Your keys are made on this phone and never leave it. Pay and get paid anywhere your node can be reached, and mine on your phone to help secure the network.'),
     iphoneInBrowser() ? h('div', { class: 'tipbox' },
       h('b', {}, '📲 iPhone: add me to your Home Screen first. '),
       'Tap Share, then "Add to Home Screen", open Groat from the new icon and create your wallet there. A wallet made here in Safari stays in Safari and won\'t show up in the icon.') : null,
     h('div', { class: 'stack' },
-      h('button', { class: 'btn primary', type: 'button', onclick: createStart }, 'Create a new wallet'),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => createStart() }, 'Create a new wallet'),
       h('button', { class: 'btn', type: 'button', onclick: restoreStart }, 'I have 24 words'),
     ),
     location.protocol === 'https:' ? null : h('div', { class: 'warnbox' }, h('b', {}, 'Pocket money only. '), 'This page reaches your node over plain http, so keep larger amounts in the PC wallet.'),
@@ -272,19 +381,17 @@ function welcome() {
       h('p', { class: 'small muted' }, 'Connected to the node:'),
       h('div', { class: 'addr-box mono' }, hostOf(node)),
       h('p', { class: 'small muted' }, 'A node shows your balance and passes on the payments you sign. It never sees your keys, but only use a node link from someone you trust.'),
-      h('button', { class: 'btn', type: 'button', onclick: () => connectScreen() }, 'Use a different node'),
+      h('button', { class: 'btn', type: 'button', onclick: () => connectScreen('', welcome, 1) }, 'Use a different node'),
     ) : null,
   );
 }
 
 // Create: show 24 words -> check 3 of them -> choose a PIN.
-function createStart() {
-  const entropy = randomBytes(32);
+function createStart(entropy = randomBytes(32)) {
   const words = entropyToMnemonic(entropy, wordlist).split(' ');
   screen = 'create';
   show(
-    back(welcome),
-    h('h1', {}, 'Your recovery phrase'),
+    head('Your recovery phrase', welcome),
     h('p', { class: 'muted' }, 'These 24 words are your wallet. If this phone is lost, broken or wiped, they bring every coin back.'),
     h('div', { class: 'words' }, words.map((w) => h('span', {}, w))),
     h('div', { class: 'warnbox' }, h('b', {}, 'Write them on paper. '), "Don't screenshot, email or save them online. Anyone who sees them can take your coins."),
@@ -293,21 +400,21 @@ function createStart() {
 }
 
 function quiz(entropy, words) {
+  screen = 'quiz';
   const picks = [];
   while (picks.length < 3) { const i = crypto.getRandomValues(new Uint32Array(1))[0] % 24; if (!picks.includes(i)) picks.push(i); }
   picks.sort((a, b) => a - b);
   const inputs = picks.map((i) => h('input', { autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', inputmode: 'text' }));
   const err = h('div', { class: 'err' });
   show(
-    back(() => createStart()),
-    h('h1', {}, 'Check your words'),
+    head('Check your words', () => createStart(entropy), 2),
     h('p', { class: 'muted' }, 'Type these words from your paper, so we know the phrase is safe.'),
     picks.map((i, k) => h('label', {}, `Word ${i + 1}`, inputs[k])),
     err,
     h('button', { class: 'btn primary', type: 'button', onclick: () => {
       const ok = picks.every((i, k) => inputs[k].value.trim().toLowerCase() === words[i]);
       if (!ok) return (err.textContent = "That doesn't match. Check your paper (or go back to see the words again).");
-      choosePin(entropy);
+      choosePin(entropy, () => quiz(entropy, words), 3);
     } }, 'Check'),
   );
   inputs[0].focus();
@@ -318,20 +425,19 @@ function restoreStart() {
   const ta = h('textarea', { autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', placeholder: 'word1 word2 word3 …' });
   const err = h('div', { class: 'err' });
   show(
-    back(welcome),
-    h('h1', {}, 'Restore a wallet'),
+    head('Restore a wallet', welcome),
     h('p', { class: 'muted' }, 'Type your 24 words in order, separated by spaces. A phrase from the PC wallet works too: it gives the same Main address.'),
     ta, err,
     h('button', { class: 'btn primary', type: 'button', onclick: () => {
       const phrase = ta.value.trim().toLowerCase().split(/\s+/).join(' ');
       if (phrase.split(' ').length !== 24) return (err.textContent = `That's ${phrase ? phrase.split(' ').length : 0} words; a phrase has 24.`);
       if (!validateMnemonic(phrase, wordlist)) return (err.textContent = "Those words don't form a valid phrase. Check each word and the order.");
-      choosePin(mnemonicToEntropy(phrase, wordlist));
+      choosePin(mnemonicToEntropy(phrase, wordlist), restoreStart, 2);
     } }, 'Restore'),
   );
 }
 
-function choosePin(entropy) {
+function choosePin(entropy, from, depth) {
   screen = 'pin';
   const a = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '12' });
   const b = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '12' });
@@ -342,8 +448,9 @@ function choosePin(entropy) {
     if (a.value !== b.value) return (err.textContent = "The two PINs don't match.");
     go.disabled = true;
     go.replaceChildren(h('span', { class: 'spin' }), ' Locking your wallet…');
+    way.busy = 'Locking your wallet…';
     try {
-      await saveWallet(entropy, a.value);
+      try { await saveWallet(entropy, a.value); } finally { way.busy = ''; }
       wipe(entropy);
       seenTx = null;
       toast('Wallet ready');
@@ -357,7 +464,7 @@ function choosePin(entropy) {
     }
   } }, 'Save');
   show(
-    h('h1', {}, 'Choose a PIN'),
+    head('Choose a PIN', from, depth),
     h('p', { class: 'muted' }, 'You enter it to pay or to see your words. It locks the wallet on this phone; your 24 words still work without it.'),
     h('label', {}, 'PIN (6 to 12 digits)', a),
     h('label', {}, 'Same PIN again', b),
@@ -375,35 +482,36 @@ function home() {
 function renderHome() {
   const s = loadStore();
   const a = acct && acct.address === s.address ? acct : null;
+  const key = JSON.stringify([a && { ...a, height: 0 }, online, mine.on, Math.floor(Date.now() / 60_000)]);
+  if (screen === shown && key === homeKey) return updateMineCard();
   const pendingIn = a ? a.pending.filter((t) => t.to === s.address && t.from !== s.address).reduce((t, x) => t + x.amount, 0) : 0;
   const list = a ? [...a.pending, ...a.history] : [];
-  const y = $('view').querySelector('.balance') ? window.scrollY : 0; // a refresh keeps your place
+  const y = shown === 'home' ? window.scrollY : 0; // a refresh keeps your place
   show(
-    h('div', { class: 'card balance' },
-      h('div', { class: 'muted small' }, a?.name ? `@${a.name}` : 'Balance'),
-      h('div', { class: 'amt' }, a ? fmt(a.balance) : '—', h('span', { class: 'tk' }, tk())),
+    h('section', { class: 'hero' },
+      h('button', { class: 'coin-btn', type: 'button', 'aria-label': mine.on ? 'Mining. Open the mining page' : 'Mine on this phone', onclick: mineScreen }, heroCoin(132, mine.on)),
+      a?.name ? h('div', { class: 'name' }, `@${a.name}`) : null,
+      h('div', { class: `amt balance${a && fmt(a.balance).length > 9 ? ' long' : ''}` }, a ? money(a.balance) : '—', h('span', { class: 'tk' }, tk())),
       pendingIn ? h('div', { class: 'pending-note' }, `+${fmt(pendingIn)} arriving in a few seconds`) : null,
-      h('div', { class: 'who mono' }, short(s.address)),
+      h('button', { class: 'addr', type: 'button', 'aria-label': 'Copy your address', onclick: () => copyText(s.address) }, short(s.address), icon('copy')),
     ),
     h('div', { class: 'actions' },
-      h('button', { class: 'btn tile', type: 'button', onclick: () => receive() }, h('b', {}, '⬇'), 'Receive'),
-      h('button', { class: 'btn tile', type: 'button', onclick: () => send() }, h('b', {}, '⬆'), 'Send'),
-      h('button', { class: 'btn tile primary', type: 'button', onclick: scan }, h('b', {}, '⌗'), 'Scan to pay'),
+      h('button', { class: 'btn', type: 'button', onclick: () => receive() }, icon('down'), 'Receive'),
+      h('button', { class: 'btn primary', type: 'button', onclick: () => send() }, icon('up'), 'Send'),
     ),
-    mineCard(),
-    a?.cards?.length ? h('div', { class: 'card' },
+    a?.cards?.length ? h('section', { class: 'sec' },
       h('h2', {}, 'Perks'),
       a.cards.map((c) => perkCard(c)),
     ) : null,
-    h('div', { class: 'card' },
+    h('section', { class: 'sec' },
       h('h2', {}, 'Activity'),
       !a ? h('p', { class: 'muted' }, online ? 'Loading…' : 'Waiting for the node.')
-        : list.length === 0 ? h('p', { class: 'muted' }, 'Nothing yet. Tap Receive to get paid.')
+        : list.length === 0 ? h('p', { class: 'muted' }, 'Nothing yet. Tap Receive to get paid, or Mine to earn your first.')
         : list.slice(0, 30).map((t) => txRow(t, s.address)),
     ),
   );
+  homeKey = key;
   window.scrollTo(0, y);
-  updateMineCard();
 }
 
 // ---- mining: the phone joins in the proof of work --------------------------------------------
@@ -453,7 +561,7 @@ function tuneStep() {
   mine.fullThreads = tune.best.threads;
   localStorage.setItem(TUNE_KEY, String(tune.best.threads));
   if (mine.workers.length !== tune.best.threads) spawnWorkers();
-  if (screen === 'home') renderHome();
+  if (screen === 'mine') mineScreen();
 }
 
 function startMining() {
@@ -481,12 +589,12 @@ function stopMining() {
   mine.job = null;
   mine.rate = 0;
   getWork.call(null, true); // tell the node this phone stopped
-  if (screen === 'mine') home();
-  else if (screen === 'home') renderHome();
+  if (screen === 'mine') mineScreen();
+  else drawTab();
 }
-// The screen stays on while you mine, but only on the wallet and mining pages: anywhere else, such as the page with
+// The screen stays on while you mine, but only on the wallet, mining and game pages: anywhere else, such as the page with
 // your 24 words, the phone sleeps and locks as usual.
-const awake = stayAwake(() => mine.on && (screen === 'home' || screen === 'mine'), () => updateMineCard());
+const awake = stayAwake(() => mine.on && ['home', 'mine', 'play'].includes(screen), () => updateMineCard());
 function spawnWorkers() {
   for (const w of mine.workers) w.terminate();
   mine.workers = Array.from({ length: threadCount() }, () => {
@@ -556,6 +664,7 @@ async function submitShare(m) {
     if (r.ok && body.share) {
       mine.shares++;
       game?.share();
+      $('mCoin')?.animate?.([{ filter: 'drop-shadow(0 0 0 #ffd166)' }, { filter: 'drop-shadow(0 0 22px #ffd166)' }, { filter: 'drop-shadow(0 0 0 #ffd166)' }], { duration: 1100 });
       if (body.height) {
         mine.found++;
         toast(`⛏ Your phone found block #${body.height} for the pool!`, 5000);
@@ -587,7 +696,7 @@ function drawRates(c) {
   const r = mine.rates;
   if (r.length < 2) return;
   const top = Math.max(...r) * 1.15;
-  const pts = r.map((v, i) => [w - 3 - (r.length - 1 - i) * ((w - 6) / Math.max(12, r.length - 1)), ht - 3 - (v / top) * (ht - 8)]);
+  const pts = r.map((v, i) => [w - 3 - (r.length - 1 - i) * ((w - 6) / Math.max(5, r.length - 1)), ht - 3 - (v / top) * (ht - 8)]);
   g.beginPath();
   pts.forEach(([x, y], i) => (i ? g.lineTo(x, y) : g.moveTo(x, y)));
   g.strokeStyle = '#ff7a45';
@@ -602,8 +711,9 @@ function drawRates(c) {
   g.fillStyle = fade;
   g.fill();
 }
-/** Fills in the live numbers, on the home card or the mining screen, whichever is showing. */
+/** Fills in the live numbers on whichever page is showing. */
 function updateMineCard() {
+  drawTab();
   if (!mine.on || !$('mRate')) return;
   const sh = share();
   const set = (id, v) => { const el = $(id); if (el && el.textContent !== v) el.textContent = v; };
@@ -642,7 +752,9 @@ function powerSwitch() {
     localStorage.setItem(MINE_PREF, p);
     if (p !== 'full') stopTuning();
     if (mine.on) { spawnWorkers(); startTuning(); }
-    renderHome();
+    const y = window.scrollY;
+    mineScreen();
+    window.scrollTo(0, y);
   };
   const full = mine.on && mine.power === 'full' ? mine.workers.length : mine.fullThreads || Math.max(1, cores() - 1);
   return h('div', { class: 'seg', role: 'group', 'aria-label': 'Mining power' },
@@ -650,74 +762,79 @@ function powerSwitch() {
       h('button', { type: 'button', class: mine.power === p ? 'on' : '', 'aria-pressed': String(mine.power === p), onclick: () => pick(p) }, h('b', {}, name), h('span', {}, what))));
 }
 const mineStat = (id, label, box) => h('div', { class: 'mstat', id: box }, h('b', { id }, '…'), h('span', {}, label));
-const rateHead = () => h('div', { class: 'rate' },
-  h('div', {}, h('b', { id: 'mRate' }, '…'), h('span', {}, 'guesses a second')),
-  h('canvas', { id: 'mGraph', 'aria-hidden': 'true' }));
 const poolBox = () => h('div', { class: 'pool hidden', id: 'mPool' },
   h('div', { class: 'pool-top' }, h('b', { id: 'mWaiting' }, '…'), h('span', { id: 'mPaid' }, '')),
   h('div', { class: 'bar' }, h('i', { id: 'mBar' })),
   h('div', { class: 'muted small', id: 'mPart' }));
 
-function mineCard() {
-  if (!mine.on) {
-    return h('div', { class: 'card mine' },
-      h('h2', {}, 'Mine on this phone'),
-      h('p', { class: 'muted small' }, `Your phone joins in the proof of work that locks in every ${info?.coin ?? 'Groat'} payment, and what it earns is paid to this wallet.`),
-      powerSwitch(),
-      h('button', { class: 'btn primary', type: 'button', onclick: startMining }, 'Start mining'),
-      h('p', { class: 'muted small note' }, 'Plug the charger in first. Mining pauses if you switch apps or lock the phone.'),
-    );
-  }
-  return h('div', { class: 'card mine on' },
-    h('h2', {}, 'Mining', h('span', { class: 'live' }, 'Live')),
-    rateHead(),
-    h('p', { class: 'muted small', id: 'mEta' }, 'Warming up…'),
-    h('p', { class: 'small hidden', id: 'mSlow' }),
-    h('button', { class: 'btn primary', type: 'button', onclick: mineScreen }, 'Open mining screen'),
-    powerSwitch(),
-    h('button', { class: 'btn', type: 'button', onclick: stopMining }, 'Stop mining'),
-  );
-}
-
-// ---- the mining screen: live numbers, and a game to pass the time (game.js) ----------------------------
+// ---- the mining page, and the game to pass the time (game.js) ------------------------------------------------
 const BEST_KEY = 'groat.pocket.strike';
 const bestScore = () => Math.max(0, Math.floor(Number(localStorage.getItem(BEST_KEY)) || 0));
 function mineScreen() {
   screen = 'mine';
-  const canvas = h('canvas', { class: 'coin', tabindex: '0', role: 'button', 'aria-label': 'Strike, a timing game. Tap as the marker crosses the glowing arc.' });
-  const lives = h('span', { class: 'lives', role: 'img', 'aria-label': `${LIVES} lives` }, Array.from({ length: LIVES }, () => h('i')));
-  const best = h('b', {}, String(bestScore()));
-  const streak = h('b', {}, '0');
-  const say = h('p', { class: 'say', role: 'status' }, 'Tap the coin to play');
+  if (!mine.on) {
+    return show(
+      h('section', { class: 'hero' }, heroCoin(184),
+        h('h1', {}, 'Mine on this phone'),
+        h('p', { class: 'muted' }, `Your phone joins in the work that locks in every ${info?.coin ?? 'Groat'} payment. What it earns is paid to this wallet.`)),
+      powerSwitch(),
+      h('button', { class: 'btn primary big', type: 'button', onclick: startMining }, 'Start mining'),
+      h('p', { class: 'muted small center note' }, 'Plug the charger in first. Mining pauses if you switch apps or lock the phone.'),
+    );
+  }
+  const best = bestScore();
   show(h('div', { class: 'mining', 'aria-live': 'off' },
-    h('div', { class: 'mining-top' }, h('button', { class: 'back', type: 'button', onclick: home }, '← Wallet'), h('span', { class: 'live' }, 'Live')),
-    rateHead(),
+    h('section', { class: 'hero' },
+      h('button', { class: 'coin-btn', type: 'button', id: 'mCoin', 'aria-label': 'Play Strike', onclick: playScreen }, heroCoin(184, true)),
+      h('div', { class: 'amt' }, h('span', { id: 'mRate' }, '…'), h('span', { class: 'tk' }, 'guesses/s')),
+      h('p', { class: 'muted small', id: 'mEta' }, 'Warming up…')),
+    h('button', { class: 'btn play', type: 'button', onclick: playScreen }, h('b', {}, 'Play Strike'), h('span', {}, best ? `Best ${best.toLocaleString()}` : 'A game to pass the time')),
     h('div', { class: 'mstats' }, mineStat('mShare', 'of the network'), mineStat('mFound', 'blocks found'), mineStat('mShares', 'shares sent', 'mSharesBox')),
-    h('div', { class: 'strike' },
-      h('div', { class: 'strike-top' }, h('span', {}, 'Best ', best), lives, h('span', {}, 'Streak ', streak)),
-      canvas, say),
+    h('canvas', { id: 'mGraph', class: 'graph', 'aria-hidden': 'true' }),
     poolBox(),
-    h('p', { class: 'muted small', id: 'mEta' }, 'Warming up…'),
     h('p', { class: 'small hidden', id: 'mSlow' }),
-    h('p', { class: 'muted small', id: 'mAwake' }),
+    powerSwitch(),
     h('button', { class: 'btn', type: 'button', onclick: stopMining }, 'Stop mining'),
-    h('p', { class: 'muted small note' }, 'The game is just for fun: playing it doesn’t change what you earn.'),
+    h('p', { class: 'muted small center note', id: 'mAwake' }),
   ));
+  updateMineCard();
+}
+
+/** The game, on a page of its own: the coin at the top, and a pad under your thumbs that never covers it. */
+function playScreen() {
+  screen = 'play';
+  const canvas = h('canvas', { class: 'coin', 'aria-hidden': 'true' });
+  const lives = h('span', { class: 'lives', role: 'img', 'aria-label': `${LIVES} lives` }, Array.from({ length: LIVES }, () => h('i')));
+  const best = h('b', {}, bestScore().toLocaleString());
+  const streak = h('b', {}, '0');
+  const say = h('p', { class: 'say', role: 'status' }, 'Strike on the glowing arc.');
+  const word = h('b', {}, 'Start');
+  const pad = h('button', { class: 'pad', type: 'button' }, word);
+  show(h('div', { class: 'playing', 'aria-live': 'off' },
+    h('div', { class: 'play-top' }, back(mineScreen, 2), lives, h('span', { class: 'best' }, 'Best ', best)),
+    canvas,
+    h('div', { class: 'play-say', id: 'playSay' }, say, h('span', { class: 'streak' }, 'Streak ', streak)),
+    pad,
+    h('p', { class: 'muted small center' }, 'Mining at ', h('span', { id: 'mRate' }, '…'), '/s. Playing doesn’t affect earnings.'),
+  ));
+  const tell = (el, text) => { if (el.textContent !== text) el.textContent = text; }; // once, or a screen reader repeats it
   game = mountGame(canvas, {
+    pad,
+    onTap(result) {
+      pad.animate?.(result === 'miss' ? [{ transform: 'translateX(-9px)', filter: 'saturate(.2)' }, { transform: 'translateX(7px)' }, { transform: 'translateX(-4px)' }, {}] : [{ transform: 'scale(.975)', filter: 'brightness(1.35)' }, {}], { duration: 240 });
+    },
     onChange(g) {
-      streak.textContent = String(g.streak);
+      tell(streak, String(g.streak));
       [...lives.children].forEach((el, i) => el.classList.toggle('gone', i >= g.lives));
       lives.setAttribute('aria-label', `${g.lives} ${g.lives === 1 ? 'life' : 'lives'}`);
-      const hint = mine.pool ? 'Tap on the arc. Shares you send turn it gold.' : 'Tap as the marker crosses the arc';
-      if (g.phase === 'play' && say.textContent !== hint) say.textContent = hint; // once, or a screen reader repeats it
+      tell(word, g.phase === 'play' ? 'Strike' : 'Play again');
+      if (g.phase === 'play') tell(say, mine.pool ? 'Shares you send turn it gold.' : 'Strike on the glowing arc.');
     },
     onOver(g) {
       const record = g.score > bestScore();
-      if (record) {
-        localStorage.setItem(BEST_KEY, String(g.score));
-        best.textContent = String(g.score);
-      }
-      say.textContent = record ? 'New best!' : `${g.score} points`;
+      if (record) localStorage.setItem(BEST_KEY, String(g.score));
+      tell(best, bestScore().toLocaleString());
+      tell(say, record ? 'New best!' : `${g.score.toLocaleString()} points`);
     },
   });
   updateMineCard();
@@ -755,7 +872,7 @@ function txRow(t, me) {
   const who = t.from === 'coinbase' ? 'Mining reward' : self ? 'To yourself' : otherName ? `@${otherName}` : short(other);
   const amount = incoming ? t.amount : -(t.amount + t.fee);
   return h('div', { class: 'tx' },
-    h('div', { class: 'dot' }, incoming ? '↓' : '↑'),
+    h('div', { class: `dot${incoming ? ' in' : ''}` }, icon(t.from === 'coinbase' ? 'mine' : incoming ? 'down' : 'up')),
     h('div', { class: 'mid' }, h('div', { class: 'who' }, who), h('div', { class: 'memo' }, shownMemo(t.memo) || (t.height === null ? 'Confirming…' : ''))),
     h('div', { class: `val ${incoming ? 'in' : 'out'}` }, `${amount > 0 ? '+' : ''}${fmt(amount)}`, h('small', {}, ago(t.time))),
   );
@@ -788,8 +905,7 @@ function receive() {
   amt.addEventListener('input', later);
   memo.addEventListener('input', later);
   show(
-    back(),
-    h('h1', {}, 'Receive'),
+    head('Receive', home),
     h('div', { class: 'card' },
       img, note,
       h('div', { class: 'addr-box mono' }, s.address),
@@ -817,7 +933,7 @@ function parseRequest(text) {
   return null;
 }
 
-// Scan to pay: a photo of the QR code (works on plain http, where live camera access is blocked).
+// Scan: a photo of the QR code (works on plain http, where live camera access is blocked).
 let scanFor = 'pay'; // what the next photo of a QR code is for: a payment, or (permanent home) a node's code
 function scan(purpose = 'pay') {
   scanFor = purpose;
@@ -829,13 +945,16 @@ $('scanFile').addEventListener('change', async (e) => {
   const file = e.target.files?.[0];
   if (!file) return;
   toast('Reading the code…', 8000);
+  const here = way.page;
   try {
     const text = await readQr(file);
     if (scanFor === 'node') {
       const n = nodeFromText(text);
       if (!n) return toast(text ? "That code isn't a node's link. On the PC, click 👛 Pocket wallet and scan the code it shows." : 'No QR code found. Try again, closer and in focus.', 5000);
       toast('Connecting…', 10000);
-      if (!(await tryNode(n))) return toast(`${hostOf(n)} isn't answering right now. Is the PC running it on?`, 5000);
+      const works = await tryNode(n);
+      if (way.page !== here) return $('toast').classList.add('hidden'); // you went back meanwhile
+      if (!works) return toast(`${hostOf(n)} isn't answering right now. Is the PC running it on?`, 5000);
       $('toast').classList.add('hidden');
       setNode(n);
       return start();
@@ -879,6 +998,7 @@ function send(prefill = {}) {
   const maxBtn = h('button', { class: 'btn', type: 'button', onclick: () => { if (bal !== null && bal > FEE) amt.value = fmt(bal - FEE).replace(/,/g, ''); } }, 'Max');
   const next = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     err.textContent = '';
+    const here = way.page;
     const units = parseAmount(amt.value);
     if (!units) return (err.textContent = 'Enter an amount, like 2.5');
     let dest = to.value.trim(), name = null;
@@ -886,6 +1006,7 @@ function send(prefill = {}) {
     if (/^@?[a-z0-9_]{3,15}$/i.test(dest) && !dest.toLowerCase().startsWith(ADDRESS_PREFIX)) {
       try { const r = await get(`/wallet/api/name?n=${encodeURIComponent(dest.replace(/^@/, '').toLowerCase())}`); name = r.name; dest = r.address; }
       catch (e) { return (err.textContent = e.message); }
+      if (way.page !== here) return; // you went back meanwhile
     } else {
       dest = dest.toLowerCase().replace(/^groat:/, '').split('?')[0];
       if (!isAddress(dest)) return (err.textContent = "That address isn't right: check for a typo (the last characters are a checksum).");
@@ -895,11 +1016,10 @@ function send(prefill = {}) {
     confirmPay({ to: dest, name, amount: units, memo: memo.value.trim().slice(0, info.maxMemo) });
   } }, 'Next');
   show(
-    back(),
-    h('h1', {}, 'Send'),
+    head('Send', home),
     h('div', { class: 'card' },
       h('label', {}, 'To', to),
-      h('label', {}, `Amount (${tk()})`, h('div', { class: 'row2' }, amt, maxBtn)),
+      h('label', { class: 'sum' }, `Amount (${tk()})`, h('div', { class: 'row2' }, amt, maxBtn)),
       h('label', {}, 'Note', memo),
       h('p', { class: 'small muted' }, bal !== null ? `You have ${fmt(bal)} ${tk()}. Network fee ${fmt(FEE)}.` : `Network fee ${fmt(FEE)} ${tk()}.`),
       err, next,
@@ -908,6 +1028,10 @@ function send(prefill = {}) {
   (prefill.to ? amt : to).focus();
 }
 
+const UNSURE = 'The payment may still go through, so check Activity before paying again.';
+/** True if the answer was lost on the way (a dropped connection, or a tunnel's own error page): the node may have the payment. */
+const answerLost = (e) => e instanceof TypeError || /^the node answered 5\d\d$/.test(e.message);
+const PAY_WAIT = 20_000; // how long a payment being sent holds the page
 function confirmPay(p) {
   screen = 'confirm';
   const pin = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12' });
@@ -917,14 +1041,25 @@ function confirmPay(p) {
     pay.disabled = true;
     pay.replaceChildren(h('span', { class: 'spin' }), ' Signing…');
     err.textContent = '';
+    way.busy = 'Sending your payment. One moment…'; // leaving now could end in paying twice
+    const here = way.page;
+    const slow = setTimeout(() => {
+      way.busy = '';
+      err.textContent = `No answer from the node yet. ${UNSURE}`;
+    }, PAY_WAIT);
+    const answered = () => { clearTimeout(slow); if (way.page === here) way.busy = ''; };
     try {
       const txid = await signAndSend(p, pin.value);
+      answered();
       pin.value = '';
+      if (way.page !== here) { toast(`Your payment of ${fmt(p.amount)} ${tk()} was sent`, 5000); return void refresh(); }
       done(p, txid);
     } catch (e) {
+      answered();
+      if (way.page !== here) return toast(answerLost(e) ? `No answer about your payment of ${fmt(p.amount)} ${tk()}. ${UNSURE}` : `Your payment of ${fmt(p.amount)} ${tk()} wasn't sent: ${e.message}`, 8000);
       pay.disabled = false;
       pay.textContent = p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`;
-      err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : `Not sent: ${e.message}`;
+      err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : answerLost(e) ? `The connection dropped. ${UNSURE}` : `Not sent: ${e.message}`;
       if (e.message === 'wrong PIN') { pin.value = ''; pin.focus(); }
     }
   } }, p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`);
@@ -936,8 +1071,7 @@ function confirmPay(p) {
     }).catch(() => {});
   }
   show(
-    p.perk ? back() : back(() => send({ to: p.name ? `@${p.name}` : p.to, amount: fmt(p.amount).replace(/,/g, ''), memo: p.memo })),
-    h('h1', {}, p.perk ? 'Use a perk' : 'Check and pay'),
+    head(p.perk ? 'Use a perk' : 'Check and pay', p.perk ? home : () => send({ to: p.name ? `@${p.name}` : p.to, amount: fmt(p.amount).replace(/,/g, ''), memo: p.memo }), p.perk ? 1 : 2),
     p.perk ? h('div', { class: 'big-total' }, `🎟️ ${p.perk.reward}`) : h('div', { class: 'big-total' }, `${fmt(p.amount)} ${tk()}`),
     p.perk ? h('p', { class: 'muted small center' }, `Uses your full card at ${p.name ? '@' + p.name : 'this shop'}. Show the next screen at the counter; the till shows it too.`) : stampNote,
     h('div', { class: 'card' },
@@ -994,7 +1128,7 @@ function done(p, txid) {
     return;
   }
   show(
-    h('div', { class: 'hero-ico' }, '✅'),
+    h('div', { class: 'hero sent' }, heroCoin(184), h('span', { class: 'tick' }, icon('check'))),
     h('h1', { class: 'center' }, `Sent ${fmt(p.amount)} ${tk()}`),
     h('p', { class: 'center muted' }, `to ${p.name ? '@' + p.name : short(p.to)}. It confirms in about ${info.blockTime} seconds.`),
     h('p', { class: 'center mono small muted' }, `Payment ${txid.slice(0, 16)}…`),
@@ -1008,8 +1142,7 @@ function settings() {
   screen = 'settings';
   const s = loadStore();
   show(
-    back(),
-    h('h1', {}, 'Settings'),
+    head('Settings', home),
     h('div', { class: 'card' },
       h('h2', {}, 'Your address'),
       h('div', { class: 'addr-box mono' }, s.address),
@@ -1018,7 +1151,7 @@ function settings() {
     h('div', { class: 'card stack' },
       h('h2', {}, 'Security'),
       h('button', { class: 'btn', type: 'button', onclick: () => askPin('Show recovery phrase', showWords) }, 'Show my 24 words'),
-      h('button', { class: 'btn', type: 'button', onclick: () => askPin('Change PIN', (entropy) => choosePin(entropy)) }, 'Change PIN'),
+      h('button', { class: 'btn', type: 'button', onclick: () => askPin('Change PIN', (entropy) => choosePin(entropy, settings, 2)) }, 'Change PIN'),
     ),
     h('div', { class: 'card' },
       h('h2', {}, 'Where this wallet lives'),
@@ -1035,7 +1168,7 @@ function settings() {
       h('h2', {}, 'Node'),
       HOSTED ? h('div', { class: 'addr-box mono' }, hostOf(node)) : null,
       h('p', { class: 'muted small' }, `${info.coin} chain ${info.chainId}, block #${(acct?.height ?? info.height).toLocaleString('en-GB')}. ${online ? 'Connected.' : 'Not reachable right now.'}`),
-      HOSTED ? h('button', { class: 'btn', type: 'button', onclick: () => connectScreen() }, 'Change node') : null,
+      HOSTED ? h('button', { class: 'btn', type: 'button', onclick: () => connectScreen('', settings, 2) }, 'Change node') : null,
     ),
     h('button', { class: 'btn danger', type: 'button', onclick: removeWallet }, 'Remove wallet from this phone'),
   );
@@ -1048,8 +1181,10 @@ function askPin(title, then) {
   const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     go.disabled = true;
     go.replaceChildren(h('span', { class: 'spin' }), ' Checking…');
+    const here = way.page;
     try {
       const entropy = await unlock(pin.value);
+      if (way.page !== here) return wipe(entropy); // you went back meanwhile
       then(entropy);
     } catch (e) {
       go.disabled = false;
@@ -1058,7 +1193,7 @@ function askPin(title, then) {
       pin.value = '';
     }
   } }, 'Continue');
-  show(back(settings), h('h1', {}, title), h('label', {}, 'PIN', pin), err, go);
+  show(head(title, settings, 2), h('label', {}, 'PIN', pin), err, go);
   pin.focus();
 }
 
@@ -1067,7 +1202,7 @@ function showWords(entropy) {
   wipe(entropy);
   screen = 'words';
   show(
-    h('h1', {}, 'Your 24 words'),
+    head('Your 24 words', settings, 2),
     h('div', { class: 'warnbox' }, 'Make sure nobody is looking. Anyone who sees these words can take your coins.'),
     h('div', { class: 'words' }, words.map((w) => h('span', {}, w))),
     h('button', { class: 'btn primary', type: 'button', onclick: settings }, 'Hide them'),
@@ -1079,8 +1214,7 @@ function removeWallet() {
   const conf = h('input', { autocomplete: 'off', autocapitalize: 'characters', placeholder: 'REMOVE' });
   const err = h('div', { class: 'err' });
   show(
-    back(settings),
-    h('h1', {}, 'Remove this wallet?'),
+    head('Remove this wallet?', settings, 2),
     h('div', { class: 'warnbox' }, h('b', {}, 'Only your 24 words can bring it back. '), `Any ${tk()} on it stays on the chain, but without the words nobody can ever spend it.`),
     h('label', {}, 'Type REMOVE to confirm', conf),
     err,
@@ -1111,7 +1245,7 @@ async function tryNode(n) {
   } catch { return false; }
 }
 
-function connectScreen(reason = '') {
+function connectScreen(reason = '', from = null, depth = 0) {
   screen = 'connect';
   $('menuBtn').classList.add('hidden');
   const link = h('input', { placeholder: 'https://…', inputmode: 'url', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' });
@@ -1122,14 +1256,17 @@ function connectScreen(reason = '') {
     if (!n) return (err.textContent = "Paste the node's link: it starts with https://");
     go.disabled = true;
     go.replaceChildren(h('span', { class: 'spin' }), ' Connecting…');
-    if (await tryNode(n)) { setNode(n); return start(); }
+    const here = way.page;
+    const works = await tryNode(n);
+    if (way.page !== here) return; // you went back meanwhile
+    if (works) { setNode(n); return start(); }
     go.disabled = false;
     go.textContent = 'Connect';
     err.textContent = `That isn't a working ${HOME_CHAIN.split('-')[0]} node right now. Check the link, and that the PC running it is on.`;
   } }, 'Connect');
   go.className = 'btn';
   show(
-    h('h1', {}, 'Connect to a node'),
+    head('Connect to a node', from, depth),
     reason ? h('div', { class: 'warnbox' }, reason) : null,
     h('p', { class: 'muted' }, "This page is your wallet's permanent home. Your keys are saved here on this phone and stay put, whatever happens to the node."),
     h('p', { class: 'muted' }, 'On the PC running Groat, click 👛 Pocket wallet, then take a picture of its code here:'),
@@ -1138,7 +1275,7 @@ function connectScreen(reason = '') {
     h('label', {}, 'Node link', link),
     err,
     go,
-    node && loadStore() && info ? h('button', { class: 'btn', type: 'button', onclick: home }, `Back to ${hostOf(node)}`) : null,
+    !from && node && loadStore() && info ? h('button', { class: 'btn', type: 'button', onclick: home }, `Back to ${hostOf(node)}`) : null,
   );
 }
 
@@ -1146,7 +1283,7 @@ function confirmNode(n) {
   screen = 'confirmnode';
   $('menuBtn').classList.add('hidden');
   show(
-    h('h1', {}, 'Switch node?'),
+    head('Switch node?'),
     h('p', {}, 'This link connects your wallet to another node:'),
     h('div', { class: 'addr-box mono' }, hostOf(n)),
     h('p', { class: 'muted small' }, `Now: ${hostOf(node)}. Your keys stay on this phone either way: a node only shows balances and passes on payments you sign. Only switch to a node you trust.`),
@@ -1158,7 +1295,7 @@ function confirmNode(n) {
 async function start() {
   if (HOSTED) {
     const linked = nodeFromText(location.hash.slice(1));
-    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+    if (location.hash) history.replaceState(history.state, '', location.pathname + location.search);
     if (linked && linked !== node) {
       if (!node || !loadStore()) setNode(linked);
       else return confirmNode(linked);

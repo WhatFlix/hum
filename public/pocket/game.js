@@ -62,16 +62,70 @@ export function createGame(rand = Math.random) {
 const TAU = Math.PI * 2;
 const C = { track: 'rgba(255,255,255,.07)', ember: '#ff7a45', gold: '#ffd166', ink: '#eeedf3', dark: '#1b1f2a', worn: '#3f4656', bad: '#fb7185' };
 
+const LEGEND = '+ GROAT + PROOF OF WORK ';
 /**
- * Puts the game in `canvas`. `onChange(game)` runs when the score, streak or lives change, `onOver(game)` when a
+ * Draws the silver groat, 62 units in radius around 0,0: a beaded rim, lettering, a long cross with flared ends and
+ * three pellets in each quarter, as on the medieval coin. `design` is how strongly it's struck, 0 to 1.
+ */
+export function drawCoin(ctx, design = 1) {
+  const disc = (x, y, r, color) => { ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fillStyle = color; ctx.fill(); };
+  const metal = ctx.createLinearGradient(-44, -44, 44, 44);
+  for (const [at, c] of [[0, '#f3f5f9'], [0.42, '#b4bbc8'], [0.66, '#d3d8e1'], [1, '#7a8191']]) metal.addColorStop(at, c);
+  disc(0, 0, 62, metal);
+  if (ctx.createConicGradient) { // the way light fans out across worn silver
+    const light = ctx.createConicGradient(0.6, 0, 0);
+    for (let i = 0; i <= 8; i++) light.addColorStop(i / 8, i % 2 ? 'rgba(70,78,96,.26)' : 'rgba(255,255,255,.34)');
+    disc(0, 0, 62, light);
+  }
+  const line = (r, color, width) => { ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.strokeStyle = color; ctx.lineWidth = width; ctx.stroke(); };
+  line(61.2, 'rgba(255,255,255,.7)', 1);
+  line(59.6, 'rgba(40,46,60,.28)', 0.8);
+  for (let i = 0; i < 60; i++) disc(Math.cos((i / 60) * TAU) * 56.6, Math.sin((i / 60) * TAU) * 56.6, 1.15, 'rgba(44,50,64,.5)');
+  ctx.save();
+  ctx.globalAlpha = design;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.font = '700 9.5px Georgia, "Noto Serif", serif';
+  for (const [color, shift] of [['rgba(255,255,255,.75)', 0.7], ['#3f4656', 0]]) { // a light edge makes it look raised
+    ctx.save();
+    ctx.translate(shift, shift);
+    ctx.fillStyle = color;
+    for (const letter of LEGEND) { ctx.fillText(letter, 0, -48); ctx.rotate(TAU / LEGEND.length); }
+    line(40.5, color, 0.8);
+    for (let q = 0; q < 4; q++) {
+      ctx.beginPath();
+      ctx.moveTo(-2.6, 2.6);
+      for (const [x, y] of [[-2.6, -25], [-7.5, -37.5], [7.5, -37.5], [2.6, -25], [2.6, 2.6]]) ctx.lineTo(x, y);
+      ctx.fill();
+      for (const [x, y] of [[11, -11], [20.5, -11.5], [11.5, -20.5]]) disc(x, y, 3.5, color);
+      ctx.rotate(TAU / 4);
+    }
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
+/** Sizes `canvas` to `px` and draws the coin across it. */
+export function paintCoin(canvas, px) {
+  const dpr = Math.min(3, devicePixelRatio || 1);
+  canvas.width = canvas.height = Math.round(px * dpr);
+  const ctx = canvas.getContext('2d');
+  ctx.setTransform(canvas.width / 2 / 63, 0, 0, canvas.width / 2 / 63, canvas.width / 2, canvas.width / 2);
+  drawCoin(ctx);
+  return canvas;
+}
+
+/**
+ * Puts the game in `canvas`. You play on `pad`, a button well clear of the coin so your thumbs never cover it (the
+ * coin works too). `onTap(result)` runs after each strike, `onChange(game)` runs when the score, streak or lives change, `onOver(game)` when a
  * round ends. Returns { share(), stop() }. It draws at full speed only during a round, to leave the phone's
  * processor to the miner.
  */
-export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {}) {
+export function mountGame(canvas, { pad = null, onTap = () => {}, onChange = () => {}, onOver = () => {} } = {}) {
   const g = createGame();
   const ctx = canvas.getContext('2d');
   const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  let size = 0, frame = 0, last = 0, drawn = 0, flash = 0, flashColor = C.ember, ring = 0, overAt = -500, sparks = [];
+  let size = 0, frame = 0, last = 0, drawn = 0, flash = 0, flashColor = C.ember, ring = 0, overAt = -500, sparks = [], plates = {};
   const at = (turns, r) => [Math.cos(turns * TAU - TAU / 4) * r, Math.sin(turns * TAU - TAU / 4) * r];
 
   function fit() {
@@ -79,6 +133,7 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
     size = canvas.clientWidth;
     canvas.width = canvas.height = Math.round(size * dpr);
     ctx.setTransform(canvas.width / 2 / 100, 0, 0, canvas.width / 2 / 100, canvas.width / 2, canvas.width / 2); // draw in -100..100
+    plates = {};
     draw(performance.now()); // a new size clears the canvas
   }
   function arc(r, from, to, color, width) {
@@ -94,38 +149,19 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
     ctx.fillStyle = color;
     ctx.fill();
   }
-  // The coin: silver, with a beaded rim, a long cross with flared ends and three pellets in each quarter, as on a
-  // medieval groat. The design fades back during a round, so the score reads clearly.
+  // The coin takes many strokes, so it's drawn once for each look and copied from then on.
   function coin() {
-    const r = 62;
-    const metal = ctx.createLinearGradient(-r, -r, r, r);
-    metal.addColorStop(0, '#eef1f6');
-    metal.addColorStop(0.45, '#aeb5c2');
-    metal.addColorStop(0.7, '#c9ced8');
-    metal.addColorStop(1, '#7d8492');
-    dot(0, 0, r, metal);
-    arc(r - 1, 0, 1, 'rgba(255,255,255,.55)', 1);
-    for (let i = 0; i < 52; i++) dot(...at(i / 52, r - 5), 1.3, 'rgba(48,54,68,.55)');
-    ctx.globalAlpha = g.phase === 'ready' ? 0.9 : 0.13;
-    for (const [color, shift] of [['rgba(255,255,255,.7)', 0.9], ['#4a5161', 0]]) { // a light edge makes it look raised
-      ctx.save();
-      ctx.translate(shift, shift);
-      ctx.fillStyle = color;
-      for (let q = 0; q < 4; q++) {
-        ctx.beginPath();
-        ctx.moveTo(-3, 3);
-        ctx.lineTo(-3, -34);
-        ctx.lineTo(-9, -51);
-        ctx.lineTo(9, -51);
-        ctx.lineTo(3, -34);
-        ctx.lineTo(3, 3);
-        ctx.fill();
-        for (const [x, y] of [[14, -14], [26, -15], [15, -26]]) dot(x, y, 4.2, color);
-        ctx.rotate(TAU / 4);
-      }
-      ctx.restore();
+    const design = g.phase === 'ready' ? 1 : 0.14;
+    const page = canvas.ownerDocument;
+    if (!page) return drawCoin(ctx, design);
+    if (!plates[design]) {
+      const c = plates[design] = page.createElement('canvas');
+      c.width = c.height = Math.max(1, Math.round(canvas.width * 0.64));
+      const p = c.getContext('2d');
+      p.setTransform(c.width / 128, 0, 0, c.width / 128, c.width / 2, c.width / 2);
+      drawCoin(p, design);
     }
-    ctx.globalAlpha = 1;
+    ctx.drawImage(plates[design], -64, -64, 128, 128);
   }
   function text(s, y, px, color, weight = 700) {
     ctx.font = `${weight} ${px}px Inter, "Segoe UI", system-ui, sans-serif`;
@@ -147,7 +183,9 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
     if (g.phase !== 'over') {
       ctx.lineCap = 'round';
       const cap = 6 / (82 * TAU); // the rounded ends are inside the arc's real width
-      arc(82, g.at - g.half + cap, g.at + g.half - cap, g.gold ? C.gold : C.ember, 12);
+      const hot = g.phase === 'play' && Math.abs(wrap(g.at - g.pos)) <= g.half; // the moment to strike
+      if (hot) arc(82, g.at - g.half + cap, g.at + g.half - cap, g.gold ? 'rgba(255,209,102,.3)' : 'rgba(255,122,69,.35)', 20);
+      arc(82, g.at - g.half + cap, g.at + g.half - cap, hot ? (g.gold ? '#fff0c2' : '#ffb38a') : g.gold ? C.gold : C.ember, 12);
       const [x1, y1] = at(g.pos, 72), [x2, y2] = at(g.pos, 92);
       ctx.beginPath();
       ctx.moveTo(x1, y1);
@@ -161,7 +199,7 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
       if (g.multiplier() > 1) text(`×${g.multiplier()}`, 24, 15, C.worn);
     } else if (g.phase === 'over') {
       text(String(g.score), -8, 40, C.dark, 800);
-      text('Tap to go again', 21, 10, C.worn, 600);
+      text('points', 21, 11, C.worn, 600);
     }
     if (flash > 0) {
       ctx.globalAlpha = flash * 0.5;
@@ -238,10 +276,14 @@ export function mountGame(canvas, { onChange = () => {}, onOver = () => {} } = {
     if (result !== 'miss') burst(gold ? C.gold : C.ember, result === 'perfect' || gold ? 14 : 6);
     navigator.vibrate?.(result === 'miss' ? 60 : 12);
     after(result);
+    onTap(result);
   }
-  canvas.addEventListener('pointerdown', down);
-  canvas.addEventListener('click', click);
-  canvas.addEventListener('keydown', key);
+  for (const el of pad ? [canvas, pad] : [canvas]) {
+    el.addEventListener('pointerdown', down);
+    el.addEventListener('click', click);
+    el.addEventListener('keydown', key);
+    el.addEventListener('keyup', (e) => { if (e.key === ' ') e.preventDefault(); }); // or a button counts it as a click too
+  }
   const watch = new ResizeObserver(fit);
   fit();
   watch.observe(canvas);

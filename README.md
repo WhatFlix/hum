@@ -181,10 +181,10 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
 2. **Add it to the Home Screen first** and open it from the icon. (On an iPhone the icon keeps its own storage,
    separate from Safari, so a wallet made in Safari won't show up in the icon.)
 3. Create a wallet, write down its **24 words**, check three of them, and choose a 6-12 digit PIN.
-4. Tap **Start mining** if you want the phone to help secure the network.
+4. Tap **Mine**, then **Start mining**, if you want the phone to help secure the network.
 
 - **Pay and get paid:** Receive shows a QR code (optionally asking for an amount and a note);
-  **Scan to pay** reads a photo of someone's code and fills in the payment. You confirm with your PIN.
+  **Scan** reads a photo of someone's code and fills in the payment. You confirm with your PIN.
 - **Away from home:** with a tunnel (below), the code opens the wallet's **permanent home** over https,
   connected to your node, and works anywhere. Without one the code is for your home Wi-Fi only: a wallet page
   sent across the internet over plain http could be changed on the way, so Groat doesn't offer one. Your node
@@ -196,18 +196,18 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
   clearing a site you haven't opened for a week loses it from the phone: your 24 words bring it back.
   The PIN slows down anyone who copies the phone's storage, but a 6-digit PIN can't stop a determined one:
   the phone's own screen lock is the real guard, and a 10-12 digit PIN is better for more than pocket money.
-- **Mining on the phone:** the ⛏ card runs the same Argon2d proof of work as every Groat miner, in the
+- **Mining on the phone:** the **Mine** page runs the same Argon2d proof of work as every Groat miner, in the
   phone's browser (Web Workers, hash-wasm's WebAssembly engine kept alive per thread). *Gentle* uses one thread;
   *Full* finds the best number itself (it adds threads while the speed keeps rising, then remembers the count),
   since Safari on iPhone reports fewer cores than the phone has. Blocks it finds pay straight to the pocket wallet's address. The node hands out the work
   (`/wallet/api/work`) and checks each found block (`POST /wallet/api/found`, rate-limited) like any other.
   While it mines, the page keeps the screen on where the browser allows it (it needs https, so the permanent home or a
   tunnel, a phone that isn't saving battery, and iOS 18.4 or later on an iPhone). Phones still pause web pages when you lock the screen or switch apps,
-  so keep it open on a charger. To pass the time, the mining screen has *Strike*, a one-tap coin-striking game: it's
-  just for fun and doesn't change what the phone earns. A phone does a
+  so keep it open on a charger. To pass the time, the Mine page has *Strike*, a one-tap coin-striking game with the coin at the top and
+  a pad to tap below it: it's just for fun and doesn't change what the phone earns. A phone does a
   few hundred guesses a second; a PC with a graphics card does tens of thousands, so a phone's share is small,
   but every independent miner makes the chain harder to take over.
-  If the browser won't run the fast WebAssembly engine, the card says so (🐢 slow mode) and mining carries on
+  If the browser won't run the fast WebAssembly engine, the page says so (🐢 slow mode) and mining carries on
   in plain JavaScript. Some phones (iPhones in Lockdown Mode, for example) run WebAssembly without its speed-up compiler and mine
   far slower: that's the phone protecting itself, not a fault.
 - **Pocket money only.** On home Wi-Fi without a tunnel the page reaches your node over plain http, so someone
@@ -278,7 +278,7 @@ and phones mining through your node earn a fair part of every block the pool min
 - Your own part stays at your mining address. The pool's records are in `Groat Data/pool.json`, saved safely
   against power cuts.
 
-It's off until you switch it on, because it pays phones from your wallet. Phones see the pool on their mining card:
+It's off until you switch it on, because it pays phones from your wallet. Phones see the pool on their Mine page:
 their part of the work, what's waiting, and what's been paid.
 
 ## Shop: take payments and run perks
@@ -308,7 +308,7 @@ The **Shop** tab turns the dashboard into a till for your main address (a PC, or
 Printable pages your node makes, with your own QR codes in them. Print them, or "Save as PDF" to send.
 
 - **Counter sign & staff sheet** (Shop tab → 🖨️): page 1 is the sign for the counter: *We take Groat*, the shop's
-  name, a permanent QR code to pay the shop (customers use *Scan to pay*, then type the amount), the running perks,
+  name, a permanent QR code to pay the shop (customers use *Scan*, then type the amount), the running perks,
   and how a new customer gets the wallet. Page 2 is a cheat sheet for staff: taking a payment (hand over only when
   the till is green), perks (*Give …* vs *Not valid*), and new customers. It fits one A4 page with up to 5 perks.
 - **👋 New customer** (Shop tab): shows the pocket wallet's code big on screen, for a customer's phone camera. It

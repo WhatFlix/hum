@@ -78,7 +78,7 @@ export function counterSign(d: CounterData): string {
   <h1>We take <span class="accent">${COIN_NAME}</span></h1>
   <p class="sub">${esc(d.title)}${d.name ? ` · <b>@${esc(d.name)}</b>` : ''}</p>
   <div class="qrbox">${d.payQr}</div>
-  <p class="center big"><b>Open your ${COIN_NAME} pocket wallet → Scan to pay</b><br>then enter the amount. Check it says ${d.name ? `<b>@${esc(d.name)}</b>` : `an address ending <b>${tail}</b>`}.</p>
+  <p class="center big"><b>Open your ${COIN_NAME} pocket wallet → Scan</b><br>then enter the amount. Check it says ${d.name ? `<b>@${esc(d.name)}</b>` : `an address ending <b>${tail}</b>`}.</p>
   ${perks ? `<h2>Perks</h2><div class="perks">${perks}</div><p style="font-size:14px;color:#4b4858;margin:4px 0">Your stamps appear in your pocket wallet. With a full card, tap <b>Use</b> and show us the screen.</p>` : ''}
   <h2>New to ${COIN_NAME}?</h2>
   <p class="big">Ask at the counter: we'll show you a code to get the free pocket wallet on your phone. It takes 2 minutes. Keep the 24 words it gives you safe: they are your wallet.</p>
@@ -92,7 +92,7 @@ export function counterSign(d: CounterData): string {
   <ol class="steps">
     <li>On the shop computer, open ${COIN_NAME} → <b>Shop</b> tab.</li>
     <li>Type the amount and what it's for, then <b>Show QR code</b>. Turn the screen to the customer.</li>
-    <li>They tap <b>Scan to pay</b> in their pocket wallet and photograph the code.</li>
+    <li>They tap <b>Scan</b> in their pocket wallet and photograph the code.</li>
     <li>Wait for the screen to turn <b>green: ✓ Paid</b> (about 5 seconds). <b>Only hand things over when it's green.</b></li>
   </ol>
   <p>Paying from the printed sign instead? They type the amount themselves. Make the same request on the till first: a payment of exactly that amount turns it green.</p>
