@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { after, describe, test } from 'node:test';
 import { meetsTarget, powHashBytes, serializeHeader, type Block } from '../src/block.ts';
-import { Chain, MAX_BITS } from '../src/chain.ts';
+import { Chain, FUTURE_BLOCK, MAX_BITS } from '../src/chain.ts';
 import { CHAIN_ID } from '../src/config.ts';
 import { P2P } from '../src/p2p.ts';
 import { add, cleanupAll, grow, makeBlock, tempChain, tempDir, who } from './helpers.ts';
@@ -202,5 +202,107 @@ describe('syncing from a peer', () => {
     const { address } = await serve(b);
     const r = await fetch(`http://${address}/p2p/headers?from=2&limit=2`, { headers: { 'x-groat-chain': 'groat-1' } });
     assert.deepEqual(await r.json(), [b.blocks[2].header, b.blocks[3].header]);
+  });
+});
+
+describe('an honest peer is never blamed', () => {
+  /** `n` near-empty blocks dated in the past, for a peer far ahead of us. */
+  function ahead(n: number) {
+    const b = tempChain();
+    grow(b, who().addr, n);
+    return b;
+  }
+
+  test('a peer that says "slow down" is waited for, and the whole chain arrives', { timeout: 60_000 }, async () => {
+    const b = tempChain();
+    for (const blk of [...SHARED, ...BRANCH]) assert.equal(add(b, blk), null);
+    const a = tempChain();
+    for (const blk of SHARED) assert.equal(add(a, blk), null);
+    let refused = 0;
+    const { address } = await serve(b, (_req, res, url) => {
+      if (url.pathname !== '/p2p/blocks' || refused >= 2) return false;
+      refused++;
+      res.writeHead(429, { 'content-type': 'application/json' });
+      res.end('{"error":"slow down"}');
+      return true;
+    });
+    const { node, peer, log } = client(a, address);
+    await node.syncFrom(peer);
+    assert.equal(refused, 2);
+    assert.equal(a.tip.hash, b.tip.hash, log.join('\n'));
+    assert.equal(peer.failures, 0);
+  });
+
+  test('a new node can ask for 5,000 blocks in one go without being refused', async () => {
+    const { address } = await serve(ahead(5));
+    let got = 0;
+    for (let i = 0; i < 10; i++) got += (await fetch(`http://${address}/p2p/blocks?from=1&limit=500`)).status === 200 ? 1 : 0;
+    assert.equal((await fetch(`http://${address}/p2p/locate`, { method: 'POST', body: '{"locator":[]}' })).status, 200);
+    assert.equal(got, 10);
+  });
+
+  test('what was downloaded before the line dropped is kept', async () => {
+    const b = tempChain();
+    for (const blk of [...SHARED, ...BRANCH]) assert.equal(add(b, blk), null);
+    const a = tempChain();
+    for (const blk of SHARED) assert.equal(add(a, blk), null);
+    const { address } = await serve(b, (req, res, url) => {
+      if (url.pathname !== '/p2p/blocks') return false;
+      const from = Number(url.searchParams.get('from'));
+      if (from > 3) { req.socket.destroy(); return true; }
+      json(res, [b.blocks[3]]);
+      return true;
+    });
+    const { node, peer, log } = client(a, address);
+    await node.syncFrom(peer);
+    assert.equal(a.height, 3, log.join('\n'));
+  });
+
+  test('finding our own block while syncing is not the peer\'s fault', async () => {
+    for (const during of ['/p2p/locate', '/p2p/blocks']) {
+      const a = tempChain(), b = tempChain();
+      for (const blk of [...SHARED, BRANCH[0]]) assert.equal(add(b, blk), null);
+      for (const blk of SHARED) assert.equal(add(a, blk), null);
+      let mined = false;
+      const { address } = await serve(b, (_req, _res, url) => {
+        if (url.pathname === during && !mined) { mined = true; grow(a, who().addr, 1); }
+        return false;
+      });
+      const { node, peer, log } = client(a, address);
+      await node.syncFrom(peer);
+      assert.ok(mined);
+      assert.deepEqual(log.filter((m) => /claimed|stalled/.test(m)), [], during);
+    }
+  });
+
+  test('a peer that switches branch between two answers is asked again, not banned', async () => {
+    const { a, b } = twins(0);
+    const { address } = await serve(b, (_req, res, url) => {
+      if (url.pathname !== '/p2p/blocks') return false;
+      const other = structuredClone(b.blocks[4]); // doesn't follow on from where we asked
+      json(res, [other]);
+      return true;
+    });
+    const { node, peer } = client(a, address);
+    const points: number[] = [];
+    (node.bans as any).punish = (_ip: string, n: number) => { points.push(n); return false; };
+    await node.syncFrom(peer);
+    assert.ok(points.every((n) => n <= 2), points.join());
+    assert.equal(a.height, 2);
+  });
+
+  test('a block dated just past our clock costs whoever relays it nothing', async () => {
+    const c = tempChain();
+    const node = new P2P(c, { host: '127.0.0.1', port: 0, dataDir: tempDir(), seeds: [] });
+    const blamed: string[] = [];
+    (node.bans as any).punish = (_ip: string, _n: number, why: string) => { blamed.push(why); return false; };
+    (c as any).addBlock = () => FUTURE_BLOCK;
+    const srv = createServer((req, res) => void (node as any).handle(req, res));
+    servers.push(srv);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const block = makeBlock(tempChain(), who().addr);
+    const r = await fetch(`http://127.0.0.1:${(srv.address() as AddressInfo).port}/p2p/block`, { method: 'POST', body: JSON.stringify({ block }) });
+    assert.equal(r.status, 400);
+    assert.deepEqual(blamed, []);
   });
 });

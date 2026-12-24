@@ -30,7 +30,7 @@ import { readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { CHAIN_ID, MAX_FUTURE_DRIFT, MAX_PEERS, MAX_TARGET, MAX_TXS_PER_BLOCK } from './config.ts';
-import { Chain, retargetBits, SAVE_FAILED } from './chain.ts';
+import { Chain, FUTURE_BLOCK, retargetBits, SAVE_FAILED } from './chain.ts';
 import { bitsToTarget, meetsTarget, powHashAsync, workForBits, type Block, type BlockHeader } from './block.ts';
 import { normalizeTx, txId, type Tx } from './tx.ts';
 import { BanList, callerIp, cleanIp, dialable, isLoopback, isPrivateIp, isPublicIp, RateLimiter, senderKey, splitHostPort, subnetKey } from './netguard.ts';
@@ -70,6 +70,12 @@ const PER_SUBNET = 2;
 const SYNC_DEADLINE = 5 * 60_000; // a sync round that takes longer than this is abandoned
 /** checkBatch's answer for a block dated ahead of our clock: not proof of a bad peer, just try again later. */
 const LATER = 'dated ahead of our clock';
+/** checkBatch's answer for a reply that doesn't start where the last one ended: the peer switched branch meanwhile. */
+const MOVED = 'does not follow on from the last batch';
+/** Shortest time between two requests for blocks: 1.3.0 and older answer about 1.5 a second for long, then refuse. */
+const BLOCKS_PACE = 700;
+/** A peer that says "slow down" is asked again after a second or so, up to this many times in a row. */
+const BUSY_RETRIES = 10;
 const PER_IP_CONNECTIONS = 8;
 /** A block that doesn't build on our tip must be at most this many times easier than our tip to make us look at its branch. */
 const STRAY_BLOCK_EASE = 64n;
@@ -79,12 +85,15 @@ const BODY_LIMIT: Record<string, number> = { '/p2p/block': 1_000_000, '/p2p/tx':
 const REPLY_LIMIT = { blocks: 8_000_000, other: 1_000_000 };
 /** Rate-limit cost of each route (bucket: 30/s, burst 120). Sending blocks is the expensive one. */
 const COST: Record<string, number> = {
-  '/p2p/blocks': 20, '/p2p/headers': 5, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30,
+  // 8, plus up to 12 more for a big reply (see BIG_REPLY): 5,000 near-empty blocks in one go must fit in the burst
+  '/p2p/blocks': 8, '/p2p/headers': 5, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30,
   // phone mining: a found block costs the node a proof-of-work check; work is fetched every few seconds
   '/wallet/api/found': 10, '/wallet/api/work': 2,
   // reads up to 50 payments, which may have to come back from the disk
   '/wallet/api/account': 3,
 };
+
+const BIG_REPLY = 12 / 4_000_000; // extra cost per byte of blocks sent
 
 export function normalizePeer(address: unknown): string | null {
   const a = String(address ?? '').trim().replace(/^https?:\/\//, '').replace(/\/+$/, '');
@@ -306,8 +315,20 @@ export class P2P {
       this.removePeer(address);
       throw new Error('connected to self');
     }
-    if (!res.ok) throw new Error(json?.error ?? `HTTP ${res.status}`);
+    if (!res.ok) throw Object.assign(new Error(json?.error ?? `HTTP ${res.status}`), { status: res.status });
     return json;
+  }
+
+  /** request(), for a long download: a peer that asks us to slow down is waited for, not blamed. */
+  private async patiently(address: string, path: string, deadline: number): Promise<any> {
+    for (let tries = 0; ; tries++) {
+      try {
+        return await this.request(address, path);
+      } catch (e: any) {
+        if (e?.status !== 429 || tries >= BUSY_RETRIES || Date.now() > deadline) throw e;
+        await new Promise((r) => setTimeout(r, 1_500));
+      }
+    }
   }
 
   private usable(p: PeerState) {
@@ -433,7 +454,7 @@ export class P2P {
    * Fetches the headers of a peer's branch after block `fork` and adds up their work, checking each one's link and
    * exact difficulty. 'heavier' as soon as it outweighs our chain; 'unknown' if the peer is too old to send headers.
    */
-  private async weighBranch(p: PeerState, fork: number, peerHeight: number): Promise<'heavier' | 'lighter' | 'later' | 'unknown' | { invalid: string }> {
+  private async weighBranch(p: PeerState, fork: number, peerHeight: number): Promise<'heavier' | 'later' | 'moved' | 'unknown' | { invalid: string } | { work: bigint }> {
     const headers: BlockHeader[] = [];
     const headerAt = (h: number) => (h <= fork ? this.chain.blocks[h].header : headers[h - fork - 1]);
     let prevHash = this.chain.blocks[fork].hash;
@@ -444,17 +465,18 @@ export class P2P {
       const from = fork + 1 + headers.length;
       let raw: any;
       try {
-        raw = await this.request(p.address, `/p2p/headers?from=${from}&limit=${HEADER_BATCH}`);
+        raw = await this.patiently(p.address, `/p2p/headers?from=${from}&limit=${HEADER_BATCH}`, deadline);
       } catch (e: any) {
         if (headers.length === 0 && e?.message === 'not found') return 'unknown';
         throw e;
       }
       if (!Array.isArray(raw) || raw.length === 0) break;
       const limit = Math.floor(Date.now() / 1000) + MAX_FUTURE_DRIFT;
-      for (const r of raw.slice(0, HEADER_BATCH)) {
+      for (const [i, r] of raw.slice(0, HEADER_BATCH).entries()) {
         const hash = Chain.hashOf({ header: r });
         const height = fork + 1 + headers.length;
         if (!hash) return { invalid: 'sent a malformed header' };
+        if (r.prevHash !== prevHash && i === 0) return 'moved'; // it switched branch since we asked where we split
         if (r.prevHash !== prevHash) return { invalid: 'sent headers that do not link up' };
         const { version, merkleRoot, time, bits, nonce } = r;
         const header: BlockHeader = { version, prevHash, merkleRoot, time, bits, nonce };
@@ -466,7 +488,7 @@ export class P2P {
         prevHash = hash;
       }
     }
-    return 'lighter';
+    return { work };
   }
 
   /**
@@ -478,7 +500,12 @@ export class P2P {
     this.syncing = true;
     try {
       const st = await this.request(p.address, '/p2p/status');
-      if (BigInt(st.work) <= this.chain.totalWork) return;
+      const claimed = BigInt(st.work);
+      const startWork = this.chain.totalWork;
+      if (claimed <= startWork) return;
+      // Our own chain may grow while we ask (we mined a block, or got one from someone else). Then a branch that no longer
+      // beats ours is nobody's fault: a peer is only blamed for delivering less than it said it had.
+      const fair = (work: bigint) => work >= claimed || this.chain.totalWork !== startWork;
       const { height: fork } = await this.request(p.address, '/p2p/locate', { locator: this.chain.locator() });
       if (!Number.isSafeInteger(fork) || fork < 0 || fork > this.chain.height) throw new Error('bad locate reply');
       // Don't download a branch we could never switch to.
@@ -498,10 +525,12 @@ export class P2P {
       // its blocks or spend a moment checking their proof of work.
       if (fork < this.chain.height) {
         const weighed = await this.weighBranch(p, fork, st.height);
-        if (weighed === 'lighter') {
+        if (typeof weighed === 'object' && 'work' in weighed) {
+          if (fair(weighed.work)) return;
           this.punishPeer(p, 20, 'claimed more work than its branch has');
           return;
         }
+        if (weighed === 'moved') return this.movedOn(p);
         if (weighed === 'later') {
           this.markFailure(p); // dated ahead of our clock: try again shortly, no blame
           return;
@@ -521,18 +550,29 @@ export class P2P {
       let branchWork = this.chain.work[fork];
       let bytes = 0;
       let from = fork + 1;
+      let lastAsked = 0;
       const heavier = () => branchWork > this.chain.totalWork;
       // Catching up: stop at MAX_SYNC_BLOCKS and carry on next round. A competing branch must be compared
       // whole, so keep going until it outweighs ours, within hard limits on blocks and memory.
       while (from <= st.height && (blocks.length < MAX_SYNC_BLOCKS || !heavier()) && blocks.length < MAX_BRANCH_BLOCKS && bytes < MAX_SYNC_BYTES) {
         if (Date.now() > deadline) {
           // A peer dripping a block at a time would otherwise hold up syncing from everyone else.
-          // (A very long competing branch can honestly take longer: give up on it without blame.)
+          // (A very long competing branch can honestly take longer: give up on it without blame. A slow line that
+          // did bring plenty keeps what it brought.)
+          if (heavier() && blocks.length >= SYNC_BATCH) break;
           if (blocks.length < MAX_SYNC_BLOCKS) this.punishPeer(p, 20, 'sent its chain too slowly');
           else this.markFailure(p);
           return;
         }
-        const raw = await this.request(p.address, `/p2p/blocks?from=${from}&limit=${SYNC_BATCH}`);
+        await new Promise((r) => setTimeout(r, Math.max(0, lastAsked + BLOCKS_PACE - Date.now())));
+        lastAsked = Date.now();
+        let raw: any;
+        try {
+          raw = await this.patiently(p.address, `/p2p/blocks?from=${from}&limit=${SYNC_BATCH}`, deadline);
+        } catch (e) {
+          if (blocks.length && heavier()) break; // the line dropped: keep what has been downloaded and checked
+          throw e;
+        }
         if (!Array.isArray(raw) || raw.length === 0) break;
         const firstHeight = fork + 1 + blocks.length;
         const checked = await checkBatch(raw.slice(0, SYNC_BATCH), prevHash, (headers) => {
@@ -548,6 +588,10 @@ export class P2P {
           if (checked.problem === LATER) {
             later = true;
             break;
+          }
+          if (checked.problem === MOVED) {
+            if (blocks.length && heavier()) break;
+            return this.movedOn(p);
           }
           this.punishPeer(p, 100, `sent an invalid block while syncing (${checked.problem})`);
           return;
@@ -571,10 +615,11 @@ export class P2P {
       }
       const before = this.chain.height;
       if (!heavier()) {
+        if (fair(branchWork)) return;
         if (from > st.height) this.punishPeer(p, 20, 'claimed more work than it delivered');
         else {
           this.log(`${p.address} has a competing branch too long to compare in one go (${blocks.length} blocks); not switching`);
-          this.punishPeer(p, 20, 'sent a long branch that never outweighed ours');
+          if (blocks.length < MAX_BRANCH_BLOCKS && bytes < MAX_SYNC_BYTES) this.punishPeer(p, 20, 'sent a long branch that never outweighed ours'); // otherwise our own limits stopped it
           this.markFailure(p);
         }
         return;
@@ -583,7 +628,7 @@ export class P2P {
       if (r.error) {
         if (r.invalid) this.punishPeer(p, 100, r.error);
         else if (r.later) this.markFailure(p); // dated ahead of our clock: try again shortly, no blame
-        else if (/more work/.test(r.error)) this.punishPeer(p, 20, 'claimed more work than it delivered');
+        else if (/more work/.test(r.error) && !fair(branchWork)) this.punishPeer(p, 20, 'claimed more work than it delivered');
         return;
       }
       this.markAlive(p, st);
@@ -600,6 +645,12 @@ export class P2P {
     } finally {
       this.syncing = false;
     }
+  }
+
+  /** The peer switched to another branch while we were downloading: ask again shortly. A little blame, so nobody can keep doing it. */
+  private movedOn(p: PeerState) {
+    this.punishPeer(p, 2, 'switched to another branch while we synced from it');
+    this.markFailure(p);
   }
 
   // ---- incoming -----------------------------------------------------------------
@@ -684,10 +735,13 @@ export class P2P {
         // Cap each reply at ~4 MB: full post-quantum blocks are up to ~0.5 MB each.
         const out: Block[] = [];
         let bytes = 0;
+        let payments = 0;
         for (let h = from; h < chain.blocks.length && out.length < limit && bytes < 4_000_000; h++) {
           out.push(chain.blocks[h]);
           bytes += 300 + chain.txCountAt(h) * 7_200;
+          payments += chain.txCountAt(h) - 1; // the reward isn't signed, so it's small
         }
+        this.limiter.charge(ip, payments * 7_200 * BIG_REPLY); // paid after the fact: only the size tells the cost
         return reply(res, 200, out);
       }
       case 'GET /p2p/headers': {
@@ -714,8 +768,9 @@ export class P2P {
           if (!err) this.remember(hash);
           if (err === SAVE_FAILED) return reply(res, 503, { error: err }); // our disk, not the sender's fault
           if (err) {
-            // A block built on our tip with a clock a bit ahead is an honest mistake; anything else is not.
-            this.bans.punish(ip, /future/.test(err) ? 10 : 100, `invalid block: ${err}`);
+            // Dated ahead of our clock: whoever passed it on may have a clock a second faster than ours, and it did cost real
+            // work, so nobody is blamed and it's fetched once it's due. Anything else is deliberate.
+            if (err !== FUTURE_BLOCK) this.bans.punish(ip, 100, `invalid block: ${err}`);
             return reply(res, 400, { error: err });
           }
           this.log(`block #${chain.height} from ${sender ?? ip}`);
@@ -802,7 +857,7 @@ export async function checkBatch(
   for (const raw of batch) {
     const hash = Chain.hashOf(raw);
     if (!hash) return { problem: 'malformed block' };
-    if (raw.header.prevHash !== prevHash) return { problem: 'blocks out of order' };
+    if (raw.header.prevHash !== prevHash) return { problem: blocks.length ? 'blocks out of order' : MOVED };
     // Without this, "difficulty" bits above the easiest allowed target make every hash pass for free.
     if (bitsToTarget(raw.header.bits) > MAX_TARGET) return { problem: 'difficulty below the minimum' };
     if (!Array.isArray(raw.txs) || raw.txs.length < 1 || raw.txs.length > MAX_TXS_PER_BLOCK) return { problem: 'bad transaction count' };
