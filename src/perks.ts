@@ -20,13 +20,17 @@ export const MIN_STAMP_SPEND = COIN / 100;
 
 /**
  * Blocks a till waits for before showing "Paid". Small payments count straight away, like cash; bigger ones wait
- * a little so that a payer can't take the payment back by mining a competing branch.
+ * a little so that a payer can't take the payment back by mining a competing branch. `deepest`: the most blocks the
+ * chain replaced at once in the last day; anything but small change then waits for that many more (see watch.ts).
  */
-export function confirmationsFor(amount: number): number {
+export function confirmationsFor(amount: number, deepest = 0): number {
   if (amount <= COIN) return 1;
-  if (amount <= 10 * COIN) return 6; // about 30 seconds
-  return 30; // about 2½ minutes
+  const extra = Math.min(MAX_EXTRA_CONFIRMATIONS, deepest);
+  if (amount <= 10 * COIN) return 6 + extra; // about 30 seconds
+  return 30 + extra; // about 2½ minutes
 }
+/** At most half an hour more: beyond that a shop is better off reading the warning than waiting. */
+const MAX_EXTRA_CONFIRMATIONS = 360;
 export const PERK_ID_LEN = 12;
 const NEW_RE = /^perk new (\d{1,2}) (\d{1,9}(?:\.\d{1,8})?) (\S.{0,39})$/;
 const END_RE = /^perk end ([0-9a-f]{12})$/;

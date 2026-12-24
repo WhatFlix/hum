@@ -22,7 +22,7 @@ import { fileURLToPath } from 'node:url';
 import QRCode from 'qrcode';
 import { meetsTarget, powHashAsync } from './block.ts';
 import type { Chain, MiningTemplate } from './chain.ts';
-import { ADDRESS_PREFIX, CHAIN_ID, COIN, COIN_NAME, MAX_MEMO_LENGTH, MIN_RELAY_FEE, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { ADDRESS_PREFIX, CHAIN_ID, COIN, COINBASE_MATURITY, COIN_NAME, MAX_MEMO_LENGTH, MIN_RELAY_FEE, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { addressFromPublicKey, isValidAddress } from './crypto.ts';
 import { senderKey, callerIp } from './netguard.ts';
 import type { NameIndex } from './social.ts';
@@ -240,7 +240,7 @@ export class Pocket {
         return {
           coin: COIN_NAME, ticker: TICKER, unit: COIN, chainId: CHAIN_ID, addressPrefix: ADDRESS_PREFIX,
           height: chain.height, tipTime: chain.tip.header.time, blockTime: TARGET_BLOCK_TIME,
-          minFee: MIN_RELAY_FEE, maxMemo: MAX_MEMO_LENGTH,
+          minFee: MIN_RELAY_FEE, maxMemo: MAX_MEMO_LENGTH, maturity: COINBASE_MATURITY,
         };
       case 'account': {
         const a = url.searchParams.get('a') ?? '';
@@ -250,13 +250,13 @@ export class Pocket {
         const history = [];
         for (let i = locs.length - 1; i >= 0 && history.length < 50; i--) {
           const { height, index } = locs[i];
-          history.push(this.view(chain.blocks[height].txs[index], height));
+          history.push(this.view(chain.txAt(height, index)!, height));
         }
         const pending = [...chain.mempool.values()]
           .filter((tx) => tx.to === a || addressFromPublicKey(tx.from) === a)
           .map((tx) => this.view(tx));
         const cards = this.perks.cardsFor(a).map(({ perk, have }) => this.perkView(perk, have));
-        return { address: a, name: this.names.nameOf(a)?.name ?? null, balance: acct.balance, nonce: chain.pendingNonce(a), height: chain.height, pending, history, cards };
+        return { address: a, name: this.names.nameOf(a)?.name ?? null, balance: acct.balance, maturing: Math.min(acct.balance, chain.maturing(a)), nonce: chain.pendingNonce(a), height: chain.height, pending, history, cards };
       }
       case 'perks': {
         const shop = url.searchParams.get('shop') ?? '';
@@ -292,7 +292,7 @@ export class Pocket {
         let w = this.work.get(a);
         if (!w || w.tip !== tip || Date.now() - w.created > 60_000 || w.pool !== !!pool) {
           // In the pool, blocks pay the pool and the phone is given an easier "share" target of its own.
-          const t = chain.createTemplate(pool ? this.poolAddress() : a, true);
+          const t = chain.createTemplate(pool ? this.poolAddress() : a, true, pool ? this.motto() : '');
           if ('error' in t) throw new ApiError(400, t.error);
           const target = pool ? pool.shareTarget(a, rate, t.bits) : t.target;
           w = { tip, created: Date.now(), t, pool: !!pool, target };
@@ -380,6 +380,8 @@ export class Pocket {
 
   /** Set by the server: the address pool blocks pay. */
   poolAddress: () => string = () => '';
+  /** Set by the server: the motto struck into pool blocks. */
+  motto: () => string = () => '';
 
   private perkView(p: Perk, have: number) {
     const shop = this.names.nameOf(p.shop);

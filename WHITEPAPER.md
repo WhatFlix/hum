@@ -1,6 +1,6 @@
 # Groat: A Small Peer-to-Peer Cash System for Home Computers
 
-*Groat contributors · December 2026 · version 2.0*
+*Groat contributors · December 2026 · version 2.1*
 
 ## Abstract
 
@@ -67,8 +67,10 @@ The proven fix for this is RandomX, Monero's proof of work, which runs a random 
 ## 5. Difficulty and time
 
 - **Target spacing:** 5 seconds per block.
-- **Retarget:** every 20 blocks, the target is scaled by how long the last 20 intervals actually took compared with the 100 seconds expected, limited to a factor of 4 either way. The window includes the gap before it, so a miner can't game timestamps to keep lowering difficulty (the "time-warp" attack, fixed the same way in Litecoin). Blocks before height 3,000 used a 19-interval window that left this gap out.
+- **Retarget:** every 20 blocks, the target is scaled by how long the last 20 intervals actually took compared with the 100 seconds expected, limited to a factor of 4 either way. The window includes the gap before it, so a miner can't game timestamps to keep lowering difficulty (the "time-warp" attack, fixed the same way in Litecoin).
 - **Easiest target:** about 256 guesses per block.
+- **From block 500,000: every block.** The 20-block rule is slow when mining power changes a lot, and on a small network one graphics card leaving is a lot. From that height each block's target is the last one's multiplied by 2^((gap − 5) / 150), where *gap* is how many seconds the last block took, counted as at most 300. In simulation, when a card 60 times faster than everyone else leaves, blocks return to normal in about 19 minutes instead of 79, and difficulty wobbles about half as much in quiet times. It looks at real gaps and not at a fixed schedule, so a chain that was off for a night doesn't race to make up the missing blocks.
+- **From block 500,000: time doesn't run backwards.** A block can't be dated before the one it builds on. Together with the rule above, lying about the time can't ease the difficulty by more than the time that really passed plus the two minutes a clock may run ahead.
 - **Timestamps:** a block's time must be later than the median of the previous 11 blocks, and no more than 2 minutes ahead of the checking node's clock.
 
 Five-second blocks make payments feel instant, but they also mean two miners often find a block at nearly the same moment. Section 7 describes how those forks resolve. Wait for several blocks before treating a large payment as final.
@@ -93,15 +95,18 @@ Nodes talk to each other over HTTP with JSON messages, by default on port 7778. 
 - **Most-work rule.** Each block's work is the expected number of guesses its target requires. A node follows the chain whose blocks add up to the most work. When a heavier branch appears, the node undoes blocks back to the fork, applies the new branch, and puts the losing branch's payments back into its queue.
 - **Checkpoints.** Each release carries the hashes of a few blocks of the real chain (from version 1.0: every 1,000th block up to 5,000). A node refuses any chain that disagrees at one of those heights, however much work it claims, so nobody can hand a new node a made-up history or rewrite old history with a stronger machine. Later releases add newer checkpoints; old ones never change.
 - **Rewrite limit.** A node never undoes more than 17,280 of its own blocks (one day) to follow another branch. This is node policy, not a block rule: splits shorter than a day heal by themselves, and nothing older than a day can be rewritten from outside, even between releases.
+- **Chain watch.** When a node does switch to another branch, it works out which payments didn't survive and tells its owner, loudest if one was to them: that is what spending the same coins twice looks like. After a deep switch the shop till waits for more blocks for a day. The dashboard also shows who mined the last hour, since anyone with more than half could rewrite recent blocks. This doesn't prevent an attack; it stops one going unnoticed.
 - **Weighing a branch first.** Before downloading a branch that would replace some of its own blocks, a node fetches only the branch's headers, checks that each carries exactly the difficulty the rules give, and adds up their work. A branch that turns out lighter is refused without a single block being downloaded, and the peer that claimed otherwise is blamed. Every downloaded block's difficulty and clock are checked again before its proof of work is computed.
 - **Protection.** Nodes limit how fast each peer may send, cap message sizes, cut off slow connections, and ban for 24 hours any peer that sends blocks without valid work or with forged signatures. A block that doesn't build on a node's chain must carry real proof of work before it can make the node look for the rest of its branch, and a peer that keeps stalling a download is banned too. A node will only connect to public addresses that peers suggest, never to the private addresses of the home network it is in, and keeps at most 2 peers per network block.
 - **Home use.** Many home connections (Starlink among them) share one IPv4 address between customers, so nodes cannot be reached over IPv4. Groat listens on IPv6 as well, which reaches such homes directly.
 - **Spam.** Nodes only pass on payments with a fee of at least 0.00001 GROAT, and hold at most 25 unconfirmed payments per sender. These are node policies, not block rules.
 - **Wallet separation.** The wallet and its keys are reachable only from the computer itself. A phone on the same home network can use the dashboard after entering a password or scanning a pairing code.
 
-## 8. Names
+## 8. Names and mottoes
 
 Anyone can claim a name like `@nova` by paying at least 1 GROAT to a burn address that nobody holds a key for, with the name in the memo. The first valid claim in the chain wins, and the burned coins are gone forever, which makes hoarding names expensive. Names are 3 to 15 characters from `a–z`, `0–9` and `_`. Wallets then let people pay `@nova` instead of a 75-character address.
+
+A miner can also strike a motto of up to 60 characters into the blocks they find, as old coins carried words around the edge. It sits in the memo of the block's reward, which the rules have always allowed, costs nothing, and can't be erased.
 
 ## 9. Surviving power cuts and lost computers
 
@@ -118,10 +123,11 @@ We would rather list these than have someone discover them the hard way.
 3. **Fast blocks, more forks.** Five-second blocks mean recent payments can be reversed by an ordinary fork. A payment several dozen blocks deep is much safer.
 4. **Large payments.** Post-quantum signatures make each payment about 7 KB, so the chain grows quickly. Blocks hold at most 64 payments, about 13 a second: fine for a town, not for a country. Nodes keep old blocks' payments on disk rather than in memory, but every node still stores the whole chain.
 5. **Long splits.** A node never undoes more than a day of its own blocks. If the network splits for longer than that, the two halves won't rejoin by themselves: the smaller side must be pointed back at the main chain by hand (restart it from a copy of the main chain).
-6. **No coinbase maturity.** Freshly mined coins can be spent at once. If their block is later replaced, payments that spent them disappear too.
+6. **Freshly mined coins.** Until block 500,000 they can be spent at once, and if their block is later replaced, payments that spent them disappear too. From that height they wait 100 blocks (about 8 minutes), so only a fork deeper than that can do it.
 7. **The chain is only as safe as its copies.** The recovery phrase rebuilds keys, not balances: those live in the chain. While few people run nodes, losing every copy of the chain would lose everyone's coins.
-8. **Wallet keys are not encrypted** on disk. Anyone who copies the `data` folder can spend its coins.
-9. **No value.** Groat is not sold, listed or backed by anything. Nothing here is financial advice.
+8. **Wallet keys are only encrypted if you set a password.** Without one, anyone who copies the `Groat Data` folder can spend its coins. With one, a virus on the PC can still take them while the wallet is unlocked.
+9. **Rule changes need everyone.** The changes at block 500,000 keep the same chain and balances, but a node that hasn't been updated by then refuses the new blocks and is left behind on its own until it is.
+10. **No value.** Groat is not sold, listed or backed by anything. Nothing here is financial advice.
 
 ## 11. Conclusion
 

@@ -493,6 +493,7 @@ function renderHome() {
       a?.name ? h('div', { class: 'name' }, `@${a.name}`) : null,
       h('div', { class: `amt balance${a && fmt(a.balance).length > 9 ? ' long' : ''}` }, a ? money(a.balance) : '—', h('span', { class: 'tk' }, tk())),
       pendingIn ? h('div', { class: 'pending-note' }, `+${fmt(pendingIn)} arriving in a few seconds`) : null,
+      a?.maturing ? h('div', { class: 'pending-note' }, `${fmt(a.maturing)} just mined, ready to spend within ${maturityMinutes()} minutes`) : null,
       h('button', { class: 'addr', type: 'button', 'aria-label': 'Copy your address', onclick: () => copyText(s.address) }, short(s.address), icon('copy')),
     ),
     h('div', { class: 'actions' },
@@ -994,7 +995,7 @@ function send(prefill = {}) {
   const amt = h('input', { value: prefill.amount ?? '', inputmode: 'decimal', placeholder: '0.00', autocomplete: 'off' });
   const memo = h('input', { value: prefill.memo ?? '', maxlength: String(info.maxMemo), placeholder: 'Optional', autocomplete: 'off' });
   const err = h('div', { class: 'err' });
-  const bal = acct?.address === s.address ? acct.balance : null;
+  const bal = acct?.address === s.address ? spendable(acct) : null;
   const maxBtn = h('button', { class: 'btn', type: 'button', onclick: () => { if (bal !== null && bal > FEE) amt.value = fmt(bal - FEE).replace(/,/g, ''); } }, 'Max');
   const next = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     err.textContent = '';
@@ -1012,7 +1013,7 @@ function send(prefill = {}) {
       if (!isAddress(dest)) return (err.textContent = "That address isn't right: check for a typo (the last characters are a checksum).");
     }
     if (dest === s.address) return (err.textContent = "That's your own address.");
-    if (bal !== null && units + FEE > bal) return (err.textContent = `Not enough: you have ${fmt(bal)} ${tk()} and this needs ${fmt(units + FEE)} with the fee.`);
+    if (bal !== null && units + FEE > bal) return (err.textContent = `Not enough: you can spend ${fmt(bal)} ${tk()} and this needs ${fmt(units + FEE)} with the fee.`);
     confirmPay({ to: dest, name, amount: units, memo: memo.value.trim().slice(0, info.maxMemo) });
   } }, 'Next');
   show(
@@ -1021,12 +1022,16 @@ function send(prefill = {}) {
       h('label', {}, 'To', to),
       h('label', { class: 'sum' }, `Amount (${tk()})`, h('div', { class: 'row2' }, amt, maxBtn)),
       h('label', {}, 'Note', memo),
-      h('p', { class: 'small muted' }, bal !== null ? `You have ${fmt(bal)} ${tk()}. Network fee ${fmt(FEE)}.` : `Network fee ${fmt(FEE)} ${tk()}.`),
+      h('p', { class: 'small muted' }, bal !== null ? `You can spend ${fmt(bal)} ${tk()}. Network fee ${fmt(FEE)}.` : `Network fee ${fmt(FEE)} ${tk()}.`),
       err, next,
     ),
   );
   (prefill.to ? amt : to).focus();
 }
+
+/** What can be spent now: coins mined in the last few minutes have to wait (older nodes don't report any). */
+const spendable = (a) => a.balance - (a.maturing ?? 0);
+const maturityMinutes = () => Math.ceil(((info?.maturity ?? 100) * (info?.blockTime ?? 5)) / 60);
 
 const UNSURE = 'The payment may still go through, so check Activity before paying again.';
 /** True if the answer was lost on the way (a dropped connection, or a tunnel's own error page): the node may have the payment. */
@@ -1101,7 +1106,7 @@ async function signAndSend(p, pin) {
     const s = loadStore();
     if (addressOf(key.spki) !== s.address) throw new Error("this wallet's keys don't match its address");
     const a = await get(`/wallet/api/account?a=${s.address}`); // fresh nonce, counting payments still waiting
-    if (a.balance < p.amount + FEE) throw new Error(`not enough ${tk()}: you have ${fmt(a.balance)}`);
+    if (spendable(a) < p.amount + FEE) throw new Error(`not enough ${tk()}: you can spend ${fmt(spendable(a))}${a.maturing ? ` now, and ${fmt(a.maturing)} more once it's ${maturityMinutes()} minutes old` : ''}`);
     const tx = { from: toB64(key.spki), to: p.to, amount: p.amount, fee: FEE, nonce: a.nonce, memo: p.memo };
     const payload = enc.encode(JSON.stringify([info.chainId, tx.from, tx.to, tx.amount, tx.fee, tx.nonce, tx.memo]));
     tx.sig = toB64(ml_dsa65.sign(payload, key.secretKey));

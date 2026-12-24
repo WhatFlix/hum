@@ -45,6 +45,8 @@ export interface PeerState {
   inbound: boolean;
   /** added by you (dashboard, --peers or seeds.json): never evicted */
   manual: boolean;
+  /** the height its next rules start at, as it reported (null: it runs a version from before the upgrade) */
+  upgradeHeight?: number | null;
 }
 
 interface Options {
@@ -69,7 +71,9 @@ const SYNC_DEADLINE = 5 * 60_000; // a sync round that takes longer than this is
 /** checkBatch's answer for a block dated ahead of our clock: not proof of a bad peer, just try again later. */
 const LATER = 'dated ahead of our clock';
 const PER_IP_CONNECTIONS = 8;
-/** Request body caps by route: a block can be ~3.6 MB, everything else is small. */
+/** A block that doesn't build on our tip must be at most this many times easier than our tip to make us look at its branch. */
+const STRAY_BLOCK_EASE = 64n;
+/** Request body caps by route: everything but a block is small. */
 // A full block (64 payments of about 7.5 KB) is about 0.5 MB: twice that is plenty.
 const BODY_LIMIT: Record<string, number> = { '/p2p/block': 1_000_000, '/p2p/tx': 32_000, '/p2p/locate': 16_000 };
 const REPLY_LIMIT = { blocks: 8_000_000, other: 1_000_000 };
@@ -78,6 +82,8 @@ const COST: Record<string, number> = {
   '/p2p/blocks': 20, '/p2p/headers': 5, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30,
   // phone mining: a found block costs the node a proof-of-work check; work is fetched every few seconds
   '/wallet/api/found': 10, '/wallet/api/work': 2,
+  // reads up to 50 payments, which may have to come back from the disk
+  '/wallet/api/account': 3,
 };
 
 export function normalizePeer(address: unknown): string | null {
@@ -265,6 +271,8 @@ export class P2P {
       lastSeen: p.lastSeen,
       inbound: p.inbound,
       manual: p.manual,
+      /** false: it will be left behind at the upgrade; null: not heard from yet */
+      ready: p.upgradeHeight === undefined ? null : p.upgradeHeight === this.chain.upgradeHeight,
       banned: this.bans.isBanned(splitHostPort(p.address).host),
     }));
   }
@@ -309,6 +317,7 @@ export class P2P {
     p.nextTry = 0;
     p.lastSeen = Date.now();
     if (Number.isSafeInteger(status?.height)) p.height = status.height;
+    p.upgradeHeight = Number.isSafeInteger(status?.upgradeHeight) ? status.upgradeHeight : null;
     if (typeof status?.tipHash === 'string') p.tipHash = status.tipHash.slice(0, 64);
   }
 
@@ -442,7 +451,7 @@ export class P2P {
         if (r.prevHash !== prevHash) return { invalid: 'sent headers that do not link up' };
         const { version, merkleRoot, time, bits, nonce } = r;
         const header: BlockHeader = { version, prevHash, merkleRoot, time, bits, nonce };
-        if (bits !== retargetBits(height, headerAt)) return { invalid: `sent a header with the wrong difficulty (block ${height})` };
+        if (bits !== retargetBits(height, headerAt, this.chain.upgradeHeight)) return { invalid: `sent a header with the wrong difficulty (block ${height})` };
         if (time > limit) return work > ours ? 'heavier' : 'later';
         headers.push(header);
         work += workForBits(bits);
@@ -523,7 +532,7 @@ export class P2P {
           const at = (h: number) => (h < firstHeight ? headerAt(h) : headers[h - firstHeight]);
           const limit = Math.floor(Date.now() / 1000) + MAX_FUTURE_DRIFT;
           for (const [i, hd] of headers.entries()) {
-            if (hd.bits !== retargetBits(firstHeight + i, at)) return `wrong difficulty at block ${firstHeight + i}`;
+            if (hd.bits !== retargetBits(firstHeight + i, at, this.chain.upgradeHeight)) return `wrong difficulty at block ${firstHeight + i}`;
             if (hd.time > limit) return LATER;
           }
           return null;
@@ -637,6 +646,7 @@ export class P2P {
         return reply(res, 200, {
           chainId: CHAIN_ID, genesis: chain.blocks[0].hash, height: chain.height,
           tipHash: chain.tip.hash, work: chain.totalWork.toString(), nodeId: this.nodeId, yourIp: ip,
+          upgradeHeight: chain.upgradeHeight,
         });
       case 'GET /p2p/reach': {
         // Dial the asker's own address back: tells it whether the internet can reach it.
@@ -662,9 +672,9 @@ export class P2P {
       case 'POST /p2p/locate':
         return reply(res, 200, { height: chain.locate(body?.locator) });
       case 'GET /p2p/blocks': {
-        const from = Math.max(0, Number(url.searchParams.get('from')) || 0);
+        const from = Math.max(0, Math.floor(Number(url.searchParams.get('from'))) || 0);
         const limit = Math.min(SYNC_BATCH, Math.max(1, Number(url.searchParams.get('limit')) || SYNC_BATCH));
-        // Cap each reply at ~4 MB: full post-quantum blocks are up to ~3.6 MB each.
+        // Cap each reply at ~4 MB: full post-quantum blocks are up to ~0.5 MB each.
         const out: Block[] = [];
         let bytes = 0;
         for (let h = from; h < chain.blocks.length && out.length < limit && bytes < 4_000_000; h++) {
@@ -675,7 +685,7 @@ export class P2P {
       }
       case 'GET /p2p/headers': {
         // Lets a node weigh our branch before downloading it (see syncFrom).
-        const from = Math.max(1, Number(url.searchParams.get('from')) || 1);
+        const from = Math.max(1, Math.floor(Number(url.searchParams.get('from'))) || 1);
         const limit = Math.min(HEADER_BATCH, Math.max(1, Number(url.searchParams.get('limit')) || HEADER_BATCH));
         const out: BlockHeader[] = [];
         for (let h = from; h <= chain.height && out.length < limit; h++) out.push(chain.blocks[h].header);
@@ -707,6 +717,15 @@ export class P2P {
         }
         // Doesn't build on our tip: we're behind or on a fork. Pull the peer's chain, but only for a block with
         // real proof of work (checked off the main thread), and not more than once per peer every 30 seconds.
+        // "Real" is ours to judge: the difficulty is the sender's own claim, and one easier than the rules ever
+        // allow would let every hash through for free.
+        if (bitsToTarget(block.header.bits) > MAX_TARGET || bitsToTarget(block.header.bits) === 0n) {
+          this.bans.punish(ip, 50, 'block with an impossible difficulty');
+          return reply(res, 400, { error: 'impossible difficulty' });
+        }
+        // Far easier than our own chain: it can't be the tip of a chain that beats ours any time soon. It's ignored without
+        // blame (the regular check every 5 seconds still finds a chain that really has more work).
+        if (workForBits(block.header.bits) * STRAY_BLOCK_EASE < workForBits(chain.tip.header.bits)) return reply(res, 200, { status: 'ignored' });
         if (!meetsTarget((await powHashAsync(block.header)).toString('hex'), block.header.bits)) {
           this.bans.punish(ip, 50, 'block without valid proof of work');
           return reply(res, 400, { error: 'block does not meet its target' });
