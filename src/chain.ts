@@ -3,9 +3,9 @@ import { appendDurable } from './safefile.ts';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { BLOCK_VERSION, CHECKPOINTS, MAX_REORG_DEPTH,
+import { BLOCK_VERSION, CHECKPOINTS, COINBASE_MATURITY, EMA_HALFLIFE, EMA_MAX_GAP, MAX_REORG_DEPTH, UPGRADE_HEIGHT,
   CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, TICKER, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
-  MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME,
+  MAX_MEMO_LENGTH, MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME,
 } from './config.ts';
 import { addressFromPublicKey, BURN_ADDRESS, isValidAddress } from './crypto.ts';
 import {
@@ -117,8 +117,9 @@ interface Shed { coinbase: Tx; count: number }
  * The difficulty block `height` must carry, from the headers before it (`headerAt`). A block rule: also used to check a
  * peer's branch header by header before downloading it.
  */
-export function retargetBits(height: number, headerAt: (h: number) => { time: number; bits: number }): number {
+export function retargetBits(height: number, headerAt: (h: number) => { time: number; bits: number }, upgradeHeight = UPGRADE_HEIGHT): number {
   const prev = headerAt(height - 1);
+  if (height >= upgradeHeight && height >= 2) return emaBits(prev.bits, prev.time - headerAt(height - 2).time);
   if (height % RETARGET_INTERVAL !== 0 || height < 2 * RETARGET_INTERVAL) return prev.bits;
   // Time the last RETARGET_INTERVAL blocks took (skips genesis, whose timestamp is arbitrary).
   // From RETARGET_FIX_HEIGHT on, the window starts one block earlier so the gap between windows is
@@ -131,6 +132,40 @@ export function retargetBits(height: number, headerAt: (h: number) => { time: nu
   let target = (bitsToTarget(prev.bits) * BigInt(actual)) / BigInt(expected);
   if (target > MAX_TARGET) target = MAX_TARGET;
   return targetToBits(target);
+}
+
+/**
+ * Difficulty from the upgrade on: the last block's target, nudged by how long that block took.
+ *   next target = last target x 2^((gap - 5 s) / EMA_HALFLIFE)
+ * If a big miner leaves, each slow block makes the next up to 4x easier, so blocks are back to normal in minutes
+ * rather than hours; if one joins, every fast block makes the next about 2% harder. It only looks at real gaps, not at a
+ * schedule since some fixed date, so a chain that was off for a night doesn't race to make up the missing blocks.
+ * Gaps can't be negative (a block may not be dated before its parent), so the easing a miner can get by lying about the
+ * time never adds up to more than the time that really passed, plus the 2 minutes a clock may run ahead.
+ * Whole-number arithmetic only, so every computer gets the same answer (2^x by the cubic used in Bitcoin Cash's ASERT).
+ */
+export function emaBits(bits: number, gap: number): number {
+  const seconds = Math.min(EMA_MAX_GAP, Math.max(0, gap)) - TARGET_BLOCK_TIME;
+  const exponent = Math.floor((seconds * 65_536) / EMA_HALFLIFE);
+  const whole = Math.floor(exponent / 65_536);
+  const f = BigInt(exponent - whole * 65_536);
+  const factor = 65_536n + ((195_766_423_245_049n * f + 971_821_376n * f * f + 5_127n * f * f * f + (1n << 47n)) >> 48n);
+  let target = bitsToTarget(bits) * factor;
+  target = whole >= 0 ? target << BigInt(whole) : target >> BigInt(-whole);
+  target >>= 16n;
+  if (target > MAX_TARGET) target = MAX_TARGET;
+  if (target < 1n) target = 1n;
+  return targetToBits(target);
+}
+
+/** What a switch to another branch did (see Chain.onReorg). */
+export interface Reorg {
+  /** height of the last block both branches share */
+  fork: number;
+  /** how many of our blocks were undone */
+  depth: number;
+  /** payments that were in our chain and are now neither in the new one nor waiting: usually spent twice */
+  reversed: { tx: Tx; height: number }[];
 }
 
 export class Chain {
@@ -163,13 +198,20 @@ export class Chain {
   /** Known-good block hashes by height (see CHECKPOINTS), and how far back we'll undo our own blocks. */
   private readonly checkpoints: Map<number, string>;
   readonly maxReorgDepth: number;
+  /** First block under the "steady" rules (see UPGRADE_HEIGHT). */
+  readonly upgradeHeight: number;
+  /** address -> its mining rewards from the last COINBASE_MATURITY blocks */
+  private readonly fresh = new Map<string, number>();
+  /** Called after we switched to another branch that undid some of our blocks. */
+  onReorg: (r: Reorg) => void = () => {};
   private readonly keepBodies: number;
   /** A failed save may have left part of a line at the end of blocks.jsonl, to be cut off before the next one. */
   private tornEnd = false;
   private saveLogged = 0;
 
   /** `opts` is for tests: other checkpoints or rewrite limit than the real ones. */
-  constructor(dataDir: string, opts: { checkpoints?: ReadonlyArray<readonly [number, string]>; maxReorgDepth?: number; keepBodies?: number } = {}) {
+  constructor(dataDir: string, opts: { checkpoints?: ReadonlyArray<readonly [number, string]>; maxReorgDepth?: number; keepBodies?: number; upgradeHeight?: number } = {}) {
+    this.upgradeHeight = opts.upgradeHeight ?? UPGRADE_HEIGHT;
     this.checkpoints = new Map(opts.checkpoints ?? CHECKPOINTS);
     this.maxReorgDepth = opts.maxReorgDepth ?? MAX_REORG_DEPTH;
     this.keepBodies = opts.keepBodies ?? KEEP_BODIES;
@@ -259,7 +301,31 @@ export class Chain {
 
   /** The bits a block at `height` must carry. */
   expectedBits(height: number): number {
-    return retargetBits(height, (h) => this.blocks[h].header);
+    return retargetBits(height, (h) => this.blocks[h].header, this.upgradeHeight);
+  }
+
+  /** The earliest time the next block may carry. */
+  earliestTime(): number {
+    const past = this.medianTimePast() + 1;
+    return this.height + 1 >= this.upgradeHeight ? Math.max(past, this.tip.header.time) : past;
+  }
+
+  /** Mining rewards of `address` that the next block may not spend yet (always 0 before the upgrade). */
+  maturing(address: string): number {
+    return this.height + 1 >= this.upgradeHeight ? this.fresh.get(address) ?? 0 : 0;
+  }
+
+  /** Keeps `fresh` in step as block `h` arrives (sign 1) or is undone (sign -1; the block is still in place). */
+  private countFresh(h: number, sign: 1 | -1) {
+    const add = (height: number, by: number) => {
+      if (height < 1) return;
+      const cb = this.coinbaseAt(height);
+      const left = (this.fresh.get(cb.to) ?? 0) + by * cb.amount;
+      if (left) this.fresh.set(cb.to, left);
+      else this.fresh.delete(cb.to);
+    };
+    add(h, sign);
+    add(h - COINBASE_MATURITY, -sign);
   }
 
   /** Median timestamp of the last 11 blocks; a new block must be later than this. */
@@ -285,6 +351,7 @@ export class Chain {
     if (tx.nonce !== sender.nonce) return `bad nonce (expected ${sender.nonce}, got ${tx.nonce})`;
     const cost = tx.amount + tx.fee;
     if (!Number.isSafeInteger(cost) || sender.balance < cost) return 'insufficient funds';
+    if (sender.balance - this.maturing(fromAddr) < cost) return `freshly mined coins can't be spent for ${COINBASE_MATURITY} blocks (about ${Math.round(COINBASE_MATURITY * TARGET_BLOCK_TIME / 60)} minutes)`;
     sender.balance -= cost;
     sender.nonce += 1;
     overlay.set(fromAddr, sender);
@@ -312,7 +379,7 @@ export class Chain {
     const checkpoint = this.checkpoints.get(height);
     if (checkpoint !== undefined && checkpoint !== hash) return `block ${height} does not match the checkpoint`;
     if (opts.checkPow !== false && !meetsTarget(powHash(header), header.bits)) return 'proof of work does not meet the target';
-    if (header.time <= this.medianTimePast()) return 'timestamp too early';
+    if (header.time < this.earliestTime()) return 'timestamp too early';
     if (opts.checkClock && header.time > now() + MAX_FUTURE_DRIFT) return FUTURE_BLOCK;
 
     const txs: Tx[] = raw.txs.map(normalizeTx);
@@ -377,6 +444,7 @@ export class Chain {
     this.work.push((this.work.at(-1) ?? 0n) + workForBits(block.header.bits));
     this.heightOf.set(block.hash, block.height);
     this.blocks.push(block);
+    this.countFresh(block.height, 1);
     this.supply += block.height === 0 ? block.txs.reduce((s, tx) => s + tx.amount, 0) : blockReward(block.height);
     block.txs.forEach((tx, index) => {
       const id = txId(tx);
@@ -484,6 +552,7 @@ export class Chain {
   /** Removes the tip block and restores the accounts it changed. */
   private disconnectTip(): Block {
     if (this.height === 0) throw new Error('cannot disconnect genesis');
+    this.countFresh(this.height, -1);
     const block = this.blocks.pop()!;
     this.unshed(block);
     const undo = this.undo.pop()!;
@@ -564,6 +633,11 @@ export class Chain {
       }
     }
     this.refill(pending);
+    if (old.length > 0) {
+      const reversed = old.flatMap((o) => o.txs.slice(1).map((tx) => ({ tx, height: o.height })))
+        .filter(({ tx }) => { const id = txId(tx); return !this.txIndex.has(id) && !this.mempool.has(id); });
+      try { this.onReorg({ fork, depth: old.length, reversed }); } catch (e: any) { console.error(`Reorg report failed: ${e?.message ?? e}`); }
+    }
     return { disconnected: old.length, restored };
   }
 
@@ -668,7 +742,8 @@ export class Chain {
 
   // ---- mining -----------------------------------------------------------------
 
-  createTemplate(minerAddress: string, forPhone = false): MiningTemplate | { error: string } {
+  /** `motto`: words to strike into the block, kept in its reward's memo for good (any node accepts up to 80 characters). */
+  createTemplate(minerAddress: string, forPhone = false, motto = ''): MiningTemplate | { error: string } {
     if (!isValidAddress(minerAddress)) return { error: 'invalid miner address' };
     const height = this.height + 1;
     const overlay: Overlay = new Map();
@@ -696,14 +771,14 @@ export class Chain {
       if (++h.i >= h.q.length) heads.splice(best, 1);
     }
     const reward = blockReward(height) + fees;
-    const coinbase: Tx = { from: COINBASE, to: minerAddress, amount: reward, fee: 0, nonce: height, memo: '', sig: '' };
+    const coinbase: Tx = { from: COINBASE, to: minerAddress, amount: reward, fee: 0, nonce: height, memo: motto.slice(0, MAX_MEMO_LENGTH), sig: '' };
     const txs = [coinbase, ...included];
     const bits = this.expectedBits(height);
     const header: BlockHeader = {
       version: BLOCK_VERSION,
       prevHash: this.tip.hash,
       merkleRoot: merkleRoot(txs.map(txId)),
-      time: Math.max(now(), this.medianTimePast() + 1),
+      time: Math.max(now(), this.earliestTime()),
       bits,
       nonce: 0,
     };

@@ -16,6 +16,7 @@
     "down": "node --no-warnings src/daemon.ts down",
     "status": "node --no-warnings src/daemon.ts status",
     "autostart": "node --no-warnings src/daemon.ts autostart",
+    "checkpoints": "node --no-warnings src/checkpoints.ts",
     "icons": "node --no-warnings src/icons.ts",
     "share": "node --no-warnings src/share.ts",
     "pocket-site": "node --no-warnings src/pocket-site.ts",

@@ -5,7 +5,7 @@ import { copyDurable, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { ADDRESS_PREFIX, COIN, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { ADDRESS_PREFIX, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { blockReward, Chain } from './chain.ts';
 import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
@@ -13,7 +13,7 @@ import { addressFromPublicKey, BURN_ADDRESS, isValidAddress, SIGNATURE_BYTES, SI
 import { COINBASE, formatCoins, parseCoins, signTx, txId, type Tx } from './tx.ts';
 import { LockedError, Wallet } from './wallet.ts';
 import QRCode from 'qrcode';
-import { claimMemo, isAvatar, NAME_PRICE, NAME_RE, NameIndex, profile } from './social.ts';
+import { claimMemo, cleanMotto, isAvatar, MOTTO_MAX, NAME_PRICE, NAME_RE, NameIndex, profile } from './social.ts';
 import { cleanIp, isLoopback } from './netguard.ts';
 import { PortMapper } from './upnp.ts';
 import { makeSharePackage } from './share.ts';
@@ -21,6 +21,7 @@ import { execFile } from 'node:child_process';
 import { DEFAULT_DATA_DIR, findOldHumData, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
 import { Pool } from './pool.ts';
+import { Watch } from './watch.ts';
 import { counterSign, inviteSheet } from './kit.ts';
 import { checkOffer, confirmationsFor, endMemo, isPerkMemo, offerMemo, PerkIndex } from './perks.ts';
 
@@ -191,6 +192,11 @@ function loadSeeds(): string[] {
   }
 }
 const perks = new PerkIndex(chain);
+const watch = new Watch(chain);
+watch.onNotable = (n) => {
+  console.log(`Chain watch: ${n.depth} block(s) after #${n.fork} were replaced by a branch with more work; ${n.reversed.length} payment(s) did not survive`);
+  for (const p of n.reversed) if (wallet.get(p.to)) console.log(`Chain watch: a payment of ${formatCoins(p.amount)} ${TICKER} to you (${p.txid.slice(0, 16)}...) was taken back`);
+};
 const pocket = new Pocket(chain, names, perks);
 pocket.onBlockFound = () => p2p.broadcastBlock(chain.tip);
 
@@ -227,6 +233,7 @@ const settings = {
   miningPower: 100, // % of the time the miner works: 0 = paused
   miningDevice: 'gpu' as 'cpu' | 'gpu' | 'both', // what mines: the processor, the graphics card (if there is one), or both
   openToInternet: false, // ask the router (UPnP) to forward the P2P port so internet peers can connect
+  motto: '', // struck into every block this node's miners find
   upnpPermanent: false, // the router made a forward that never expires: remove it if we start up closed
 };
 {
@@ -234,6 +241,8 @@ const settings = {
   Object.assign(settings, value);
   if (restored) console.log(`Settings file was damaged (probably a power cut); restored from ${restored}`);
 }
+settings.motto = cleanMotto(settings.motto);
+pocket.motto = () => settings.motto;
 const saveSettings = () => writeFileAtomic(settingsFile, JSON.stringify(settings, null, 2), { backup: true });
 
 // Router port forwarding: only ever the P2P port, only while switched on.
@@ -291,6 +300,7 @@ function blockSummary(b: Block) {
     txCount: chain.txCountAt(b.height),
     miner: chain.coinbaseAt(b.height).to,
     reward: chain.coinbaseAt(b.height).amount,
+    motto: b.height ? cleanMotto(chain.coinbaseAt(b.height).memo) : '',
     difficulty: difficultyForBits(b.header.bits),
   };
 }
@@ -318,8 +328,11 @@ function addressView(address: string, skipRewards = false) {
   const pending = [...chain.mempool.values()]
     .filter((tx) => tx.to === address || addressFromPublicKey(tx.from) === address)
     .map((tx) => txView(tx));
-  return { address, balance: acct.balance, nonce: acct.nonce, mine: !!wallet.get(address), pending, history };
+  return { address, balance: acct.balance, maturing: maturingOf(address), nonce: acct.nonce, mine: !!wallet.get(address), pending, history };
 }
+
+/** The part of an address's balance that was mined too recently to spend. */
+const maturingOf = (address: string) => Math.min(chain.accounts.get(address)?.balance ?? 0, chain.maturing(address));
 
 function findBlock(id: string): Block | undefined {
   if (/^\d+$/.test(id)) return chain.blocks[Number(id)];
@@ -350,6 +363,8 @@ const routes: Record<string, Handler> = {
       networkHashrate: chain.networkHashrate(),
       miners,
       maxMemo: MAX_MEMO_LENGTH,
+      maxMotto: MOTTO_MAX,
+      maturity: COINBASE_MATURITY,
       signatureScheme: SIGNATURE_SCHEME,
       proofOfWork: `${POW.algorithm} · ${POW.memoryKiB / 1024} MiB per guess`,
       addressPrefix: ADDRESS_PREFIX,
@@ -362,6 +377,25 @@ const routes: Record<string, Handler> = {
     };
   },
   'GET /api/history': () => history,
+  /** The chain watch (watch.ts): forks, payments taken back, who mines, and the next upgrade. */
+  'GET /api/watch': () => {
+    const r = watch.report(new Set(wallet.keys.map((k) => k.address)), p2p.list());
+    return { ...r, miners: r.miners.map((m) => ({ ...m, name: names.nameOf(m.address)?.name ?? null })) };
+  },
+  /** Mottoes struck lately, newest first, one line per miner and motto. */
+  'GET /api/mottoes': () => {
+    const out = new Map<string, { motto: string; miner: string; name: string | null; height: number; time: number; blocks: number }>();
+    for (let h = chain.height; h > 0 && h > chain.height - 17_280; h--) {
+      const cb = chain.coinbaseAt(h);
+      const motto = cb.memo ? cleanMotto(cb.memo) : '';
+      if (!motto) continue;
+      const key = `${cb.to} ${motto}`;
+      const seen = out.get(key);
+      if (seen) seen.blocks++;
+      else if (out.size < 30) out.set(key, { motto, miner: cb.to, name: names.nameOf(cb.to)?.name ?? null, height: h, time: chain.blocks[h].header.time, blocks: 1 });
+    }
+    return [...out.values()];
+  },
   'GET /api/settings': () => settings,
   'POST /api/settings': (body) => {
     if (body?.miningPower !== undefined) {
@@ -374,6 +408,10 @@ const routes: Record<string, Handler> = {
       if (!['cpu', 'gpu', 'both'].includes(body.miningDevice)) throw new HttpError(400, 'mining device must be cpu, gpu or both');
       settings.miningDevice = body.miningDevice;
       console.log(`Mining with: ${{ cpu: 'processor', gpu: 'graphics card', both: 'processor + graphics card' }[settings.miningDevice]}`);
+    }
+    if (body?.motto !== undefined) {
+      settings.motto = cleanMotto(body.motto);
+      console.log(settings.motto ? `Striking "${settings.motto}" into the blocks you mine` : 'No motto on the blocks you mine');
     }
     saveSettings();
     return settings;
@@ -434,7 +472,7 @@ const routes: Record<string, Handler> = {
 
   // Built-in wallet
   'GET /api/wallet': () =>
-    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, otherWords: (k.phrase ?? 0) > 0, recoverable: covered(k), main: k === wallet.main })),
+    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), otherWords: (k.phrase ?? 0) > 0, recoverable: covered(k), main: k === wallet.main })),
 
   // Backup status is safe for phones too; the phrase and backup files are PC-only (see handle()).
   'GET /api/backup': () => {
@@ -444,7 +482,7 @@ const routes: Record<string, Handler> = {
       phraseConfirmed: wallet.phraseConfirmed ?? null,
       password: wallet.hasPassword,
       locked: wallet.locked,
-      oldKeys: wallet.keys.filter((k) => !covered(k)).map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0 })),
+      oldKeys: wallet.keys.filter((k) => !covered(k)).map((k) => ({ label: k.label, address: k.address, balance: (chain.accounts.get(k.address)?.balance ?? 0) - maturingOf(k.address) })),
       mainAddress: wallet.main.address,
       warnings: walletWarnings(),
       dataDir: args.data,
@@ -482,8 +520,8 @@ const routes: Record<string, Handler> = {
     const locs = chain.addressIndex.get(shop) ?? [];
     for (let i = locs.length - 1, scanned = 0; i >= 0 && scanned < 5000; i--, scanned++) {
       const { height, index } = locs[i];
-      const tx = chain.blocks[height].txs[index];
-      if (!isSale(tx, shop)) continue;
+      const tx = index ? chain.txAt(height, index) : undefined; // rewards aren't sales: don't read them back
+      if (!tx || !isSale(tx, shop)) continue;
       const time = chain.blocks[height].header.time;
       if (time >= since) { todayTotal += tx.amount; todayCount++; }
       if (sales.length < 30) sales.push(shopView(tx, height));
@@ -522,7 +560,7 @@ const routes: Record<string, Handler> = {
         if (tx.amount < amount) return { status: 'short', payment: shopView(tx, h) };
         // Bigger payments wait a few blocks, so a payer can't take one back by mining a competing branch.
         const confirmations = chain.height - h + 1;
-        const needed = confirmationsFor(amount);
+        const needed = confirmationsFor(amount, watch.deepest());
         return { status: confirmations >= needed ? 'paid' : 'confirming', confirmations, needed, payment: shopView(tx, h) };
       }
       const tx = [...chain.mempool.values()].find((t) => isSale(t, shop) && match(t));
@@ -586,7 +624,7 @@ const routes: Record<string, Handler> = {
 
   // Mining
   'GET /api/mining/template': (_b, url) => {
-    const r = chain.createTemplate(url.searchParams.get('address') ?? '');
+    const r = chain.createTemplate(url.searchParams.get('address') ?? '', false, settings.motto);
     if ('error' in r) throw new HttpError(400, r.error);
     return r;
   },

@@ -598,6 +598,14 @@
         <div class="achs" id="achs"></div>
       </div>
       <div class="card c12">
+        <h2>Your motto</h2>
+        <form id="mottoForm">
+          <label>Struck into every block this node mines<input id="mottoIn" maxlength="60" placeholder="e.g. Struck by hand in Mum's kitchen" autocomplete="off"></label>
+          <button class="btn ghost" id="mottoBtn">Save motto</button>
+          <div class="msg" id="mottoMsg">Old coins carried words around the edge; Groat's blocks can too. Everyone can read it and it can never be erased, so leave out anything private.</div>
+        </form>
+      </div>
+      <div class="card c12">
         <h2>Style</h2>
         <div class="themes" id="themes"></div>
         <div class="toggles">
@@ -618,6 +626,10 @@
           <tbody id="xBlocks"></tbody>
         </table></div>
         <div style="text-align:center;margin-top:14px"><button class="btn ghost sm" id="moreBlocks">Load older blocks</button></div>
+      </div>
+      <div class="card c12">
+        <h2>Mottoes <span class="r muted">struck into the last day's blocks by the people who mined them</span></h2>
+        <div class="feed" id="xMottoes"></div>
       </div>
       <div class="card c12">
         <h2>Mempool <span class="r muted">transactions waiting for the next block</span></h2>
@@ -681,6 +693,13 @@
           </div>
         </div>
       </div>
+      <div class="card c12" id="watchCard">
+        <h2>🔭 Chain watch <span class="r muted" id="watchSub"></span></h2>
+        <div class="grid" style="gap:18px">
+          <div class="c6" style="min-width:0"><div id="watchWarnings"></div><p class="muted" style="font-size:13px;margin:0" id="watchUpgrade"></p></div>
+          <div class="c6" style="min-width:0"><h2 style="font-size:15px">Who mined the last hour</h2><div id="watchMiners"></div></div>
+        </div>
+      </div>
       <div class="card c12" id="poolCard">
         <h2>🤝 Phone pool <span class="r muted" id="poolSub"></span></h2>
         <div class="grid" style="gap:18px">
@@ -716,7 +735,7 @@ const MONO = getComputedStyle(document.documentElement).getPropertyValue('--mono
 const SANS = getComputedStyle(document.documentElement).getPropertyValue('--sans').trim();
 const reduced = matchMedia('(prefers-reduced-motion: reduce)').matches;
 let TK = 'GROAT'; // ticker, replaced by the node's
-const S = { seenTx: new Set(), walletLoaded: false, stats: null, info: null, blocks: [], wallet: [], my: new Set(), peers: [], history: [], activity: [], tip: '', loaded: false, older: [] };
+const S = { seenTx: new Set(), takenBack: new Set(), walletLoaded: false, stats: null, info: null, blocks: [], wallet: [], my: new Set(), peers: [], history: [], activity: [], tip: '', loaded: false, older: [] };
 
 // ---------- formatting ----------
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1190,8 +1209,9 @@ async function poll() {
   }
   try { S.peers = await api('/api/peers'); } catch {}
   if ($('v-network').classList.contains('on') || !S.inet) { loadInternet(); loadPool(); }
+  loadWatch().catch(() => {});
   renderStats(); renderNetworkSide();
-  if ($('v-explorer').classList.contains('on')) renderMempool();
+  if ($('v-explorer').classList.contains('on')) { renderMempool(); renderMottoes().catch(() => {}); }
   S.loaded = true;
 }
 
@@ -1277,6 +1297,7 @@ async function loadWallet() {
   $('wList').innerHTML = S.wallet.map((k) => `
     <div class="addr-card">
       <div class="top"><span class="lbl">${esc(k.label)}${k.main ? '<span class="tag c" title="New mining rewards go here">MAIN</span>' : ''}${k.recoverable ? '<span class="tag safe" title="Your recovery phrase can rebuild this address">PHRASE</span>' : k.otherWords ? '<span class="tag old" title="Made from other words you restored: those words can rebuild it, this wallet\'s own can\'t">OTHER WORDS</span>' : '<span class="tag old" title="An older address: only backup files can restore it, not the recovery phrase">OLD KEY</span>'}</span><span class="amt num">${coins(k.balance, 4)}</span></div>
+      ${k.maturing ? `<div class="muted" style="font-size:12px">${coins(k.maturing, 4)} just mined: ready to spend within ${Math.ceil(S.info.maturity * S.info.targetBlockTime / 60)} minutes</div>` : ''}
       <div class="a mono"><span>${k.address}</span><button class="btn ghost sm" data-copy="${k.address}">Copy</button><button class="btn ghost sm" data-go="${k.address}">History</button></div>
     </div>`).join('');
   const sel = $('fFrom'), keep = sel.value;
@@ -1339,9 +1360,38 @@ $('moreBlocks').addEventListener('click', async () => {
   S.older.push(...(await api(`/api/blocks?from=${lowest - 1}&limit=50`)));
   renderExplorer();
 });
+async function renderMottoes() {
+  const list = await api('/api/mottoes');
+  $('xMottoes').innerHTML = list.length ? list.map((m) => `
+    <div class="item" data-block="${m.height}"><div class="ico mint">✒</div>
+      <div><div class="t">“${esc(m.motto)}”</div><div class="d">${m.name ? '@' + esc(m.name) : esc(short(m.miner, 8))} · on ${m.blocks.toLocaleString()} block${m.blocks === 1 ? '' : 's'}</div></div>
+      <div class="v num">#${m.height.toLocaleString()}<small>${ago(m.time)}</small></div></div>`).join('')
+    : '<div class="empty">None yet. Set yours on the Me tab and it is struck into every block you mine, for good.</div>';
+}
 async function renderMempool() {
   const mp = await api('/api/mempool');
   $('xMempool').innerHTML = mp.length ? txTable(mp) : '<div class="empty">Empty — every transaction has been mined.</div>';
+}
+
+// ---------- chain watch ----------
+async function loadWatch() {
+  const w = await api('/api/watch');
+  const ic = { alert: '🚨', warn: '⚠️', info: 'ℹ️' };
+  $('watchWarnings').innerHTML = w.warnings.length
+    ? w.warnings.map((x) => `<div class="net-state ${x.level === 'info' ? '' : 'warn'}"><span class="ic">${ic[x.level]}</span><span><b>${esc(x.title)}</b>${esc(x.text)}</span></div>`).join('')
+    : '<div class="net-state good"><span class="ic">✓</span><span><b>Nothing unusual</b>No payments taken back and no deep forks in the last day.</span></div>';
+  $('watchSub').textContent = w.reorgs.length ? `${w.reorgs.length} fork${w.reorgs.length === 1 ? '' : 's'} in the last day, deepest ${w.deepest}` : '';
+  $('watchUpgrade').textContent = w.upgrade.blocksLeft
+    ? `Next rules start at block #${w.upgrade.height.toLocaleString()}, in about ${w.upgrade.secondsLeft > 172800 ? Math.round(w.upgrade.secondsLeft / 86400) + ' days' : dur(w.upgrade.secondsLeft)}. Everyone needs this version of Groat, or a newer one, before then.` : '';
+  $('watchMiners').innerHTML = w.miners.length ? w.miners.map((m) => `
+    <div class="peer-row"><span class="row">${m.name ? '@' + esc(m.name) : `<span class="mono">${esc(short(m.address, 8))}</span>`}${m.you ? '<span class="tag">YOU</span>' : ''}</span><span class="num">${(m.part * 100).toFixed(m.part < 0.1 ? 1 : 0)}%</span></div>`).join('')
+    : '<div class="empty">No blocks yet</div>';
+  // A payment taken back from you is worth interrupting for, once.
+  for (const n of w.reorgs) for (const p of n.reversed) {
+    if (!p.you || S.takenBack.has(p.txid)) continue;
+    S.takenBack.add(p.txid);
+    toast('A payment to you was taken back', `${coins(p.amount)} ${TK}: check with the payer. See Network, Chain watch.`, 'send', '🚨');
+  }
 }
 
 // ---------- phone pool ----------
@@ -1414,7 +1464,7 @@ function renderNetworkSide() {
   const c = S.peers.filter((p) => p.connected).length;
   $('netSub').textContent = `${c} connected · ${S.peers.length} known`;
   $('peerList').innerHTML = S.peers.length ? S.peers.map((p) => `
-    <div class="peer-row"><span class="row"><span class="dot ${p.connected ? 'on' : ''}"></span><span class="mono">${esc(p.address)}</span>${p.banned ? '<span class="tag">BANNED</span>' : ''}</span>
+    <div class="peer-row"><span class="row"><span class="dot ${p.connected ? 'on' : ''}"></span><span class="mono">${esc(p.address)}</span>${p.banned ? '<span class="tag">BANNED</span>' : ''}${p.connected && p.ready === false ? '<span class="tag" title="This node will be left behind when the rules change">NEEDS UPDATE</span>' : ''}</span>
       <span class="row"><span class="muted num">${p.connected ? '#' + p.height : 'offline'}</span><button class="btn ghost sm" data-unpeer="${esc(p.address)}">Remove</button></span></div>`).join('')
     : '<div class="empty" style="padding:12px 0">No peers yet</div>';
 }
@@ -1445,6 +1495,7 @@ async function showBlock(id) {
     <dt>Target</dt><dd class="mono">${b.header.target}</dd>
     <dt>Nonce</dt><dd>${b.header.nonce.toLocaleString()}</dd>
     <dt>Merkle root</dt><dd class="mono">${b.header.merkleRoot}</dd>
+    ${b.motto ? `<dt>Motto</dt><dd><i>“${esc(b.motto)}”</i></dd>` : ''}
     ${b.height === 0 ? `<dt>Genesis message</dt><dd>${esc(b.txs[0].memo)}</dd>` : ''}
   </dl><h3 style="font-size:15px">Transactions (${b.txs.length})</h3>${txTable(b.txs)}`);
 }
@@ -1463,7 +1514,7 @@ async function showAddress(a) {
   const d = await api('/api/address/' + a);
   openModal(`<h3>Address ${closeBtn}</h3><dl>
     <dt>Address</dt><dd class="mono">${d.address}${d.mine ? '<span class="tag">YOUR WALLET</span>' : ''}</dd>
-    <dt>Balance</dt><dd><b style="font-size:18px">${coins(d.balance)} ${TK}</b></dd><dt>Transactions sent</dt><dd>${d.nonce}</dd>
+    <dt>Balance</dt><dd><b style="font-size:18px">${coins(d.balance)} ${TK}</b>${d.maturing ? ` <span class="muted">${coins(d.maturing)} just mined, not spendable yet</span>` : ''}</dd><dt>Transactions sent</dt><dd>${d.nonce}</dd>
   </dl>${d.pending.length ? `<h3 style="font-size:15px">Pending</h3>${txTable(d.pending, a)}` : ''}
   <h3 style="font-size:15px">History <span class="muted" style="font-size:12px;font-weight:500">latest 100</span></h3>${d.history.length ? txTable(d.history, a) : '<div class="empty">No transactions</div>'}`);
 }
@@ -1520,7 +1571,7 @@ $('newAddr').addEventListener('click', async () => {
 $('maxBtn').addEventListener('click', () => {
   const k = S.wallet.find((w) => w.address === $('fFrom').value);
   const fee = Math.round(parseFloat($('fFee').value || '0') * COIN);
-  if (k) $('fAmount').value = coins(Math.max(0, k.balance - fee)).replace(/,/g, '');
+  if (k) $('fAmount').value = coins(Math.max(0, k.balance - (k.maturing || 0) - fee)).replace(/,/g, '');
 });
 $('sendForm').addEventListener('submit', async (e) => {
   e.preventDefault();
@@ -2008,6 +2059,16 @@ function nameHint() {
   else { h.className = 'hint ok'; h.textContent = `@${v} is free ✨`; }
 }
 $('cName').addEventListener('input', nameHint);
+api('/api/settings').then((s) => { $('mottoIn').value = s.motto || ''; }).catch(() => {});
+$('mottoForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = $('mottoMsg');
+  try {
+    const s = await api('/api/settings', { motto: $('mottoIn').value });
+    $('mottoIn').value = s.motto;
+    msg.className = 'msg ok'; msg.textContent = s.motto ? `The next blocks you mine will carry “${s.motto}”.` : 'Your blocks will carry no motto.';
+  } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
+});
 $('claimForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   const msg = $('claimMsg');

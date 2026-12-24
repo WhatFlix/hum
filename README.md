@@ -144,7 +144,7 @@ No coin is fully "AI-proof": anyone with more money can still buy more computers
 | Piece | Details |
 |---|---|
 | Proof of work | Argon2d (2 MiB, 1 pass) over an 80-byte header. Hash must be ≤ the target. |
-| Block time | 5 s target, difficulty retargets every 20 blocks (max 4× per step). |
+| Block time | 5 s target, difficulty retargets every 20 blocks (max 4× per step); from block 500,000, after every block. |
 | Supply | 0.5 GROAT per block, halving every 21,000,000 blocks (~3 years 4 months) → 21,000,000 GROAT max, all of it mined. Nothing was allocated at launch. 1 GROAT = 10⁸ units. |
 | Keys | **Post-quantum:** ML-DSA-65 signatures (NIST FIPS 204). Any other key type is rejected. Address = `groat` + full 32-byte SHA-256 of the key + 4-byte checksum (typos are rejected). A payment is ~7 KB, so a block holds at most 64 (about 0.45 MB, some 13 payments a second). |
 | Genesis | `genesis.json` defines the first block: chain id `groat-1`, its time and message, and an empty allocation list. It's part of the rules: every node needs the identical file. |
@@ -155,6 +155,34 @@ No coin is fully "AI-proof": anyone with more money can still buy more computers
 | Forks | When two miners find blocks at once, the branch with the most cumulative work wins. The losing node undoes its blocks (balances restored exactly), switches over, and puts their payments back in the mempool to be mined again. |
 | Checkpoints | Each release knows the hashes of some real blocks (`CHECKPOINTS` in `src/config.ts`; 1.0: every 1,000th up to 5,000). A chain that disagrees at one of them is refused, however much work it claims, so old history can't be rewritten or faked for a new node. |
 | Rewrite limit | A node never undoes more than 17,280 of its own blocks (a day) to follow another branch, so between releases nothing older than a day can be rewritten from outside. |
+
+## The rules change at block 500,000
+
+About 29 days after launch, if blocks keep to 5 seconds. The chain, every balance and every address carry on; three rules get better:
+
+- **Difficulty follows every block**, so when a big miner leaves, blocks are back to normal in about 19 minutes, not 79.
+- **Blocks can't be dated before the one they build on**, which closes off timestamp tricks.
+- **Freshly mined coins wait 100 blocks** (about 8 minutes) before they can be spent. Coins people send you never wait.
+
+**Everyone needs this version or a newer one before then.** A node that isn't updated refuses the new blocks and is left
+behind until it is. The Network tab counts down, and marks connected nodes that still need the update.
+
+## Chain watch
+
+**Network → 🔭 Chain watch** looks for what an attack on a small chain looks like: payments that were taken back when the
+network switched branches (with an alarm if one was to you), deep forks, one miner finding most of the blocks, and nodes
+that need updating. After a deep fork the shop till waits for more blocks for a day. It can't stop somebody with
+more mining power than everyone else, but they can't do it quietly. It covers the time since the node last started.
+
+## Mottoes
+
+**Me → Your motto** strikes up to 60 characters into every block your node mines, for good. **Explorer → Mottoes** shows the
+last day's. Phones in your pool strike yours; phones mining for themselves carry none.
+
+## Before a release: new checkpoints
+
+`npm run checkpoints` reads this computer's chain (safe while Groat runs) and prints lines to paste into `CHECKPOINTS` in
+`src/config.ts`. Compare them with a second computer that synced by itself before publishing them.
 
 ## History
 
@@ -413,5 +441,5 @@ Groat is built to survive the power going off at any moment:
   (a "51% attack"); that's true of every proof-of-work coin until it has many miners.
 - Traffic between nodes isn't encrypted. It only carries public chain data, and every block and payment is
   signed and checked, so a snooper can't change anything, only see what's public anyway.
-- Changing anything in `src/config.ts` or `genesis.json` invalidates existing blocks. Delete `Groat Data/blocks.jsonl` and `Groat Data/backups/blocks-copy-*` to start over (keep `wallet.json`).
+- Changing the rules in `src/config.ts` or `genesis.json` invalidates existing blocks, unless the change starts at a future height (as `UPGRADE_HEIGHT` does). Delete `Groat Data/blocks.jsonl` and `Groat Data/backups/blocks-copy-*` to start over (keep `wallet.json`).
 - Mining keeps several processor cores busy (at low priority); use the dashboard's mining power to turn it down.

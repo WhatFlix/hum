@@ -23,6 +23,24 @@ export function isAvatar(s: string): boolean {
   return g.length === 1 && s.length <= 16 && /\p{Extended_Pictographic}|\p{Regional_Indicator}/u.test(s);
 }
 
+/** Longest motto a miner can strike into the blocks it finds. */
+export const MOTTO_MAX = 60;
+
+/**
+ * Cleans up a motto: one line, no invisible or direction-changing characters (they could make text read as something
+ * else), cut to length without splitting an emoji. Mottoes from other miners go through this too before they're shown.
+ */
+export function cleanMotto(raw: unknown): string {
+  const text = String(raw ?? '').replace(/\s+/gu, ' ')
+    .replace(/[\p{Cc}\p{Cs}\p{Co}\p{Cn}\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu, '').trim();
+  let out = '';
+  for (const { segment } of graphemes.segment(text)) {
+    if (out.length + segment.length > MOTTO_MAX) break;
+    out += segment;
+  }
+  return out.trim();
+}
+
 export function claimMemo(name: string, avatar: string): string {
   return `@${name} ${avatar}`;
 }

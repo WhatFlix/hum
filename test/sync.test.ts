@@ -5,7 +5,8 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net';
 import { after, describe, test } from 'node:test';
 import { meetsTarget, powHashBytes, serializeHeader, type Block } from '../src/block.ts';
-import { Chain } from '../src/chain.ts';
+import { Chain, MAX_BITS } from '../src/chain.ts';
+import { CHAIN_ID } from '../src/config.ts';
 import { P2P } from '../src/p2p.ts';
 import { add, cleanupAll, grow, makeBlock, tempChain, tempDir, who } from './helpers.ts';
 
@@ -167,6 +168,32 @@ describe('syncing from a peer', () => {
     const real = await post(orphan);
     assert.equal(real.status, 200);
     assert.equal(real.body.status, 'syncing');
+  });
+
+  test('a made-up difficulty is no way round that: impossible ones are blamed, far too easy ones ignored', async () => {
+    const c = tempChain();
+    grow(c, who().addr, 3);
+    const peer = await serve(tempChain());
+    const { node } = client(c, peer.address);
+    let syncs = 0, blamed = 0;
+    (node as any).syncFrom = async () => { syncs++; };
+    (node as any).bans.punish = () => { blamed++; return false; };
+    const srv = createServer((req, res) => void (node as any).handle(req, res));
+    servers.push(srv);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    const send = async (bits: number, at = c) => {
+      const block = makeBlock(at, who().addr, [], { prevHash: 'ab'.repeat(32), bits });
+      const res = await fetch(`http://127.0.0.1:${(srv.address() as AddressInfo).port}/p2p/block`, {
+        method: 'POST', body: JSON.stringify({ block }), headers: { 'content-type': 'application/json', 'x-groat-chain': CHAIN_ID, 'x-groat-port': peer.address.split(':')[1] },
+      });
+      return [res.status, await res.json()];
+    };
+    for (const bits of [0x2100ffff, 0x217fffff, 0xff7fffff, 0x1f800000, 0]) assert.deepEqual(await send(bits), [400, { error: 'impossible difficulty' }], bits.toString(16));
+    assert.equal(blamed, 5);
+    (c as any).blocks.at(-1).header.bits = 0x1d00ffff; // as if ours had grown far harder
+    assert.deepEqual(await send(MAX_BITS), [200, { status: 'ignored' }]);
+    assert.equal(blamed, 5, 'an easy block is no proof of a bad peer');
+    assert.equal(syncs, 0);
   });
 
   test('headers are served in order from the height asked for', async () => {

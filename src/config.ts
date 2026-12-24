@@ -1,5 +1,5 @@
-// Hum consensus parameters. Changing any of these after you have mined
-// blocks makes the existing chain invalid — delete the data/ folder to restart.
+// Groat's rules. Changing any of these splits you off from everyone else's chain, unless the change
+// starts at a future block height that every node knows about (see UPGRADE_HEIGHT).
 
 export const COIN_NAME = 'Groat';
 export const TICKER = 'GROAT';
@@ -26,7 +26,6 @@ export const START_DIFFICULTY = 16;
 export const INITIAL_REWARD = COIN / 2;
 export const HALVING_INTERVAL = 21_000_000;
 
-/** Post-quantum payments are ~7 KB each, so blocks hold fewer of them (~3.6 MB max, ~100 payments/s). */
 /**
  * Payments per block, reward included (a block rule). A payment is about 7 KB, so a full block is about 450 KB:
  * 64 every 5 seconds is about 13 payments a second, plenty for a town, while a chain stuffed with junk grows
@@ -42,6 +41,23 @@ export const MAX_PENDING_PER_SENDER = 25;
  * miner with most of the hash power could stamp blocks so that difficulty keeps falling (the time-warp attack).
  */
 export const RETARGET_FIX_HEIGHT = 0;
+
+/**
+ * The "steady" upgrade. From this block on, three rules change, together:
+ *   1. difficulty follows every single block (see emaBits in chain.ts) instead of jumping every 20;
+ *   2. a block can't be dated before the block it builds on;
+ *   3. freshly mined coins wait COINBASE_MATURITY blocks before they can be spent.
+ * Blocks before it are judged by the old rules, so the chain and every balance carry on. But a node that hasn't been
+ * updated by then refuses the new blocks and is left behind, so it must be far enough ahead for everyone to update.
+ * (500,000 is about 29 days after launch at 5 s a block.) Never change it once a release carries it and it has passed.
+ */
+export const UPGRADE_HEIGHT = 500_000;
+/** Per-block difficulty: how many seconds late halves the difficulty (or early doubles it). */
+export const EMA_HALFLIFE = 150;
+/** One block's gap counts for at most this many seconds, so a night without power doesn't collapse the difficulty. */
+export const EMA_MAX_GAP = 300;
+/** Blocks a mining reward waits before it can be spent (about 8 minutes): a short fork can then never undo payments made with it. */
+export const COINBASE_MATURITY = 100;
 export const MAX_MEMO_LENGTH = 80;
 /** Blocks may not be timestamped more than this far in the future (seconds). Short, because blocks are fast. */
 export const MAX_FUTURE_DRIFT = 2 * 60;
@@ -70,8 +86,8 @@ export const MAX_TARGET = (1n << 248n) - 1n;
 /**
  * Proof of work: Argon2d (the memory-hard password hash) over the 80-byte header, 2 MiB per guess.
  * Each guess makes data-dependent random reads across its 2 MiB, which fits in an ordinary processor's
- * cache, so everyday PCs and laptops mine at full speed while GPUs, AI accelerators and SHA-256 ASICs
- * lose most of their edge (the same idea as Monero's 2 MiB RandomX scratchpad).
+ * cache, so everyday PCs can mine and SHA-256 machines can't. Graphics cards still have a big lead: a gaming
+ * card was measured about 60 times faster than a 6-core processor (see the whitepaper, section 4).
  */
 export const POW = { algorithm: 'argon2d', memoryKiB: 2048, passes: 1, salt: 'hum-pow-argon2d!' } as const; // salt kept from Hum, which Groat grew out of
 /** Block header version: 2 = Argon2d proof of work. */
