@@ -9,6 +9,13 @@
 //   POST /p2p/tx            announce a new transaction
 //   GET  /p2p/reach?port=N  "can you reach me?": dials the asker's own IP back (never anywhere else)
 //
+// Most home PCs can't be dialled from outside, so nobody could fetch anything from them. These let such a PC do it all
+// over connections it opens itself (nodes that have them say `takes: 1` in their status):
+//   POST /p2p/branch        hands over blocks the other node is missing
+//   GET  /p2p/next?tip=H    answers with the status as soon as the tip isn't H any more (or after 20 s)
+//   GET  /p2p/waiting       ids of the payments waiting to confirm
+//   POST /p2p/waiting       those payments, by id
+//
 // Every request carries x-groat-chain (requests for another chain are refused), x-groat-node
 // (random node id, to detect connecting to ourselves) and x-groat-port (the sender's P2P port,
 // so it can be dialled back).
@@ -56,6 +63,20 @@ export interface PeerState {
   /** rounds in a row that it stopped answering while we synced from it, and when it may have another go */
   stalls?: number;
   syncAfter?: number;
+  /** when it last answered something we asked: only such peers are passed on to others */
+  answered?: number;
+  /** it has /p2p/branch, /p2p/next and /p2p/waiting */
+  takes?: boolean;
+  /** it says it's an always-on node for anyone to join through (public-node.ts) */
+  isPublic?: boolean;
+  /** checks in a row that found it behind us; when we may hand it blocks again; and whether we are */
+  behind?: number;
+  giveAfter?: number;
+  giving?: boolean;
+  /** we have a /p2p/next request open with it */
+  watching?: boolean;
+  /** the digest of its waiting payments that we last looked at */
+  looked?: string;
 }
 
 interface Options {
@@ -63,6 +84,8 @@ interface Options {
   port: number;
   dataDir: string;
   seeds: string[];
+  /** An always-on node for anyone to join through: tells peers so. */
+  isPublic?: boolean;
   /** Extra public pages on this port (the pocket wallet, see pocket.ts). Returns true if it answered. */
   pages?: { handle(req: IncomingMessage, res: ServerResponse, url: URL, ctx: { punish(points: number, reason: string): void }): boolean };
 }
@@ -95,17 +118,32 @@ const MAX_BLIND_BLOCKS = 500;
 const STRAY_BLOCK_EASE = 64n;
 /** Request body caps by route: everything but a block is small. */
 // A full block (64 payments of about 7.5 KB) is about 0.5 MB: twice that is plenty.
-const BODY_LIMIT: Record<string, number> = { '/p2p/block': 1_000_000, '/p2p/tx': 32_000, '/p2p/locate': 16_000 };
+const BODY_LIMIT: Record<string, number> = { '/p2p/block': 1_000_000, '/p2p/tx': 32_000, '/p2p/locate': 16_000, '/p2p/branch': 6_000_000, '/p2p/waiting': 16_000 };
 const REPLY_LIMIT = { blocks: 8_000_000, other: 1_000_000 };
 /** Rate-limit cost of each route (bucket: 30/s, burst 120). Sending blocks is the expensive one. */
 const COST: Record<string, number> = {
   // 8, plus up to 12 more for a big reply (see BIG_REPLY): 5,000 near-empty blocks in one go must fit in the burst
   '/p2p/blocks': 8, '/p2p/headers': 5, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30,
+  '/p2p/branch': 10, '/p2p/waiting': 3,
   // phone mining: a found block costs the node a proof-of-work check; work is fetched every few seconds
   '/wallet/api/found': 10, '/wallet/api/work': 2,
   // reads up to 50 payments, which may have to come back from the disk
   '/wallet/api/account': 3,
 };
+
+/** Blocks handed over at once: a batch when only adding to a chain, more when a competing branch must be whole to win. */
+const MAX_HANDED = 2_000;
+const MAX_HANDED_BYTES = 3_500_000;
+/** Senders whose handed-over blocks may be on their way in at the same time (they're held in memory). */
+const MAX_HANDING = 4;
+/** How long /p2p/next waits, how many may wait at once, and how many of those one sender may have. */
+const NEXT_WAIT = 20_000;
+const MAX_WAITERS = 64;
+const WAITERS_PER_IP = 3;
+/** Nodes we keep a /p2p/next request open with. */
+const MAX_WATCHED = 8;
+/** Waiting payments fetched at a time (about 7.5 KB each). */
+const FETCH_TXS = 50;
 
 const BIG_REPLY = 12 / 4_000_000; // extra cost per byte of blocks sent
 
@@ -133,6 +171,8 @@ export class P2P {
   private readonly selfAddresses = new Set<string>();
   private server?: Server;
   private syncing = false;
+  private readonly handing = new Set<string>(); // who is handing us blocks
+  private readonly waiters = new Map<string, number>(); // /p2p/next requests being held, per sender
   /** When a block from each peer last made us sync (a flood of such blocks mustn't keep restarting it). */
   private readonly syncTriggered = new Map<string, number>();
   /** Peers whose branch we refused (too deep to follow), by the tip we refused, so it's logged once, not every round. */
@@ -331,7 +371,7 @@ export class P2P {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: 'error',
-      signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : path === '/p2p/block' ? 30_000 : path.startsWith('/p2p/headers') ? 15_000 : 5_000),
+      signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : path === '/p2p/block' ? 30_000 : path === '/p2p/branch' ? 60_000 : path.startsWith('/p2p/next') ? NEXT_WAIT + 5_000 : path.startsWith('/p2p/headers') ? 15_000 : 5_000),
     });
     const said = Date.parse(res.headers.get('date') ?? '');
     const known = this.peers.get(address);
@@ -348,10 +388,10 @@ export class P2P {
   }
 
   /** request(), for a long download: a peer that asks us to slow down is waited for, not blamed. */
-  private async patiently(address: string, path: string, deadline: number): Promise<any> {
+  private async patiently(address: string, path: string, deadline: number, body?: unknown): Promise<any> {
     for (let tries = 0; ; tries++) {
       try {
-        return await this.request(address, path);
+        return await this.request(address, path, body);
       } catch (e: any) {
         if (e?.status !== 429 || tries >= BUSY_RETRIES || Date.now() > deadline) throw e;
         await new Promise((r) => setTimeout(r, 1_500));
@@ -379,7 +419,9 @@ export class P2P {
     if (p.failures) p.heard = undefined; // it may have restarted and forgotten what it was waiting to confirm
     p.failures = 0;
     p.nextTry = 0;
-    p.lastSeen = Date.now();
+    p.lastSeen = p.answered = Date.now();
+    p.takes = status?.takes === 1;
+    p.isPublic = status?.public === true;
     if (Number.isSafeInteger(status?.height)) p.height = status.height;
     p.upgradeHeight = Number.isSafeInteger(status?.upgradeHeight) ? status.upgradeHeight : null;
     if (typeof status?.tipHash === 'string') p.tipHash = status.tipHash.slice(0, 64);
@@ -501,6 +543,11 @@ export class P2P {
           if (typeof st.yourIp === 'string' && isPublicIp(splitHostPort(p.address).host)) this.voteIp(splitHostPort(p.address).host, st.yourIp);
           if (typeof st.work === 'string' && /^\d{1,80}$/.test(st.work) && BigInt(st.work) > this.chain.totalWork) await this.syncFrom(p);
           this.announceWaiting(p);
+          if (p.takes) {
+            void this.watch(p);
+            await this.fetchWaiting(p, st.waiting);
+            this.noticeBehind(p, st);
+          }
           if (this.ticks % 12 === 1) {
             const list = await this.request(p.address, '/p2p/peers');
             if (Array.isArray(list)) for (const a of list.slice(0, 32)) this.addPeer(a, { source: 'network', sourceIp: splitHostPort(p.address).host });
@@ -774,6 +821,184 @@ export class P2P {
     }
   }
 
+  // ---- for a PC nobody can dial ---------------------------------------------------
+
+  /** A peer that can dial us fetches what it's missing within seconds. One that stays behind can't, so it's handed over. */
+  private noticeBehind(p: PeerState, st: any) {
+    const less = typeof st.work === 'string' && /^\d{1,80}$/.test(st.work) && BigInt(st.work) < this.chain.totalWork;
+    p.behind = less && st.tipHash !== this.chain.tip.header.prevHash ? (p.behind ?? 0) + 1 : 0;
+    if (p.behind >= 2) void this.handOver(p);
+  }
+
+  /** Sends a peer the blocks it's missing, a batch at a time, until it has our chain. */
+  async handOver(p: PeerState) {
+    if (p.giving || Date.now() < (p.giveAfter ?? 0)) return;
+    p.giving = true;
+    const deadline = Date.now() + SYNC_DEADLINE;
+    let given = 0;
+    try {
+      while (Date.now() < deadline) {
+        const st = await this.request(p.address, '/p2p/status');
+        const theirs = BigInt(st.work);
+        if (theirs >= this.chain.totalWork) break;
+        const { height: fork } = await this.request(p.address, '/p2p/locate', { locator: this.chain.locator() });
+        if (!Number.isSafeInteger(fork) || fork < 0 || fork >= this.chain.height) break;
+        const blocks: Block[] = [];
+        let bytes = 0;
+        // A competing branch only counts once it has more work than theirs, so that much has to go in one piece.
+        for (let h = fork + 1; h <= this.chain.height && blocks.length < MAX_HANDED && bytes < MAX_HANDED_BYTES; h++) {
+          if (blocks.length >= SYNC_BATCH && this.chain.work[h - 1] > theirs) break;
+          blocks.push(this.chain.blocks[h]);
+          bytes += 300 + this.chain.txCountAt(h) * 7_200;
+        }
+        if (this.chain.work[fork + blocks.length] <= theirs) {
+          this.log(`${p.address} is on another branch, too long to hand ours over in one go. Open this PC to the internet so it can fetch it`);
+          p.giveAfter = Date.now() + 10 * 60_000;
+          return;
+        }
+        const r = await this.patiently(p.address, '/p2p/branch', deadline, { blocks });
+        if (Number.isSafeInteger(r?.height)) p.height = r.height;
+        given += blocks.length;
+      }
+      p.behind = 0;
+      if (given) this.log(`handed ${given} block(s) to ${p.address}, which can't fetch them from here`);
+    } catch (e: any) {
+      p.giveAfter = Date.now() + 15_000; // e.g. it's busy with someone else's
+      if (e?.status && e.status !== 429 && e.status !== 409) this.log(`${p.address} didn't take our blocks: ${e.message}`);
+    } finally {
+      p.giving = false;
+    }
+  }
+
+  /** Keeps a request open with a peer, which it answers the moment it has a new block. Not needed if peers can dial us. */
+  private async watch(p: PeerState) {
+    if (p.watching || this.reach?.reachable || [...this.peers.values()].filter((x) => x.watching).length >= MAX_WATCHED) return;
+    p.watching = true;
+    try {
+      while (this.peers.get(p.address) === p && this.usable(p) && !this.reach?.reachable) {
+        const st = await this.request(p.address, `/p2p/next?tip=${this.chain.tip.hash}`);
+        this.markAlive(p, st);
+        const more = typeof st.work === 'string' && /^\d{1,80}$/.test(st.work) && BigInt(st.work) > this.chain.totalWork;
+        if (more) await this.syncFrom(p);
+        // Never a busy loop, whatever it answers; and if we still differ (it's behind, or we're syncing), give it a moment.
+        await new Promise((r) => setTimeout(r, p.tipHash === this.chain.tip.hash ? 100 : 1_000));
+      }
+    } catch { /* the regular check every 5 seconds carries on, and starts this again */ } finally {
+      p.watching = false;
+    }
+  }
+
+  /** A short summary that changes when the waiting payments do. */
+  private waitingDigest(): string {
+    let last = '';
+    for (const id of this.chain.mempool.keys()) last = id;
+    return last && `${this.chain.mempool.size}:${last.slice(0, 16)}`;
+  }
+
+  /** Fetches payments waiting at a peer that we don't have: it can't send them if it can't dial us. */
+  async fetchWaiting(p: PeerState, digest: unknown) {
+    if (this.ticks % 12 === 0) p.looked = undefined; // one that didn't fit yet may fit now
+    if (typeof digest !== 'string' || !digest || digest === p.looked || digest === this.waitingDigest()) return;
+    if (p.height > this.chain.height + 5) return; // we're still catching up: we can't judge them yet
+    p.looked = digest.slice(0, 100);
+    const ids = await this.request(p.address, '/p2p/waiting');
+    if (!Array.isArray(ids)) return;
+    const missing = ids.slice(0, 10_000).filter((id) => typeof id === 'string' && /^[0-9a-f]{64}$/.test(id) && !this.chain.mempool.has(id) && !this.chain.txIndex.has(id)).slice(0, 500);
+    for (let i = 0; i < missing.length; i += FETCH_TXS) {
+      const asked = new Set(missing.slice(i, i + FETCH_TXS));
+      const txs = await this.request(p.address, '/p2p/waiting', { ids: [...asked] });
+      if (!Array.isArray(txs)) return;
+      for (const tx of txs.slice(0, FETCH_TXS)) {
+        let id = '';
+        try { id = txId(tx); } catch { /* malformed */ }
+        if (!asked.has(id)) return this.punishPeer(p, 20, 'sent payments we did not ask for');
+        const r = this.chain.submitTx(tx);
+        if ('error' in r) {
+          if (/signature|malformed|invalid|public key/i.test(r.error)) return this.punishPeer(p, 50, `bad transaction: ${r.error}`);
+          continue;
+        }
+        (p.heard ??= new Set()).add(id); // it has this one
+        this.broadcastTx(this.chain.mempool.get(r.txid)!, p.address);
+      }
+    }
+  }
+
+  /** Blocks handed to us by a node we can't dial. Checked exactly as if we had fetched them. */
+  private async takeBranch(raw: unknown, ip: string, sender?: string): Promise<{ status: number; body: unknown }> {
+    const no = (status: number, error: string) => ({ status, body: { error } });
+    if (!Array.isArray(raw) || !raw.length || raw.length > MAX_HANDED || !Chain.hashOf(raw[0])) {
+      this.bans.punish(ip, 20, 'handed over something that is not blocks');
+      return no(400, 'not a list of blocks');
+    }
+    if (this.syncing) return no(429, 'busy with another node\'s blocks');
+    this.syncing = true;
+    try {
+      const chain = this.chain;
+      const prevHash = raw[0].header.prevHash;
+      const fork = chain.heightOf.get(prevHash);
+      if (fork === undefined) return no(409, 'these blocks do not follow on from ours');
+      const refusal = chain.reorgRefusal(fork);
+      if (refusal) {
+        if (refusal.invalid) this.bans.punish(ip, 100, refusal.error);
+        return no(409, refusal.error);
+      }
+      const LIGHT = 'no more work than our chain';
+      const checked = await checkBatch(raw, prevHash, (headers) => {
+        const at = (h: number) => (h <= fork ? chain.blocks[h].header : headers[h - fork - 1]);
+        const limit = Math.floor(Date.now() / 1000) + MAX_FUTURE_DRIFT;
+        let work = chain.work[fork];
+        for (const [i, hd] of headers.entries()) {
+          if (hd.bits !== retargetBits(fork + 1 + i, at, chain.upgradeHeight)) return `wrong difficulty at block ${fork + 1 + i}`;
+          if (hd.time > limit) return LATER;
+          work += workForBits(hd.bits);
+        }
+        return work > chain.totalWork ? null : LIGHT;
+      });
+      if ('problem' in checked) {
+        // Both can happen to an honest node: our chain grew meanwhile, or its clock is a little ahead of ours.
+        if (checked.problem === LIGHT || checked.problem === LATER) return no(409, checked.problem);
+        this.bans.punish(ip, 100, `handed over an invalid block (${checked.problem})`);
+        return no(400, checked.problem);
+      }
+      const before = chain.height;
+      const r = chain.tryReorg(checked.blocks, true);
+      if (r.error) {
+        if (r.invalid) this.bans.punish(ip, 100, r.error);
+        return no(r.invalid ? 400 : r.later ? 503 : 409, r.error);
+      }
+      this.log(`handed over by ${sender ?? ip}: height ${before} → ${chain.height}${r.disconnected ? `, replaced our last ${r.disconnected} block(s)` : ''}`);
+      this.broadcastBlock(chain.tip, sender);
+      for (const tx of r.restored ?? []) this.broadcastTx(tx);
+      return { status: 200, body: { status: 'accepted', height: chain.height } };
+    } finally {
+      this.syncing = false;
+    }
+  }
+
+  /** Resolves when our tip isn't `tip` any more, the asker leaves, or time is up. */
+  private async tipChange(tip: string, res: ServerResponse) {
+    for (const until = Date.now() + NEXT_WAIT; this.chain.tip.hash === tip && !res.destroyed && Date.now() < until;) await new Promise((r) => setTimeout(r, 100));
+  }
+
+  /** Nodes heard from in the last minute, whichever side opened the connection. */
+  connections(): number {
+    return [...this.peers.values()].filter((p) => Date.now() - p.lastSeen < 60_000).length;
+  }
+
+  /** An always-on public node that you added yourself and that answers now: friends can join through it instead of through us. */
+  publicNode(): string | null {
+    return [...this.peers.values()].find((p) => p.manual && p.isPublic && !p.failures && Date.now() - p.lastSeen < 60_000)?.address ?? null;
+  }
+
+  private status(ip: string) {
+    const chain = this.chain;
+    return {
+      chainId: CHAIN_ID, genesis: chain.blocks[0].hash, height: chain.height,
+      tipHash: chain.tip.hash, work: chain.totalWork.toString(), nodeId: this.nodeId, yourIp: ip,
+      upgradeHeight: chain.upgradeHeight, takes: 1, waiting: this.waitingDigest(), ...(this.opts.isPublic ? { public: true } : {}),
+    };
+  }
+
   /** The peer switched to another branch while we were downloading: ask again shortly. A little blame, so nobody can keep doing it. */
   private movedOn(p: PeerState) {
     this.punishPeer(p, 2, 'switched to another branch while we synced from it');
@@ -824,12 +1049,20 @@ export class P2P {
     if (busy > PER_IP_REQUESTS) return reply(res, 429, { error: 'slow down' }, true);
     this.active.set(ip, busy);
     res.once('close', () => { const n = (this.active.get(ip) ?? 1) - 1; if (n > 0) this.active.set(ip, n); else this.active.delete(ip); });
-    if (browser && (url.pathname === '/p2p/block' || url.pathname === '/p2p/locate')) return reply(res, 403, { error: 'for nodes only' }, true);
+    if (browser && ['/p2p/block', '/p2p/locate', '/p2p/branch', '/p2p/next', '/p2p/waiting'].includes(url.pathname)) return reply(res, 403, { error: 'for nodes only' }, true);
     if (this.opts.pages?.handle(req, res, url, { punish: blame })) return;
     if (req.headers['x-groat-node'] === this.nodeId) return reply(res, 409, { error: 'self' });
     // Old nodes don't send x-groat-chain; anything else must match.
     if (chainHeader !== undefined && chainHeader !== CHAIN_ID) return reply(res, 400, { error: `this node runs ${CHAIN_ID}` }, true);
 
+    // Handed-over blocks are big: turned away before they're read if there's no room for them now.
+    if (url.pathname === '/p2p/branch') {
+      const key = senderKey(ip);
+      if (chainHeader !== CHAIN_ID) return reply(res, 400, { error: 'for nodes only' }, true);
+      if (this.syncing || this.handing.has(key) || this.handing.size >= MAX_HANDING) return reply(res, 429, { error: 'slow down' }, true);
+      this.handing.add(key);
+      res.once('close', () => this.handing.delete(key));
+    }
     let body: any;
     if (req.method === 'POST') {
       const limit = BODY_LIMIT[url.pathname];
@@ -847,11 +1080,31 @@ export class P2P {
 
     switch (`${req.method} ${url.pathname}`) {
       case 'GET /p2p/status':
-        return reply(res, 200, {
-          chainId: CHAIN_ID, genesis: chain.blocks[0].hash, height: chain.height,
-          tipHash: chain.tip.hash, work: chain.totalWork.toString(), nodeId: this.nodeId, yourIp: ip,
-          upgradeHeight: chain.upgradeHeight,
-        });
+        return reply(res, 200, this.status(ip));
+      case 'GET /p2p/next': {
+        const key = senderKey(ip);
+        const mine = this.waiters.get(key) ?? 0;
+        const all = [...this.waiters.values()].reduce((s, n) => s + n, 0);
+        if (mine >= WAITERS_PER_IP || all >= MAX_WAITERS) return reply(res, 429, { error: 'slow down' });
+        this.waiters.set(key, mine + 1);
+        try { await this.tipChange(String(url.searchParams.get('tip')), res); } finally {
+          const n = (this.waiters.get(key) ?? 1) - 1;
+          if (n > 0) this.waiters.set(key, n); else this.waiters.delete(key);
+        }
+        return reply(res, 200, this.status(ip));
+      }
+      case 'GET /p2p/waiting':
+        return reply(res, 200, [...chain.mempool.keys()]);
+      case 'POST /p2p/waiting': {
+        const ids: unknown[] = Array.isArray(body?.ids) ? body.ids.slice(0, FETCH_TXS) : [];
+        const txs = ids.map((id) => chain.mempool.get(String(id))).filter((tx) => tx !== undefined);
+        this.limiter.charge(ip, txs.length * 7_200 * BIG_REPLY);
+        return reply(res, 200, txs);
+      }
+      case 'POST /p2p/branch': {
+        const r = await this.takeBranch(body?.blocks, ip, sender);
+        return reply(res, r.status, r.body);
+      }
       case 'GET /p2p/reach': {
         // Dial the asker's own address back: tells it whether the internet can reach it.
         // Only ever the IP this request came from, so nobody can aim us at someone else.
@@ -866,11 +1119,12 @@ export class P2P {
         return reply(res, 200, { ip, port, reachable });
       }
       case 'GET /p2p/peers': {
-        // Share peers that answered recently. Home-network addresses only go to home-network askers.
+        // Share peers that answered us recently: one that only ever calls us can't be dialled, so its address is
+        // no use to anyone (and is somebody's home). Home-network addresses only go to home-network askers.
         const now = Date.now();
         const local = isPrivateIp(ip) || isLoopback(ip);
         return reply(res, 200, [...this.peers.values()]
-          .filter((p) => now - p.lastSeen < 60_000 && (local || isPublicIp(splitHostPort(p.address).host)))
+          .filter((p) => now - (p.answered ?? 0) < 60_000 && (local || isPublicIp(splitHostPort(p.address).host)))
           .map((p) => p.address).slice(0, 32));
       }
       case 'POST /p2p/locate':
@@ -1017,7 +1271,10 @@ export async function checkBatch(
   // Cheap checks first (difficulty, clock): a bad batch is turned away before any proof of work is computed.
   const problem = checkHeaders?.(blocks.map((b) => b.header));
   if (problem) return { problem };
-  const pow = await Promise.all(blocks.map((b) => powHashAsync(b.header)));
+  // One block first, so made-up ones are turned away for the price of a single hash.
+  const first = await powHashAsync(blocks[0].header);
+  if (!meetsTarget(first.toString('hex'), blocks[0].header.bits)) return { problem: 'proof of work does not meet the target' };
+  const pow = [first, ...(await Promise.all(blocks.slice(1).map((b) => powHashAsync(b.header))))];
   for (const [i, h] of pow.entries()) if (!meetsTarget(h.toString('hex'), blocks[i].header.bits)) return { problem: 'proof of work does not meet the target' };
   return { blocks, bytes };
 }

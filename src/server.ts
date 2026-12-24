@@ -499,6 +499,7 @@ const routes: Record<string, Handler> = {
     reach: p2p.reach,
     tunnel: settings.openToInternet ? tunnelUrl() : null,
     bans: p2p.bans.list().length,
+    publicNode: p2p.publicNode(),
   }),
   // The pocket wallet (pocket.ts) runs on the network port. The phone should always open it from the same
   // address, because a browser keeps the wallet per address: the internet (IPv6) one works at home and away.
@@ -823,8 +824,10 @@ class HttpError extends Error {
 let lastShare = '';
 async function shareForFriend() {
   await p2p.v6Ready;
-  let invite: string[] = [];
-  if (settings.openToInternet) {
+  // Friends join through an always-on public node if you're connected to one: your home address then stays private.
+  const via = p2p.publicNode();
+  let invite: string[] = via ? [via] : [];
+  if (!via && settings.openToInternet) {
     const ip = mapper.status.state === 'open' && !mapper.status.cgnat ? mapper.status.externalIp : p2p.publicIp;
     const v4 = ip && !ip.includes(':') ? `${ip}:${p2p.port}` : '';
     invite = v4 ? [v4] : p2p.ipv6Addresses().slice(0, 1);
@@ -832,7 +835,7 @@ async function shareForFriend() {
   const r = await makeSharePackage(invite);
   lastShare = r.path;
   console.log(`Friend package written to ${r.path}`);
-  return r;
+  return { ...r, via };
 }
 
 // ---- server --------------------------------------------------------------------
