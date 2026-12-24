@@ -49,10 +49,7 @@
     background: rgba(6,7,11,.72); backdrop-filter: blur(18px) saturate(140%); border-bottom: 1px solid var(--line);
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 750; font-size: 17px; letter-spacing: .2px; white-space: nowrap; }
-  .gem { width: 26px; height: 26px; position: relative; }
-  .gem i { position: absolute; inset: 3px; border-radius: 6px; transform: rotate(45deg); background: conic-gradient(from 0deg, var(--accent), var(--accent2), var(--violet), var(--accent)); animation: spin 8s linear infinite; box-shadow: 0 0 22px rgba(var(--acc),.55); }
-  .gem i::after { content: ""; position: absolute; inset: 5px; border-radius: 3px; background: var(--bg); }
-  @keyframes spin { to { transform: rotate(405deg); } }
+  .gem { width: 26px; height: 26px; flex: none; fill: var(--accent); filter: drop-shadow(0 0 9px rgba(var(--acc),.5)); }
   .qs { font-size: 11px; font-weight: 700; letter-spacing: .6px; padding: 3px 9px; border-radius: 99px; color: var(--cyan);
     background: rgba(var(--sec),.08); border: 1px solid rgba(var(--sec),.35); box-shadow: 0 0 18px -6px var(--cyan); white-space: nowrap; }
   .qs.fair { color: var(--accent2); background: rgba(var(--acc),.08); border-color: rgba(var(--acc),.4); box-shadow: 0 0 18px -6px var(--accent); margin-left: 6px; }
@@ -375,7 +372,7 @@
 </head>
 <body>
 <header>
-  <div class="brand"><div class="gem"><i></i></div><span class="coin-name">Groat</span> <small class="tk">GROAT</small><span class="badges"><span class="qs" title="Every payment is signed with ML-DSA-65 (NIST FIPS 204), a post-quantum signature scheme">⚛ QUANTUM-SAFE</span><span class="qs fair" title="Mined with Argon2d, 2 MiB of memory per guess: Bitcoin mining machines (ASICs) can't run it; processors and graphics cards can">⛏ MEMORY-HARD</span></span></div>
+  <div class="brand"><svg class="gem" viewBox="-42 -42 84 84" aria-hidden="true"><path d="M42 0 0 42-42 0 0-42 20-22 11.16-13.16 0-24.3-24.3 0 0 24.3 12.3 12 3 12 3 0Z"/></svg><span class="coin-name">Groat</span> <small class="tk">GROAT</small><span class="badges"><span class="qs" title="Every payment is signed with ML-DSA-65 (NIST FIPS 204), a post-quantum signature scheme">⚛ QUANTUM-SAFE</span><span class="qs fair" title="Mined with Argon2d, 2 MiB of memory per guess: Bitcoin mining machines (ASICs) can't run it; processors and graphics cards can">⛏ MEMORY-HARD</span></span></div>
   <nav id="nav">
     <button data-view="dash" class="on"><span class="full">Dashboard</span><span class="short">Home</span></button>
     <button data-view="wallet">Wallet</button>
