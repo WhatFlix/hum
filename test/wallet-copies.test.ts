@@ -328,3 +328,49 @@ test('after a reset with the words nothing asks for another password any more', 
   assert.ok(!again.notices.some((n) => /enter its password/.test(n)), again.notices.join('\n'));
   assert.ok(again.notices.some((n) => n.includes(w.main.address.slice(-6))), 'the other wallet is still named');
 });
+
+for (const lost of ['missing', 'damaged']) {
+  test(`a replaced password stays out even when its other copies have been cleared away (${lost})`, () => {
+    const { words } = made();
+    const file = join(tempDir(), 'wallet.json');
+    const w = new Wallet(file);
+    assert.ok(w.restorePhrase(words, never).replaced);
+    w.setPassword(OLD);
+    const locked = new Wallet(file);
+    locked.resetWithPhrase(words);
+    locked.create('newer');
+    locked.setPassword(PW);
+    for (let i = 0; i < 33; i++) { locked.create(`k${i}`); const t = Date.now(); while (Date.now() < t + 2); }
+    if (lost === 'damaged') { cut(file); cut(`${file}.bak`); } else gone(file);
+    const again = new Wallet(file);
+    assert.ok(!again.notices.some((n) => /enter its password/.test(n)), again.notices.join('\n'));
+    assert.throws(() => again.unlock(OLD), /wrong password.*if you have changed the password since, use the new one/);
+    again.unlock(PW);
+    assert.ok(again.keys.some((k) => k.label === 'newer'));
+    new Wallet(file).unlock(PW);
+  });
+}
+
+for (const lost of ['missing', 'damaged']) {
+  test(`a password that fits a copy taken for an earlier one says which files to move, and that works (${lost})`, () => {
+    // This wallet imported the other one's keys, so they share an address, and the other one's copy has the higher number.
+    const { w, file } = made();
+    w.setPassword(PW);
+    const stranger = made().w;
+    w.importBackup(JSON.parse(read(stranger.file)), '', never);
+    w.create('newer');
+    for (let i = 0; i < 9; i++) stranger.create(`s${i}`);
+    stranger.setPassword(OTHER);
+    const name = dated(1);
+    put(w, name, read(stranger.file).replace(/"saves": \d+/, '"saves": 900'));
+    if (lost === 'damaged') { cut(file); cut(`${file}.bak`); } else gone(file);
+    const again = new Wallet(file);
+    assert.ok(!again.notices.some((n) => /enter its password/.test(n)), again.notices.join('\n'));
+    assert.throws(() => again.unlock(PW), (e: Error) => /wrong password/.test(e.message) && e.message.includes(name) && /move/.test(e.message));
+    assert.throws(() => again.unlock('not this either'), (e: Error) => e.message === 'wrong password');
+    fs.rmSync(join(w.backupDir, name));
+    const own = new Wallet(file);
+    own.unlock(PW);
+    assert.ok(own.keys.some((k) => k.label === 'newer'));
+  });
+}

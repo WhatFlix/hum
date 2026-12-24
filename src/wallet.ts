@@ -463,8 +463,25 @@ export class Wallet {
   private otherWallets(used: Copy, all: Copy[], canOpen = false) {
     const others = this.strangers(used, all);
     if (!others.length) return;
+    const replaced = this.replaced(all);
     const ends = [...new Set(others.map((c) => String(c.value.keys.find((k: any) => named({ keys: [k] }).length)?.address).slice(-6)))];
-    this.notice(`The backups folder also has ${others.length === 1 ? 'a copy' : 'copies'} of a different wallet, with the address ending ${ends.slice(0, 5).join(' or ')}${ends.length > 5 ? ' and more' : ''}: ${basename(others[0].file)}${others.length > 1 ? ` and ${others.length - 1} more` : ''}. If that one is yours and the one shown here isn't, ${!this.locked ? 'import that file' : !canOpen ? 'unlock this one, then import that file' : others.some((c) => isLocked(c.value)) ? TRY_ITS_PASSWORD : `move the locked copies of the one shown here, such as ${used.file}, out of the backups folder and start Groat again`}.`);
+    this.notice(`The backups folder also has ${others.length === 1 ? 'a copy' : 'copies'} of a different wallet, with the address ending ${ends.slice(0, 5).join(' or ')}${ends.length > 5 ? ' and more' : ''}: ${basename(others[0].file)}${others.length > 1 ? ` and ${others.length - 1} more` : ''}. If that one is yours and the one shown here isn't, ${!this.locked ? 'import that file' : !canOpen ? 'unlock this one, then import that file' : others.some((c) => isLocked(c.value) && !replaced.has(c.value.lock.salt)) ? TRY_ITS_PASSWORD : `move the locked copies of the one shown here, such as ${used.file}, out of the backups folder and start Groat again`}.`);
+  }
+
+  /**
+   * The locks of passwords that were replaced. The copies that show it are cleared away in time, but the file a reset with
+   * the words sets aside is not.
+   */
+  private replaced(all: Copy[]): Set<string> {
+    const out = replacedLocks(all.filter((c) => isLocked(c.value)));
+    const dir = dirname(this.file);
+    try {
+      for (const f of readdirSync(dir)) {
+        const v = f.startsWith(`${basename(this.file)}.forgotten-`) ? parsed(join(dir, f)) : undefined;
+        if (isLocked(v)) out.add(v.lock.salt);
+      }
+    } catch { /* the copies have to do */ }
+    return out;
   }
 
   /** The dated copies of other wallets than this copy's: those that share no address with it. */
@@ -574,7 +591,7 @@ export class Wallet {
     const later = (c: Copy) => sound(c.value) && savesOf(first.value) > 0 && savesOf(c.value) > savesOf(first.value) && share(first.value, c.value);
     const latest = all.filter(later).sort((a, b) => savesOf(b.value) - savesOf(a.value))[0];
     const strangers = !sure && !intact(twin);
-    const replaced = replacedLocks(all);
+    const replaced = this.replaced(all);
     const others = all.filter((c) => !same.includes(c) && (whole ? (later(c) && salt(c) === salt(latest)) || (strangers && !replaced.has(salt(c)) && !share(first.value, c.value)) : same.length === 1));
     const keys = new Map<string, Buffer>(); // making a key takes half a second, and most copies share one
     const open = (copy: Copy): { lock: Lock; text: string } => {
@@ -605,6 +622,14 @@ export class Wallet {
         const ahead = copies.slice(0, copies.indexOf(c)).filter((o) => this.isDated(o) && isLocked(o.value) && lockOf(o) !== lockOf(c)).map((o) => o.file);
         const names = ahead.length > 5 ? `${ahead.slice(0, 5).join(', ')} and ${ahead.length - 5} more` : ahead.join(', ');
         throw new Error(`${WRONG} for the newest ${ahead.length === 1 ? 'copy' : 'copies'} of this wallet: ${names}. ${isLocked(c.value) ? 'It does open an earlier copy, so if you have changed the password since, use the new one' : 'An earlier copy has no password'}. If you put ${ahead.length === 1 ? 'that file' : 'any of those files'} there from another computer, move ${ahead.length === 1 ? 'it' : 'them'} out of the backups folder and start Groat again.`);
+      }
+      // The password of a copy passed over because a later one seems to have replaced it. That can't be told from another
+      // wallet's copy in front that shares an address with this one, so say what to do then.
+      const passed = strangers ? all.find((c) => !same.includes(c) && replaced.has(salt(c)) && !share(first.value, c.value) && opens(c)) : undefined;
+      if (passed) {
+        const ahead = all.slice(0, all.indexOf(passed)).filter((c) => this.isDated(c) && salt(c) !== salt(passed)).map((c) => c.file);
+        const names = ahead.length > 5 ? `${ahead.slice(0, 5).join(', ')} and ${ahead.length - 5} more` : ahead.join(', ');
+        throw new Error(`${WRONG} for the newest ${ahead.length === 1 ? 'copy' : 'copies'} in the backups folder: ${names}. It does open an earlier copy, so if you have changed the password since, use the new one. Only if ${ahead.length === 1 ? "that file isn't your wallet's, move it" : "some of those files aren't your wallet's, move those"} out of the backups folder and start Groat again.`);
       }
       // It may be a different wallet's, in front of the owner's own copies without a password. Those aren't opened by themselves.
       if (!sure && this.isDated(first) && this.strangers(first, copies).some((c) => !isLocked(c.value) && usable(c.value))) {
