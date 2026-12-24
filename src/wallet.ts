@@ -128,6 +128,9 @@ const addressesOf = (v: any): string[] => (isLocked(v) ? v.keys.map((k) => k?.ad
 const share = (a: any, b: any): boolean => { const has = new Set(addressesOf(a)); return addressesOf(b).some((x) => has.has(x)); };
 const covers = (a: any, b: any): boolean => { const has = new Set(addressesOf(a)); return addressesOf(b).every((x) => has.has(x)); };
 
+/** The part of each address that every prefix has in common (copies from Hum have "hum…" ones), without working any out. */
+const named = (v: any): string[] => (Array.isArray(v?.keys) ? v.keys.map((k: any) => String(k?.address ?? '').slice(-72, -8)).filter((a: string) => a.length === 64) : []);
+
 /** Whether these words make this key at the number it says. */
 const makes = (phrase: Buffer | undefined, k: WalletKey): boolean => (
   !!phrase && Number.isInteger(k.index) && k.index! >= 0 && derivedKeyPair(phrase, k.index!).publicKey === k.publicKey);
@@ -199,6 +202,8 @@ export class Wallet {
   private newest: Copy | undefined;
   /** Dated copies without a save number that may be newer than the numbered ones, but don't hold everything those do. */
   private doubt: Copy[] = [];
+  /** The addresses in each dated copy, so that they aren't all read again at every save. */
+  private seen = new Map<string, string[]>();
   /** The copy the wallet was read from. */
   private from: string;
   readonly file: string;
@@ -260,6 +265,7 @@ export class Wallet {
         try { writeFileAtomic(file, best.text, { mode: 0o600 }); } catch (e) { console.error(`Could not put wallet.json back: ${(e as Error).message}`); }
       }
       this.usedOlder(best.file, missing ? 'missing' : 'damaged');
+      if (this.isDated(best)) this.otherWallets(best, all);
     }
     if (isLocked(best.value)) {
       this.showLocked(best.value);
@@ -333,11 +339,27 @@ export class Wallet {
         const [mine, its] = [savesOf(c.value), savesOf(value)];
         if (mine && its ? mine <= its : when(c) <= twinTime) return false;
         // Only its date says it's newer, and a clock can be wrong: that's not enough to bring back an earlier password.
-        if (its && !mine && lockOf(c) !== lockOf(twin[0])) return false;
+        if (its && !mine && lockOf(c) !== lockOf(twin[0])) {
+          // It may have an address the twin lacks all the same (another PC's, say): look at it again once a copy is open.
+          if (!this.doubt.includes(c) && usable(c.value) && share(value, c.value)) this.doubt.push(c);
+          return false;
+        }
         return usable(c.value) && (mine && its ? addressesOf(c.value).some((x) => has.has(x)) : covers(c.value, value));
       });
     }
-    return [...read(this.file), ...newer, ...twin, ...read(`${this.file}.tmp`), ...dated.filter((c) => !newer.includes(c))];
+    const main = read(this.file);
+    const rest = [...read(`${this.file}.tmp`), ...dated.filter((c) => !newer.includes(c))];
+    if (![...main, ...twin].some((c) => usable(c.value))) {
+      // Only other copies are left, and they may be of different wallets. What can still be read of the damaged files says which
+      // one this is: copies with an address seen there come first.
+      const seen = new Set<string>();
+      for (const f of [this.file, `${this.file}.bak`]) {
+        try { for (const m of readFileSync(f, 'utf8').matchAll(/"address":\s*"[a-z]+?([0-9a-f]{64})[0-9a-f]{8}"/g)) seen.add(m[1]); } catch { /* gone, or it can't be opened */ }
+      }
+      const mine = (c: Copy) => named(c.value).some((a) => seen.has(a));
+      if (seen.size) return [...main, ...twin, ...rest.filter(mine), ...rest.filter((c) => !mine(c))];
+    }
+    return [...main, ...newer, ...twin, ...rest];
   }
 
   /** Whether the twin holds what wallet.json does. One that can't be opened (another program has it) doesn't. */
@@ -407,6 +429,15 @@ export class Wallet {
     if (spoilt) this.notice(`${basename(twin.file)} has ${lacks.length} address${lacks.length === 1 ? '' : 'es'} this wallet doesn't, ending ${lacks.slice(0, 5).map((a) => a.slice(-6)).join(', ')}${lacks.length > 5 ? ' and more' : ''}, but it may be damaged.${file ? ` It's kept as ${file}.` : ''} Restore ${lacks.length === 1 ? 'it' : 'them'} from the words or a backup file, or import an older copy from the backups folder.`);
     else this.notice(`${basename(twin.file)} has ${lacks.length} address${lacks.length === 1 ? '' : 'es'} this wallet doesn't, ending ${lacks.slice(0, 5).map((a) => a.slice(-6)).join(', ')}${lacks.length > 5 ? ' and more' : ''}. ${file ? `It's kept as ${file}: to bring ${lacks.length === 1 ? 'it' : 'them'} back, import that file${isLocked(twin.value) ? ' with the password it had' : ''}.` : 'Restore them from their words or a backup file.'}`);
     return false;
+  }
+
+  /** After a dated copy was used: says so if some of the others are from a different wallet, as it may have been the wrong one. */
+  private otherWallets(used: Copy, all: Copy[]) {
+    const has = new Set(named(used.value));
+    const others = all.filter((c) => this.isDated(c) && named(c.value).length > 0 && !named(c.value).some((a) => has.has(a)));
+    if (!others.length) return;
+    const ends = [...new Set(others.map((c) => String(c.value.keys.find((k: any) => named({ keys: [k] }).length)?.address).slice(-6)))];
+    this.notice(`The backups folder also has ${others.length === 1 ? 'a copy' : 'copies'} of a different wallet, with the address ending ${ends.slice(0, 5).join(' or ')}${ends.length > 5 ? ' and more' : ''}: ${basename(others[0].file)}${others.length > 1 ? ` and ${others.length - 1} more` : ''}. If that one is yours and the one shown here isn't, import that file.`);
   }
 
   /** Says so if words restored from another wallet are damaged, or don't make the keys said to come from them. */
@@ -759,7 +790,8 @@ export class Wallet {
 
   /**
    * Saves power-cut safely: wallet.json, its .bak twin, and a dated copy in backups/ whenever anything
-   * changed (the newest 30 are kept), so even a deleted or overwritten wallet.json can be brought back.
+   * changed (the newest 30 are kept, and any with an address this wallet lacks), so even a deleted or overwritten
+   * wallet.json can be brought back.
    * It has worked once wallet.json is saved: a copy that can't be written is said, and tried again next time.
    * `changed` is false when only the copies need refreshing.
    */
@@ -805,7 +837,24 @@ export class Wallet {
       const latest = old.at(-1);
       if (latest && cleanText(readFileSync(join(this.backupDir, latest), 'utf8')) === cleanText(text)) return;
       writeFileAtomic(join(this.backupDir, `wallet-${stamp()}.json`), text, { mode: 0o600 });
-      for (const f of old.slice(0, Math.max(0, old.length + 1 - KEEP_BACKUPS))) rmSync(join(this.backupDir, f), { force: true });
+      if (old.length < KEEP_BACKUPS) return;
+      // Never one with an address this wallet lacks: it may be the only copy of that key. Those don't count towards the 30.
+      const has = new Set(named(this));
+      const spare = old.filter((f) => {
+        let inside = this.seen.get(f);
+        if (!inside) {
+          // One that can't be read, or only in part, may hold a key this wallet lacks: it stays, and is looked at again.
+          const v = parsed(join(this.backupDir, f));
+          inside = named(v);
+          if (!Array.isArray(v?.keys) || inside.length !== v.keys.length) return false;
+          this.seen.set(f, inside);
+        }
+        return inside.every((a) => has.has(a));
+      });
+      for (const f of spare.slice(0, Math.max(0, spare.length + 1 - KEEP_BACKUPS))) {
+        rmSync(join(this.backupDir, f), { force: true });
+        this.seen.delete(f);
+      }
     } catch (e) {
       console.error(`Could not write a wallet backup copy: ${(e as Error).message}`);
     }
