@@ -190,7 +190,7 @@ export class Wallet {
   hasPassword = false;
   private lock: Lock | null = null;
   /** Things that went wrong with the wallet's files since the start, for the owner to read on the dashboard. */
-  readonly notices: string[] = [];
+  notices: string[] = [];
   /** The twin (wallet.json.bak) couldn't be written, so it's out of date. */
   twinStuck = false;
   /** wallet.json on the disk is damaged and hasn't been kept under another name yet: the next save does that first. */
@@ -204,6 +204,8 @@ export class Wallet {
   private doubt: Copy[] = [];
   /** The addresses in each dated copy, so that they aren't all read again at every save. */
   private seen = new Map<string, string[]>();
+  /** What was said about the copy shown while the wallet is locked: the password may open another one. */
+  private guessed: string[] = [];
   /** The copy the wallet was read from. */
   private from: string;
   readonly file: string;
@@ -259,16 +261,20 @@ export class Wallet {
         renameSync(best.file, file);
         this.from = file;
         this.damaged = false;
-      } else if (missing && ![twin, ...this.doubt].some((c) => c && c !== best && usable(c.value) && (lockOf(c) !== lockOf(best!) || !covers(best!.value, c.value)))) {
+      } else if (missing && !(isLocked(best.value) && this.isDated(best) && this.strangers(best, all).length) && ![twin, ...this.doubt].some((c) => c && c !== best && usable(c.value) && (lockOf(c) !== lockOf(best!) || !covers(best!.value, c.value)))) {
         // Not if another copy has another password, or an address this one lacks: this one may be another PC's, and once it's
-        // wallet.json nothing would look at the others again.
+        // wallet.json nothing would look at the others again. Nor a locked one while there are copies of a different wallet: only
+        // its password would be let in from then on, and it may not be the owner's.
         try { writeFileAtomic(file, best.text, { mode: 0o600 }); } catch (e) { console.error(`Could not put wallet.json back: ${(e as Error).message}`); }
       }
+      const before = this.notices.length;
       this.usedOlder(best.file, missing ? 'missing' : 'damaged');
+      if (isLocked(best.value)) this.showLocked(best.value);
       if (this.isDated(best)) this.otherWallets(best, all);
+      this.guessed = this.notices.slice(before);
     }
     if (isLocked(best.value)) {
-      this.showLocked(best.value);
+      if (!restored) this.showLocked(best.value);
       return;
     }
     const { renamed, relabelled } = this.adopt(best.value as WalletFile);
@@ -433,11 +439,16 @@ export class Wallet {
 
   /** After a dated copy was used: says so if some of the others are from a different wallet, as it may have been the wrong one. */
   private otherWallets(used: Copy, all: Copy[]) {
-    const has = new Set(named(used.value));
-    const others = all.filter((c) => this.isDated(c) && named(c.value).length > 0 && !named(c.value).some((a) => has.has(a)));
+    const others = this.strangers(used, all);
     if (!others.length) return;
     const ends = [...new Set(others.map((c) => String(c.value.keys.find((k: any) => named({ keys: [k] }).length)?.address).slice(-6)))];
-    this.notice(`The backups folder also has ${others.length === 1 ? 'a copy' : 'copies'} of a different wallet, with the address ending ${ends.slice(0, 5).join(' or ')}${ends.length > 5 ? ' and more' : ''}: ${basename(others[0].file)}${others.length > 1 ? ` and ${others.length - 1} more` : ''}. If that one is yours and the one shown here isn't, import that file.`);
+    this.notice(`The backups folder also has ${others.length === 1 ? 'a copy' : 'copies'} of a different wallet, with the address ending ${ends.slice(0, 5).join(' or ')}${ends.length > 5 ? ' and more' : ''}: ${basename(others[0].file)}${others.length > 1 ? ` and ${others.length - 1} more` : ''}. If that one is yours and the one shown here isn't, ${!this.locked ? 'import that file' : others.some((c) => isLocked(c.value)) ? 'enter its password instead and Groat opens it' : `move ${used.file} out of the backups folder and start Groat again`}.`);
+  }
+
+  /** The dated copies of other wallets than this copy's: those that share no address with it. */
+  private strangers(used: Copy, all: Copy[]): Copy[] {
+    const has = new Set(named(used.value));
+    return all.filter((c) => this.isDated(c) && named(c.value).length > 0 && !named(c.value).some((a) => has.has(a)));
   }
 
   /** Says so if words restored from another wallet are damaged, or don't make the keys said to come from them. */
@@ -570,17 +581,25 @@ export class Wallet {
         const names = ahead.length > 5 ? `${ahead.slice(0, 5).join(', ')} and ${ahead.length - 5} more` : ahead.join(', ');
         throw new Error(`${WRONG} for the newest ${ahead.length === 1 ? 'copy' : 'copies'} of this wallet: ${names}. ${isLocked(c.value) ? 'It does open an earlier copy, so if you have changed the password since, use the new one' : 'An earlier copy has no password'}. If you put ${ahead.length === 1 ? 'that file' : 'any of those files'} there from another computer, move ${ahead.length === 1 ? 'it' : 'them'} out of the backups folder and start Groat again.`);
       }
+      // It may be a different wallet's, in front of the owner's own copies without a password. Those aren't opened by themselves.
+      if (!sure && this.isDated(first) && this.strangers(first, copies).some((c) => !isLocked(c.value) && usable(c.value))) {
+        const ahead = copies.filter((c) => this.isDated(c) && isLocked(c.value) && share(first.value, c.value)).map((c) => c.file);
+        throw new Error(`${WRONG} for ${ahead.slice(0, 5).join(', ')}${ahead.length > 5 ? ` and ${ahead.length - 5} more` : ''}. The backups folder also has copies of a different wallet, without a password. If that one is yours, move ${ahead.length === 1 ? 'the file named here' : 'the files named here'} out of the backups folder and start Groat again.`);
+      }
       throw new Error(WRONG);
     }
     this.lock = opened.lock;
     const { copy, inside } = opened;
     this.from = copy.file;
+    this.notices = this.notices.filter((n) => !this.guessed.includes(n)); // said again below, about the copy that was opened
+    this.guessed = [];
     let rewrite = copy.file !== this.file || !sound(copy.value);
     if (copy.file !== this.file) {
       this.damaged = existsSync(this.file); // kept, whatever is wrong with it
       const main = parsed(this.file);
       if (isLocked(main) && sound(main) && savesOf(main) < savesOf(copy.value)) this.notice(`wallet.json was an older one, as if it had been put back by hand, so Groat used its newer copy ${basename(copy.file)}. The older one is kept beside it.`);
       else this.usedOlder(copy.file, this.damaged ? 'damaged' : 'missing');
+      if (this.isDated(copy) && !sure) this.otherWallets(copy, copies);
     }
     const list = (keys: Partial<WalletKey>[]) => JSON.stringify(keys.map((k, i) => [k?.address, inside.keys[i]?.phrase, inside.keys[i]?.index]));
     if (JSON.stringify((copy.value as LockedFile).keys.map((k) => [k?.address, k?.phrase, k?.index])) !== list(this.keys)) {

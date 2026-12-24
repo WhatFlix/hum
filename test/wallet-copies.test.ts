@@ -175,3 +175,68 @@ test("a copy that can't be read, or only in part, is never cleared away", () => 
   for (let i = 0; i < 5; i++) w.create(`b${i}`);
   for (const f of [short, part, later]) assert.ok(fs.existsSync(f), f);
 });
+
+/** wallet.json and its twin are both gone, and backups has this wallet's copies and a later one of a different wallet. */
+function onlyCopies(own: string, other: string) {
+  const { w, file } = made();
+  if (own) w.setPassword(own);
+  const stranger = made().w;
+  for (let i = 0; i < 9; i++) stranger.create(`s${i}`);
+  if (other) stranger.setPassword(other);
+  const foreign = put(w, dated(1), read(stranger.file));
+  fs.rmSync(file);
+  fs.rmSync(`${file}.bak`);
+  return { w, stranger, file, foreign };
+}
+const OTHER = 'another long password';
+
+test("a different wallet's copy never locks you out: your own password opens your wallet, at any start", () => {
+  const { w, stranger, file, foreign } = onlyCopies(PW, OTHER);
+  for (let i = 0; i < 3; i++) {
+    const again = new Wallet(file);
+    assert.ok(again.locked);
+    assert.ok(again.notices.some((n) => /different wallet/.test(n) && /password/.test(n)), `start ${i + 1}: ${again.notices.join('\n')}`);
+    assert.throws(() => again.unlock('not the password'), /wrong password/);
+  }
+  const mine = new Wallet(file);
+  mine.unlock(PW);
+  assert.equal(mine.main.address, w.main.address);
+  assert.ok(mine.keys.every((k) => !!k.privateKey));
+  assert.ok(!mine.notices.some((n) => n.includes(`ending ${w.main.address.slice(-6)}`)), `its own address isn't the different one: ${mine.notices.join('\n')}`);
+  assert.ok(mine.notices.some((n) => n.includes(stranger.main.address.slice(-6))), 'the other one is named');
+  // From here on it's wallet.json that counts, and only its password.
+  const next = new Wallet(file);
+  assert.equal(next.main.address, w.main.address);
+  assert.throws(() => next.unlock(OTHER), /wrong password/);
+  next.unlock(PW);
+  assert.ok(fs.existsSync(foreign), "the other wallet's copy is still there");
+});
+
+test('if the later copy is the one you want, its password opens it', () => {
+  const { w, stranger, file } = onlyCopies(PW, OTHER);
+  const again = new Wallet(file);
+  again.unlock(OTHER);
+  assert.equal(again.main.address, stranger.main.address);
+  assert.ok(again.notices.some((n) => n.includes(w.main.address.slice(-6))), again.notices.join('\n'));
+  assert.equal(new Wallet(file).main.address, stranger.main.address);
+});
+
+test("a different wallet's locked copy in front of one without a password: Groat says which file to move, and that works", () => {
+  const { w, file, foreign } = onlyCopies('', OTHER);
+  for (let i = 0; i < 2; i++) assert.throws(() => new Wallet(file).unlock('anything at all'), (e: Error) => /wrong password/.test(e.message) && e.message.includes(foreign));
+  fs.renameSync(foreign, join(tempDir(), 'moved.json'));
+  const again = new Wallet(file);
+  assert.ok(!again.locked);
+  assert.equal(again.main.address, w.main.address);
+});
+
+test('a locked wallet.json is still put back at once when every copy is of this wallet', () => {
+  const { w, file } = made();
+  w.setPassword(PW);
+  w.create('x');
+  fs.rmSync(file);
+  fs.rmSync(`${file}.bak`);
+  assert.ok(new Wallet(file).locked);
+  assert.ok(fs.existsSync(file));
+  new Wallet(file).unlock(PW);
+});
