@@ -51,6 +51,8 @@ export interface PeerState {
   clock?: number;
   /** payments it has answered about since we last connected: no need to tell it again */
   heard?: Set<string>;
+  /** when it refused waiting payments we told it about again */
+  refused?: number[];
 }
 
 interface Options {
@@ -112,7 +114,7 @@ export function normalizePeer(address: unknown): string | null {
 }
 
 /** Payments waiting to be passed on to a peer. */
-interface Line { busy: boolean; waiting: { tx: Tx }[] }
+interface Line { busy: boolean; waiting: { tx: Tx; again: boolean }[] }
 
 export class P2P {
   private readonly lines = new Map<string, Line>();
@@ -407,10 +409,10 @@ export class P2P {
     }
   }
 
-  private tell(p: PeerState, txs: Tx[]) {
+  private tell(p: PeerState, txs: Tx[], again = false) {
     const line = this.lines.get(p.address) ?? { busy: false, waiting: [] };
     this.lines.set(p.address, line);
-    for (const tx of txs) if (line.waiting.length < 500) line.waiting.push({ tx }); // the rest follow later: see announceWaiting
+    for (const tx of txs) if (line.waiting.length < 500) line.waiting.push({ tx, again }); // the rest follow later: see announceWaiting
     void this.pump(p, line);
   }
 
@@ -421,8 +423,15 @@ export class P2P {
   private announceWaiting(p: PeerState) {
     if (this.ticks % 120 === 0) p.heard = undefined; // every 10 minutes, in case it restarted without our noticing
     if (this.lines.has(p.address)) return; // still being told
+    if (p.height < this.chain.height - 5) return; // it's still catching up: it can't judge them yet, and old versions would blame us
     const news = [...this.chain.mempool].filter(([id]) => !p.heard?.has(id)).map(([, tx]) => tx);
-    if (news.length) this.tell(p, news);
+    if (news.length && this.patience(p)) this.tell(p, news, true);
+  }
+
+  /** Versions up to 1.3.0 count refused payments against their sender: never offer them enough to be banned. */
+  private patience(p: PeerState): boolean {
+    p.refused = p.refused?.filter((t) => t > Date.now() - 3_600_000);
+    return (p.refused?.length ?? 0) < 20;
   }
 
   private async send(p: PeerState, path: string, body: unknown): Promise<'taken' | 'busy' | 'refused' | 'lost'> {
@@ -445,11 +454,14 @@ export class P2P {
     if (line.busy) return;
     line.busy = true;
     for (let tries = 0; line.waiting.length;) {
-      const r = await this.send(p, '/p2p/tx', line.waiting[0]);
+      const { tx, again } = line.waiting[0];
+      if (again && !this.patience(p)) { line.waiting.shift(); continue; }
+      const r = await this.send(p, '/p2p/tx', { tx });
       if (r === 'lost') break;
       if (r === 'busy' && ++tries < 10) { await new Promise((f) => setTimeout(f, 1_500)); continue; }
       tries = 0;
-      const { tx } = line.waiting.shift()!;
+      line.waiting.shift();
+      if (again && r === 'refused') (p.refused ??= []).push(Date.now());
       p.heard ??= new Set();
       if (p.heard.size > 10_000) p.heard.clear();
       p.heard.add(txId(tx));
@@ -638,6 +650,7 @@ export class P2P {
       let bytes = 0;
       let from = fork + 1;
       let lastAsked = 0;
+      let dropped = false;
       const heavier = () => branchWork > this.chain.totalWork;
       // Catching up: stop at MAX_SYNC_BLOCKS and carry on next round. A competing branch must be compared
       // whole, so keep going until it outweighs ours, within hard limits on blocks and memory.
@@ -655,10 +668,11 @@ export class P2P {
         lastAsked = Date.now();
         let raw: any;
         try {
-          raw = await this.patiently(p.address, `/p2p/blocks?from=${from}&limit=${SYNC_BATCH}`, deadline);
+          raw = await this.patiently(p.address, `/p2p/blocks?from=${from}&limit=${SYNC_BATCH}`, Math.min(deadline, Date.now() + 60_000));
         } catch (e) {
-          if (blocks.length && heavier()) break; // the line dropped: keep what has been downloaded and checked
-          throw e;
+          if (!blocks.length || !heavier()) throw e;
+          dropped = true; // keep what has been downloaded and checked
+          break;
         }
         if (!Array.isArray(raw) || raw.length === 0) break;
         const firstHeight = fork + 1 + blocks.length;
@@ -731,7 +745,11 @@ export class P2P {
         else if (/more work/.test(r.error) && !fair(branchWork)) this.punishPeer(p, 20, 'claimed more work than it delivered');
         return;
       }
-      this.markAlive(p, st);
+      if (dropped && blocks.length < SYNC_BATCH) {
+        // Hardly anything arrived. Let others go first, or a peer could hold us back by handing over a block at a time.
+        this.punishPeer(p, 5, 'stopped answering while we synced from it');
+        this.markFailure(p);
+      } else this.markAlive(p, st);
       const reorg = r.disconnected ? `, replaced our last ${r.disconnected} block(s)` : '';
       const back = r.restored?.length ? `, ${r.restored.length} tx back in mempool` : '';
       this.log(`synced from ${p.address}: height ${before} → ${this.chain.height}${reorg}${back}`);
@@ -774,8 +792,10 @@ export class P2P {
     // mustn't be banned for it, so browsers get no points; they pay in speed instead, and can't hand over blocks.
     const browser = req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined;
     const blame = (points: number, reason: string) => { if (browser) this.limiter.charge(ip, points); else this.bans.punish(ip, points, reason); };
+    const chainHeader = req.headers['x-groat-chain'];
     if (!this.limiter.take(ip, COST[url.pathname] ?? 1)) {
-      if (!browser) this.bans.punish(ip, 1, 'too many requests');
+      // Only nodes say which chain they're on. Without that it may be a browser fetching pictures for a web page.
+      if (!browser && chainHeader) this.bans.punish(ip, 1, 'too many requests');
       return reply(res, 429, { error: 'slow down' }, true);
     }
     // The phone wallet's permanent home is a web page on another address: let browsers read the public wallet API
@@ -798,7 +818,6 @@ export class P2P {
     if (this.opts.pages?.handle(req, res, url, { punish: blame })) return;
     if (req.headers['x-groat-node'] === this.nodeId) return reply(res, 409, { error: 'self' });
     // Old nodes don't send x-groat-chain; anything else must match.
-    const chainHeader = req.headers['x-groat-chain'];
     if (chainHeader !== undefined && chainHeader !== CHAIN_ID) return reply(res, 400, { error: `this node runs ${CHAIN_ID}` }, true);
 
     let body: any;

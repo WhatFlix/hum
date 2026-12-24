@@ -4,7 +4,7 @@ import type { Block } from './block.ts';
 import type { Chain } from './chain.ts';
 
 const EVERY = 500; // blocks between saved copies (recent blocks' payments are still in memory, so replaying them is quick)
-const KEEP = 40; // copies kept: further back than a node ever undoes (see MAX_REORG_DEPTH)
+const REACH = 20_000; // how far back copies go: further than a node ever undoes (see MAX_REORG_DEPTH)
 
 export class Follower<S> {
   private hashes: string[] = [];
@@ -15,6 +15,19 @@ export class Follower<S> {
   constructor(chain: Chain, d: Follower<S>['d']) {
     this.chain = chain;
     this.d = d;
+  }
+
+  /** Keeps only a handful of copies, further apart the older they are: together they could fill the memory. */
+  private thin() {
+    const now = this.hashes.length;
+    const kept = new Set<number>();
+    this.copies = this.copies.filter((c) => {
+      const age = now - c.count;
+      const span = Math.floor(Math.log2(age / EVERY + 1) / 2); // 0-1,000 blocks back, 1,500-7,000, 7,500 and more
+      if (age > REACH || (age && kept.has(span))) return false;
+      if (age) kept.add(span); // oldest first: that one moves on to the next span in time
+      return true;
+    });
   }
 
   sync() {
@@ -30,9 +43,9 @@ export class Follower<S> {
     for (let i = this.hashes.length; i < blocks.length; i++) {
       if (this.chain.txCountAt(i) > 1) this.d.apply(blocks[i]); // a mining reward alone changes nothing here
       this.hashes.push(blocks[i].hash);
-      if (this.hashes.length % EVERY === 0 && blocks.length - i <= EVERY * KEEP) {
+      if (this.hashes.length % EVERY === 0 && blocks.length - i <= REACH) {
         this.copies.push({ count: this.hashes.length, state: structuredClone(this.d.get()) });
-        if (this.copies.length > KEEP) this.copies.shift();
+        this.thin();
       }
     }
   }

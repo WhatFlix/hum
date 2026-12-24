@@ -115,7 +115,7 @@ export class PortMapper {
 
   private last: Promise<unknown> = Promise.resolve();
   /** One at a time, in the order asked: closing while the router is still opening must close it afterwards. */
-  private inTurn(job: () => Promise<UpnpStatus>): Promise<UpnpStatus> {
+  private inTurn<T>(job: () => Promise<T>): Promise<T> {
     const mine = this.last.then(job);
     this.last = mine.catch(() => {});
     return mine;
@@ -146,7 +146,8 @@ export class PortMapper {
     this.timer = setTimeout(async () => {
       const mine = this.timer;
       let next = 30 * 60_000;
-      try { await this.map(); } catch (e: any) {
+      // In turn with open and close, so it can't open the port again just after it was closed.
+      try { await this.inTurn(async () => { if (this.timer === mine) await this.map(); }); } catch (e: any) {
         this.log(`could not renew the router's forward (${e?.message ?? e}); trying again in a minute`);
         next = 60_000;
         this.gw = undefined; // it may come back with another control address: look for it again

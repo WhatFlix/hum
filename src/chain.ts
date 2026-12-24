@@ -578,6 +578,8 @@ export class Chain {
     if (this.height - fork > this.maxReorgDepth) {
       return { error: `branch would undo ${this.height - fork} of our blocks (the limit is ${this.maxReorgDepth}, about a day); not switching`, invalid: false };
     }
+    // After a switch to a shorter branch our own height is lower, but what's needed to go back was already let go of.
+    if (fork + 1 < this.undoFrom) return { error: 'branch goes back further than this node can undo; not switching', invalid: false };
     return null;
   }
 

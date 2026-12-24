@@ -192,9 +192,10 @@ async function kitPage(path: string, url: URL): Promise<string | null> {
   return null;
 }
 
-/** A payment into the shop from someone else (not a perk note, not a mining reward). */
+/** Saved payments that don't fit the chain yet (see retryEarly). */
+let early: unknown[] = [];
 /** For each till request, the sales made before it; and for payments matched by amount alone, the request each one settles. */
-const earlierSales = new Map<string, { before: Set<string>; height: number }>();
+const earlierSales = new Map<string, { before: Set<string>; height: number; time: number }>();
 const settles = new Map<string, string>();
 
 function shopView(tx: Tx, height?: number) {
@@ -204,6 +205,7 @@ function shopView(tx: Tx, height?: number) {
 
 function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string) {
   if (wallet.locked) throw new LockedError();
+  early = early.filter((t: any) => t?.from !== key.publicKey); // the owner may be paying again what one of these would pay
   const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
@@ -261,17 +263,35 @@ const p2p = new P2P(chain, {
 });
 // Payments still waiting to confirm survive a restart (sent on to other nodes again once they connect).
 const waitingFile = join(args.data!, 'waiting.json');
+/** Payments that don't fit the chain yet, because it's still getting back blocks a power cut lost. Tried again for an hour. */
+const retryEarly = () => {
+  early = early.filter((tx) => {
+    try {
+      const r = chain.submitTx(tx);
+      if ('txid' in r) p2p.broadcastTx(chain.mempool.get(r.txid)!);
+      if ('txid' in r || !/nonce|funds/i.test(r.error)) return false;
+      const { from, nonce } = tx as Tx;
+      return nonce >= chain.pendingNonce(addressFromPublicKey(from)) && process.uptime() < 3600; // a used nonce never fits again
+    } catch { return false; } // damaged
+  });
+};
 {
   const { value } = readJsonSafe<unknown>(waitingFile, []);
-  if (Array.isArray(value)) for (const tx of value) try { chain.submitTx(tx); } catch { /* damaged */ }
+  if (Array.isArray(value)) early = value;
+  retryEarly();
 }
-let savedWaiting = '';
+let savedWaiting: string | null = null, retriedAt = chain.tip.hash;
 const saveWaiting = () => {
-  const ids = [...chain.mempool.keys()].join();
-  if (ids === savedWaiting) return;
-  try { writeFileAtomic(waitingFile, JSON.stringify([...chain.mempool.values()])); savedWaiting = ids; } catch { /* disk full: next time */ }
+  if (early.length && chain.tip.hash !== retriedAt) { retriedAt = chain.tip.hash; retryEarly(); }
+  // At most 500, this wallet's own first: a flood of strangers' payments mustn't keep the disk busy.
+  const own: Tx[] = [], others: Tx[] = [];
+  for (const tx of chain.mempool.values()) (wallet.get(addressFromPublicKey(tx.from)) ? own : others).push(tx);
+  const keep = [...early, ...own, ...others].slice(0, 500);
+  const text = JSON.stringify(keep);
+  if (text === savedWaiting) return;
+  try { writeFileAtomic(waitingFile, text); savedWaiting = text; } catch { /* disk full: next time */ }
 };
-setInterval(saveWaiting, 5_000).unref();
+setInterval(saveWaiting, 10_000).unref();
 p2p.start();
 
 // Settings changed from the dashboard (kept in data/settings.json).
@@ -588,7 +608,7 @@ const routes: Record<string, Handler> = {
     for (let h = chain.height; h > 0 && h > chain.height - 60; h--) {
       if (chain.txCountAt(h) > 1) for (const t of chain.blocks[h].txs) if (isSale(t, wallet.main.address)) before.add(txId(t));
     }
-    earlierSales.set(ref, { before, height: chain.height });
+    earlierSales.set(ref, { before, height: chain.height, time: Date.now() / 1000 });
     if (earlierSales.size > 200) earlierSales.delete(earlierSales.keys().next().value!);
     return { ref, amount, memo, uri, svg, since: Math.floor(Date.now() / 1000) };
   },
@@ -602,19 +622,22 @@ const routes: Record<string, Handler> = {
     // By height, not by the clock: this PC's may run ahead of the miners'. (A request from before a restart goes by time.)
     const asked = earlierSales.get(ref);
     const fits = (h: number) => (asked ? h > asked.height - 10 : chain.blocks[h].header.time >= since);
-    const byRef = (tx: Tx) => tx.memo.endsWith(`#${ref}`);
+    const byRef = (tx: Tx, _h?: number) => tx.memo.endsWith(`#${ref}`);
     // Without the reference, only a payment that came after the request and hasn't settled another one counts.
-    const byAmount = (tx: Tx) => {
+    const byAmount = (tx: Tx, h?: number) => {
       if (tx.amount !== amount || /#[A-Z0-9]{4}$/.test(tx.memo)) return false;
       const id = txId(tx);
       if (asked?.before.has(id) || (settles.get(id) ?? ref) !== ref) return false;
+      // While this PC catches up, blocks from before the request arrive after it: an old payment of the same amount
+      // mustn't count, unless it was seen waiting since the request. (Allowing for clocks a little apart.)
+      if (asked && h !== undefined && !settles.has(id) && chain.blocks[h].header.time < asked.time - p2p.clockAhead() - 120) return false;
       settles.set(id, ref);
       if (settles.size > 1000) settles.delete(settles.keys().next().value!);
       return true;
     };
     for (const match of [byRef, byAmount]) {
       for (let h = chain.height; h > 0 && fits(h); h--) {
-        const tx = chain.txCountAt(h) < 2 ? undefined : chain.blocks[h].txs.find((t) => isSale(t, shop) && match(t));
+        const tx = chain.txCountAt(h) < 2 ? undefined : chain.blocks[h].txs.find((t) => isSale(t, shop) && match(t, h));
         if (!tx) continue;
         if (tx.amount < amount) return { status: 'short', payment: shopView(tx, h) };
         // Bigger payments wait a few blocks, so a payer can't take one back by mining a competing branch.

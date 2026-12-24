@@ -15,6 +15,8 @@ import { Chain } from '../src/chain.ts';
 import { PortMapper } from '../src/upnp.ts';
 import { Pool } from '../src/pool.ts';
 import { recentSales } from '../src/sales.ts';
+import { meetsTarget, powHashBytes, serializeHeader } from '../src/block.ts';
+import { Follower } from '../src/follow.ts';
 import { add, cleanupAll, grow, makeBlock, pay, tempChain, tempDir, who } from './helpers.ts';
 
 const nodes: ChildProcess[] = [];
@@ -90,7 +92,8 @@ describe('restoring wallets', () => {
 test('the phone wallet never reads a comma as nothing', () => {
   const src = /function parseAmount\(s\) \{[\s\S]*?\n\}/.exec(read('public/pocket/app.js'))![0];
   const parseAmount = new Function(`${src}; return parseAmount;`)();
-  for (const t of ['0,5', '1,5', '0,25', '1,234', '1,234.5']) assert.equal(parseAmount(t), null, t);
+  for (const t of ['1,234', '1,234.5', '1,2,3', ',5', '12,345,678']) assert.equal(parseAmount(t), null, t);
+  for (const [t, u] of [['0,5', 50_000_000], ['1,5', 150_000_000], ['0,125', 12_500_000], ['1,2340', 123_400_000]] as const) assert.equal(parseAmount(t), u, t);
   assert.equal(parseAmount('0.5'), 50_000_000);
   assert.equal(parseAmount(' 1234.5 '), 123_450_000_000);
 });
@@ -153,6 +156,41 @@ test('one payment never settles two sales', async () => {
   assert.equal(await status(one), 'arriving');
   assert.equal(await status(two), 'waiting');
   assert.equal(await status(one), 'arriving', 'and it stays matched');
+});
+
+test('an old payment that arrives while the shop catches up does not settle a new sale', async () => {
+  const dir = tempDir(), other = tempDir();
+  const shop = new Wallet(join(dir, 'wallet.json')).main.address;
+  const customer = who();
+  const [c, ahead] = [tempChain(dir), tempChain(other)];
+  const both = (b: any) => { assert.equal(add(c, b), null); assert.equal(add(ahead, b), null); };
+  both(makeBlock(c, customer.addr, [], { time: now() - 900 }));
+  const { call, p2p } = await startNode(dir);
+  const r = (await call('/api/shop/request', { amount: '0.01' })).body;
+  const old = pay(customer, shop, 1_000_000, 0);
+  const b = makeBlock(ahead, customer.addr, [old], { time: now() - 600 });
+  while (!meetsTarget(powHashBytes(serializeHeader(b.header)).toString('hex'), b.header.bits)) b.header.nonce++;
+  assert.equal((await call('/p2p/block', { block: b }, p2p)).status, 200);
+  assert.equal((await call('/api/info')).body.height, 2);
+  assert.equal((await call(`/api/shop/watch?ref=${r.ref}&amount=${r.amount}&since=${r.since}`)).body.status, 'waiting');
+});
+
+test('waiting payments survive a restart, even one whose block was lost in the power cut', async () => {
+  const dir = tempDir(), dir2 = tempDir();
+  const rich = who(), to = who().addr;
+  const [c, c2] = [tempChain(dir), tempChain(dir2)];
+  add(c2, (add(c, makeBlock(c, rich.addr)), c.tip));
+  const [first, second] = [pay(rich, to, 1000, 0), pay(rich, to, 1000, 1)];
+  writeFileSync(join(dir, 'waiting.json'), JSON.stringify([first, second]));
+  writeFileSync(join(dir2, 'waiting.json'), JSON.stringify([second, { junk: 1 }, null])); // the block with `first` is gone
+  const [a, b] = await Promise.all([startNode(dir), startNode(dir2)]);
+  assert.equal((await a.call('/api/mempool')).body.length, 2);
+  assert.equal((await b.call('/api/mempool')).body.length, 0);
+  const block = makeBlock(c2, who().addr, [first]);
+  while (!meetsTarget(powHashBytes(serializeHeader(block.header)).toString('hex'), block.header.bits)) block.header.nonce++;
+  assert.equal((await b.call('/p2p/block', { block }, b.p2p)).status, 200);
+  for (let i = 0; i < 60 && (await b.call('/api/mempool')).body.length < 1; i++) await new Promise((r) => setTimeout(r, 250));
+  assert.equal((await b.call('/api/mempool')).body.length, 1);
 });
 
 test('a big backup restores on the PC, while the phone port keeps its small limit', async () => {
@@ -236,6 +274,10 @@ describe('the chain file', () => {
     grow(c, who().addr, 20);
     const kept = (c as any).undo.filter(Boolean).length;
     assert.ok(kept <= 21, `${kept} kept`);
+    assert.equal(c.reorgRefusal(c.height - 20), null);
+    (c as any).undoFrom += 5; // as after a switch to a shorter branch
+    assert.equal(c.reorgRefusal(c.height - 20)?.invalid, false, 'refused before anything is touched');
+    (c as any).undoFrom -= 5;
     const branch = grow(other, who().addr, 60); // longer than the limit: every record is needed until it has all been checked
     const before = [c.tip.hash, c.supply, JSON.stringify([...c.accounts].sort())];
     const bad = structuredClone(branch);
@@ -261,7 +303,7 @@ describe('the pool', () => {
     (p as any).payOut(Date.now());
     assert.equal(paid.length, 0);
     rmSync(`${file}.tmp`, { recursive: true });
-    (p as any).payOut(Date.now());
+    (p as any).payOut(Date.now() + 21_000); // it tries again after 20 seconds
     assert.equal(paid.length, 1);
     assert.ok(existsSync(file));
   });
@@ -396,6 +438,26 @@ test('after a fork, names go back only as far as they must, and end up the same 
   assert.deepEqual(names.all().map((n) => n.name), ['anna']);
   assert.ok(read < 500, `went back ${read} blocks`);
   assert.deepEqual(names.all(), new NameIndex(c).all());
+});
+
+test('going back after a fork needs only a handful of saved copies, and is right at any depth', () => {
+  const chain = { blocks: [] as { hash: string; n: number }[], txCountAt: () => 2 };
+  const grow = (to: number, side: string) => { while (chain.blocks.length < to) chain.blocks.push({ hash: `${side}${chain.blocks.length}`, n: chain.blocks.length * (side === 'a' ? 1 : 7) }); };
+  let state = { sum: 0 }, applied = 0;
+  const f = new Follower<{ sum: number }>(chain as any, { fresh: () => ({ sum: 0 }), get: () => state, set: (s) => { state = s; }, apply: (b: any) => { state.sum += b.n; applied++; } });
+  let side = 'a';
+  for (const back of [0, 1, 700, 3_000, 9_000, 17_000, 400]) {
+    grow(30_000, side); f.sync();
+    chain.blocks.length -= back;
+    side = side === 'a' ? 'b' : 'a';
+    grow(30_000 + 10, side);
+    applied = 0; f.sync();
+    assert.equal(state.sum, chain.blocks.reduce((s, b) => s + b.n, 0), `after going back ${back}`);
+    assert.ok(applied <= 30_010, `${applied} read again after going back ${back}`);
+    if (back === 1) assert.ok(applied < 1_100, `${applied}`);
+    assert.ok((f as any).copies.length <= 6, `${(f as any).copies.length} copies`);
+    chain.blocks.length = 30_000; f.sync();
+  }
 });
 
 test('closing the router port while it is still being opened closes it afterwards', async () => {
