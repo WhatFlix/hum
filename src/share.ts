@@ -23,7 +23,7 @@ const LIBRARY_CLUTTER = /^node_modules\/(?:.+\/)?\.(?:vscode|github|idea)\//;
 
 /** One-off tools for this PC's own past upgrades: nobody else needs them. */
 export const OWNER_ONLY = new Set(['src/upgrade.ts']);
-const INCLUDE_FILES = ['package.json', 'package-lock.json', 'genesis.json', 'README.md', 'LICENSE', 'WHITEPAPER.md'];
+const INCLUDE_FILES = ['package.json', 'package-lock.json', 'genesis.json', 'README.md', 'LICENSE', 'WHITEPAPER.md', 'server/setup.sh'];
 /** Never shipped, wherever they turn up. */
 const SECRET = /^(data[^/]*|logs|tools|upgrade-snapshot)\/|(wallet\.json|phone-password\.txt|phone-sessions\.json|settings\.json|peers\.json|daemon\.json|rebrand\.json|pool\.json|tunnel\.json|cloudflared(\.exe)?|\.jsonl|\.env)(\.bak|\.tmp|\.damaged.*|\.forgotten.*)?$/i;
 
@@ -115,7 +115,7 @@ node --no-warnings src/daemon.ts down
 
 function guide(seeds: string[], bundledNode = false): string {
   const join = seeds.length
-    ? `Your node connects to the network by itself (the address of the friend who sent you this is built in).
+    ? `Your node connects to the network by itself (the address of a node to start from is built in).
 If the dashboard still shows 0 peers after a minute, ask them for their current address and paste it
 in: Network tab -> Link another PC.`
     : `Ask the friend who sent you this for their node's address, then paste it in:
@@ -253,7 +253,8 @@ export async function makeSharePackage(invite: string[], outDir = desktopDir(), 
   }
   for (const f of INCLUDE_FILES) {
     if (!existsSync(join(root, f))) continue;
-    const data = readFileSync(join(root, f));
+    const raw = readFileSync(join(root, f));
+    const data = f.endsWith('.sh') ? Buffer.from(lf(raw.toString('utf8'))) : raw; // it runs on Linux, wherever this is packed
     entries.push({ name: f, data: f === 'README.md' ? Buffer.from(publicReadme(data.toString('utf8'))) : data });
   }
   let seeds: string[] = [];
@@ -278,13 +279,14 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   let invite: string[] = [];
   try {
     const n: any = await (await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/network`, { signal: AbortSignal.timeout(3000) })).json();
-    if (n.openToInternet) {
+    if (n.publicNode) invite = [n.publicNode.address];
+    else if (n.openToInternet) {
       const v4 = n.publicIp && !String(n.publicIp).includes(':') ? `${n.publicIp}:${n.port}` : '';
       invite = v4 ? [v4] : (n.ipv6 ?? []).slice(0, 1);
     }
   } catch { /* node not running: no address built in */ }
   const r = await makeSharePackage(invite);
   console.log(`Made ${r.path}  (${(r.bytes / 1e6).toFixed(1)} MB, ${r.files} files)`);
-  console.log(r.seeds.length ? `Your node's address is built in: ${r.seeds.join(', ')}` : `No address built in (open Groat to the internet first, or your friend pastes your address in).`);
+  console.log(r.seeds.length ? `It joins through: ${r.seeds.join(', ')}` : `No address built in (open Groat to the internet first, or your friend pastes your address in).`);
   console.log('No keys, wallet or chain data are included. Send it to a friend however you like.');
 }

@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node --no-warnings src/server.ts",
     "test": "node --no-warnings --test \"test/*.test.ts\"",
+    "public-node": "node --no-warnings src/public-node.ts",
     "mine": "node --no-warnings src/miner.ts",
     "selftest": "node --no-warnings src/miner.ts --selftest",
     "up": "node --no-warnings src/daemon.ts up",

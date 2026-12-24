@@ -412,6 +412,31 @@ What protects a node that strangers can reach ([src/p2p.ts](src/p2p.ts), [src/ne
 - At most 2 learned peers from the same network block, and dead peers are dropped, so one attacker can't fill every slot.
 - Syncing checks every block's proof of work in batches of 500 before downloading more.
 
+## An always-on public node (a rented server)
+
+With a small server running a public node, friends can join while your PC is off, and nobody needs your home address.
+It has no wallet, miner or dashboard: just the chain, on port 7778. It needs Groat 1.5.0 or newer, on the server and on the PCs.
+
+1. Rent a server with **Ubuntu 24.04**, a public IPv4 address and **4 GB of memory**. The chain is kept in memory and grows by
+   roughly 15 MB a day, so 4 GB lasts about six months before it needs more.
+2. While creating it, paste all of [server/setup.sh](server/setup.sh) into the box called **user data** or **cloud config**.
+   It installs itself in a few minutes, updates itself daily, and goes back to the old version if a new one doesn't work.
+   (On a server you already have: `sudo bash setup.sh`.) If the provider has its own firewall, allow TCP port 7778.
+   The daily update covers Groat and Node.js, not setup.sh itself: for a newer one, run it on the server again.
+3. Open `http://<server address>:7778` in a browser. It should say the node is running.
+4. In Groat on your PC: **Network → Link another PC** → `<server address>:7778`. Your PC hands it the whole chain.
+
+After that, **Make a Groat package for a friend** builds in the server's address instead of yours, and you can switch
+**Open to the internet** off. To build it into every download, add it to [seeds.json](seeds.json).
+
+A PC that can't be dialled from outside works fully through such a node: it hands over its blocks, hears about new ones
+at once, and fetches waiting payments ([src/p2p.ts](src/p2p.ts), [src/public-node.ts](src/public-node.ts)).
+The one exception: if your PC mines on its own for more than about 7 hours without internet, or with more than about 450 payments
+in its blocks meanwhile, the server can't take its branch in one piece. Then open your PC to the internet for a while, so the server can fetch it.
+
+The server can't spend anyone's coins or make up blocks. But if it's the only node everyone uses, it could hold things up, so
+more than one is better.
+
 Source: [src/config.ts](src/config.ts) (all consensus parameters), [src/chain.ts](src/chain.ts) (validation, mempool,
 difficulty, reorgs), [src/p2p.ts](src/p2p.ts) (networking), [src/netguard.ts](src/netguard.ts) (internet protection), [src/upnp.ts](src/upnp.ts) (router port), [src/miner.ts](src/miner.ts) (CPU miner),
 [src/server.ts](src/server.ts) (HTTP API), [src/daemon.ts](src/daemon.ts) (background runner), [public/index.html](public/index.html) (UI),
