@@ -240,3 +240,91 @@ test('a locked wallet.json is still put back at once when every copy is of this 
   assert.ok(fs.existsSync(file));
   new Wallet(file).unlock(PW);
 });
+
+const gone = (file: string, twin = 'missing') => { fs.rmSync(file, { force: true }); if (twin === 'missing') fs.rmSync(`${file}.bak`, { force: true }); else if (twin === 'damaged') cut(`${file}.bak`); };
+const OLD = 'the password before that';
+
+for (const lost of ['missing', 'missing with a damaged twin', 'damaged']) {
+  test(`a password replaced after it was forgotten never opens an old copy (${lost})`, () => {
+    // A new install, then the owner's words: the copies of the unused first address stay behind, with whatever password was set.
+    const { words } = made();
+    const file = join(tempDir(), 'wallet.json');
+    const w = new Wallet(file);
+    assert.ok(w.restorePhrase(words, never).replaced);
+    w.setPassword(OLD);
+    const locked = new Wallet(file);
+    locked.resetWithPhrase(words);
+    locked.create('newer');
+    locked.setPassword(PW);
+    if (lost === 'damaged') { cut(file); cut(`${file}.bak`); } else gone(file, lost === 'missing' ? 'missing' : 'damaged');
+    const again = new Wallet(file);
+    assert.throws(() => again.unlock(OLD), /wrong password/);
+    again.unlock(PW);
+    assert.ok(again.keys.some((k) => k.label === 'newer'));
+    new Wallet(file).unlock(PW);
+  });
+}
+
+test("a replaced password stays out behind a different wallet's copy too, and the new one works", () => {
+  const { w, file, words } = made();
+  w.setPassword(OLD);
+  const locked = new Wallet(file);
+  locked.resetWithPhrase(words);
+  locked.create('newer');
+  locked.setPassword(PW);
+  const stranger = made().w;
+  for (let i = 0; i < 9; i++) stranger.create(`s${i}`);
+  stranger.setPassword(OTHER);
+  put(w, dated(1), read(stranger.file));
+  gone(file);
+  assert.throws(() => new Wallet(file).unlock(OLD), /wrong password/);
+  const again = new Wallet(file);
+  again.unlock(PW);
+  assert.ok(again.keys.some((k) => k.label === 'newer'));
+});
+
+for (const how of ['missing', 'damaged']) {
+  test(`a different wallet's password opens nothing while the twin is sound (wallet.json ${how})`, () => {
+    const { w, file } = made();
+    w.setPassword(PW);
+    const behind = read(`${file}.bak`);
+    w.create('newer');
+    const stranger = made().w;
+    stranger.setPassword(OTHER);
+    put(w, dated(-400), read(stranger.file));
+    fs.writeFileSync(`${file}.bak`, behind); // another program held it during the last save
+    if (how === 'missing') fs.rmSync(file); else cut(file);
+    const again = new Wallet(file);
+    assert.throws(() => again.unlock(OTHER), /wrong password/);
+    assert.ok(!again.notices.some((n) => /enter its password/.test(n)), again.notices.join('\n'));
+    again.unlock(PW);
+    assert.ok(again.keys.some((k) => k.label === 'newer'));
+  });
+}
+
+test('the notice that a copy was used is still there after unlocking', () => {
+  for (const twin of ['missing', 'sound']) {
+    const { w, file } = made();
+    w.setPassword(PW);
+    gone(file, twin);
+    const again = new Wallet(file);
+    const said = again.notices.filter((n) => /wallet\.json was missing/.test(n));
+    assert.equal(said.length, 1);
+    again.unlock(PW);
+    assert.ok(again.notices.includes(said[0]), twin);
+  }
+});
+
+test('after a reset with the words nothing asks for another password any more', () => {
+  const { w, file } = made();
+  w.setPassword(PW);
+  const stranger = made();
+  for (let i = 0; i < 9; i++) stranger.w.create(`s${i}`);
+  stranger.w.setPassword(OTHER);
+  put(w, dated(1), read(stranger.file));
+  gone(file);
+  const again = new Wallet(file);
+  again.resetWithPhrase(stranger.words);
+  assert.ok(!again.notices.some((n) => /enter its password/.test(n)), again.notices.join('\n'));
+  assert.ok(again.notices.some((n) => n.includes(w.main.address.slice(-6))), 'the other wallet is still named');
+});
