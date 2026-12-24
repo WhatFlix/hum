@@ -385,7 +385,14 @@ export class Wallet {
         try { for (const m of readFileSync(f, 'utf8').matchAll(/"address":\s*"[a-z]+?([0-9a-f]{64})[0-9a-f]{8}"/g)) seen.add(m[1]); } catch { /* gone, or it can't be opened */ }
       }
       const mine = (c: Copy) => named(c.value).some((a) => seen.has(a));
-      if (seen.size) return [...main, ...twin, ...rest.filter(mine), ...rest.filter((c) => !mine(c))];
+      if (seen.size) {
+        const order = [...rest.filter(mine), ...rest.filter((c) => !mine(c))];
+        // This can put another copy in front of the newest numbered one, which may have an address that one lacks.
+        const first = order.find((c) => usable(c.value));
+        const next = first && numbered.find((c) => usable(c.value) && share(first.value, c.value));
+        if (next && next !== first && !this.doubt.includes(next)) this.doubt.push(next);
+        return [...main, ...twin, ...order];
+      }
     }
     return [...main, ...newer, ...twin, ...rest];
   }

@@ -374,3 +374,38 @@ for (const lost of ['missing', 'damaged']) {
     assert.ok(own.keys.some((k) => k.label === 'newer'));
   });
 }
+
+for (const password of [false, true]) {
+  test(`an address only a numbered copy has is not lost track of when the damaged file points to another copy${password ? ' (with a password)' : ''}`, () => {
+    const { w, file } = made();
+    const withKey = (label: string) => {
+      const v = JSON.parse(read(file));
+      const k = generateKeyPair();
+      v.keys.push({ label, created: new Date().toISOString(), ...k, address: '' });
+      return v;
+    };
+    // A later copy without a save number, as an earlier version of Groat left it, with an address of its own.
+    const older = withKey('X');
+    delete older.saves;
+    fs.writeFileSync(join(tempDir(), 'x.json'), JSON.stringify(older));
+    // The numbered copies have another one.
+    fs.writeFileSync(file, JSON.stringify(withKey('Y')));
+    const numbered = new Wallet(file);
+    numbered.create('saved');
+    const y = numbered.keys.find((k) => k.label === 'Y')!.address;
+    if (password) numbered.setPassword(PW);
+    const x = made();
+    fs.writeFileSync(x.file, JSON.stringify(older));
+    fs.rmSync(`${x.file}.bak`, { force: true });
+    fs.rmSync(x.w.backupDir, { recursive: true, force: true });
+    const wx = new Wallet(x.file);
+    const xs = wx.keys.find((k) => k.label === 'X')!.address;
+    const text = without(read(x.file));
+    put(w, dated(1), text);
+    // The start of both files is gone: only X's address can still be read there.
+    for (const f of [file, `${file}.bak`]) fs.writeFileSync(f, '\0'.repeat(400) + text.slice(text.indexOf(w.main.address) + 80));
+    const again = new Wallet(file);
+    if (again.locked) again.unlock(PW);
+    for (const a of [w.main.address, xs, y]) assert.ok(again.get(a) || again.notices.some((n) => n.includes(a.slice(-6))), `${a.slice(-6)} is neither in the wallet nor named: ${again.notices.join('\n')}`);
+  });
+}
