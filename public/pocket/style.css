@@ -34,8 +34,7 @@ header.top { display: flex; align-items: center; justify-content: space-between;
 .on-restore header.top, .on-pin header.top, .on-askpin header.top, .on-words header.top, .on-remove header.top, .on-settings header.top { display: none; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; }
 .brand small { display: none; }
-.gem { width: 24px; height: 24px; border-radius: 8px; background: conic-gradient(from 200deg, var(--accent), var(--accent2), var(--cyan), var(--accent)); position: relative; }
-.gem i { position: absolute; inset: 5.5px; border-radius: 3px; background: var(--bg); }
+.gem { width: 24px; height: 24px; flex: none; fill: var(--accent); }
 .icon-btn { width: 44px; height: 44px; margin-right: -8px; border-radius: 50%; border: 0; background: transparent; color: var(--muted); font-size: 21px; }
 
 main { max-width: 520px; margin: 0 auto; padding: 4px 20px 40px; }
