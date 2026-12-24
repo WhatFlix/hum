@@ -397,6 +397,19 @@ describe('nodes are not set against each other', () => {
     assert.equal((await fetch(`http://${b.address}/p2p/status`)).status, 200);
   });
 
+  test('waiting payments are not pressed on a peer that is still catching up', async () => {
+    const { a, b, ca, rich } = await pair();
+    grow(ca, who().addr, 10);
+    for (let i = 0; i < 24; i++) assert.ok('txid' in ca.submitTx(pay(rich, who().addr, 1000, i)));
+    let told = 0;
+    const real = (a.p2p as any).request.bind(a.p2p);
+    (a.p2p as any).request = (at: string, path: string, body: unknown) => { if (path === '/p2p/tx') told++; return real(at, path, body); };
+    await (a.p2p as any).tick();
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(told, 0);
+    assert.deepEqual(b.blamed, []);
+  });
+
   test('payments that clash cost neither side anything', async () => {
     const { a, b, ca, cb, rich, peer } = await pair();
     for (let i = 0; i < 8; i++) {

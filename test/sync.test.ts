@@ -256,7 +256,8 @@ describe('an honest peer is never blamed', () => {
     const { node, peer, log } = client(a, address);
     await node.syncFrom(peer);
     assert.equal(a.height, 3, log.join('\n'));
-    assert.equal(peer.failures, 1, 'but a peer that hands over a block at a time lets others go first');
+    await node.syncFrom(peer);
+    assert.equal(a.height, 3, 'but a peer that hands over a block at a time lets others go first');
   });
 
   test('finding our own block while syncing is not the peer\'s fault', async () => {

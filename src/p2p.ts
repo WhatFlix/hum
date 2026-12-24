@@ -53,6 +53,9 @@ export interface PeerState {
   heard?: Set<string>;
   /** when it refused waiting payments we told it about again */
   refused?: number[];
+  /** rounds in a row that it stopped answering while we synced from it, and when it may have another go */
+  stalls?: number;
+  syncAfter?: number;
 }
 
 interface Options {
@@ -464,7 +467,7 @@ export class P2P {
       if (again && r === 'refused') (p.refused ??= []).push(Date.now());
       p.heard ??= new Set();
       if (p.heard.size > 10_000) p.heard.clear();
-      p.heard.add(txId(tx));
+      if (r === 'taken' || p.height >= this.chain.height - 5) p.heard.add(txId(tx)); // one that's catching up can't judge yet
     }
     this.lines.delete(p.address);
   }
@@ -593,7 +596,7 @@ export class P2P {
    * Each batch is checked (links + proof of work, in parallel) before the next is requested.
    */
   async syncFrom(p: PeerState) {
-    if (this.syncing) return;
+    if (this.syncing || Date.now() < (p.syncAfter ?? 0)) return;
     this.syncing = true;
     try {
       const st = await this.request(p.address, '/p2p/status');
@@ -747,9 +750,13 @@ export class P2P {
       }
       if (dropped && blocks.length < SYNC_BATCH) {
         // Hardly anything arrived. Let others go first, or a peer could hold us back by handing over a block at a time.
-        this.punishPeer(p, 5, 'stopped answering while we synced from it');
-        this.markFailure(p);
-      } else this.markAlive(p, st);
+        p.stalls = (p.stalls ?? 0) + 1;
+        p.syncAfter = Date.now() + Math.min(600_000, 15_000 * 2 ** p.stalls);
+        this.punishPeer(p, 10, 'stalled while we synced from it');
+      } else {
+        p.stalls = 0;
+        this.markAlive(p, st);
+      }
       const reorg = r.disconnected ? `, replaced our last ${r.disconnected} block(s)` : '';
       const back = r.restored?.length ? `, ${r.restored.length} tx back in mempool` : '';
       this.log(`synced from ${p.address}: height ${before} → ${this.chain.height}${reorg}${back}`);

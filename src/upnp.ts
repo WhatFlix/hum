@@ -121,8 +121,9 @@ export class PortMapper {
     return mine;
   }
 
-  open(): Promise<UpnpStatus> { return this.inTurn(() => this.openNow()); }
-  close(): Promise<UpnpStatus> { return this.inTurn(() => this.closeNow()); }
+  private wanted = false;
+  open(): Promise<UpnpStatus> { this.wanted = true; return this.inTurn(() => this.openNow()); }
+  close(): Promise<UpnpStatus> { this.wanted = false; return this.inTurn(() => this.closeNow()); }
 
   private async openNow(): Promise<UpnpStatus> {
     clearInterval(this.timer);
@@ -160,6 +161,7 @@ export class PortMapper {
   private async map() {
     const gw = this.gw ??= await discover();
     const client = await localAddressFor(gw);
+    if (!this.wanted) throw new Error('switched off meanwhile');
     const args = (lease: number) => ({
       NewRemoteHost: '', NewExternalPort: this.port, NewProtocol: 'TCP', NewInternalPort: this.port,
       NewInternalClient: client, NewEnabled: 1, NewPortMappingDescription: 'Groat node', NewLeaseDuration: lease,
