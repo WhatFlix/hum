@@ -422,6 +422,7 @@ It has no wallet, miner or dashboard: just the chain, on port 7778. It needs Gro
 2. While creating it, paste all of [server/setup.sh](server/setup.sh) into the box called **user data** or **cloud config**.
    It installs itself in a few minutes, updates itself daily, and goes back to the old version if a new one doesn't work.
    (On a server you already have: `sudo bash setup.sh`.) If the provider has its own firewall, allow TCP port 7778.
+   The daily update covers Groat and Node.js, not setup.sh itself: for a newer one, run it on the server again.
 3. Open `http://<server address>:7778` in a browser. It should say the node is running.
 4. In Groat on your PC: **Network → Link another PC** → `<server address>:7778`. Your PC hands it the whole chain.
 
@@ -430,8 +431,8 @@ After that, **Make a Groat package for a friend** builds in the server's address
 
 A PC that can't be dialled from outside works fully through such a node: it hands over its blocks, hears about new ones
 at once, and fetches waiting payments ([src/p2p.ts](src/p2p.ts), [src/public-node.ts](src/public-node.ts)).
-The one exception: if your PC mines on its own for more than about 7 hours without internet, the server can't take its branch in one
-piece. Then open your PC to the internet for a while, so the server can fetch it.
+The one exception: if your PC mines on its own for more than about 7 hours without internet, or with more than about 450 payments
+in its blocks meanwhile, the server can't take its branch in one piece. Then open your PC to the internet for a while, so the server can fetch it.
 
 The server can't spend anyone's coins or make up blocks. But if it's the only node everyone uses, it could hold things up, so
 more than one is better.

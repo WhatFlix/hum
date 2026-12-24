@@ -75,8 +75,11 @@ export interface PeerState {
   stuck?: number;
   giveAfter?: number;
   giving?: boolean;
-  /** times we've handed it a lot of blocks */
+  /** times we've handed it a lot of blocks, or blocks it then didn't have */
   gives?: number;
+  /** uploads to it that broke off in a row, and how many blocks to send at once since */
+  lost?: number;
+  giveSize?: number;
   /** the tip it reported at the last check */
   tipBefore?: string;
   /** its nodeId, new each time it starts */
@@ -145,8 +148,10 @@ const MAX_HANDED_BYTES = 3_500_000;
 /** Senders whose handed-over blocks may be on their way in at the same time (they're held in memory), and of those, per network. */
 const MAX_HANDING = 8;
 const HANDING_PER_NET = 2;
-/** Handed-over blocks must arrive at least this fast (bytes a second), and once all places are taken, within this long. */
+/** Once all places are taken, whoever is slowest and below this rate (bytes a second) gives way to someone new. */
 const HANDING_RATE = 25_000;
+/** Below this it isn't a slow line but nothing at all: cut off after HANDING_GRACE, also when there's room. */
+const HANDING_DRIP = 1_000;
 const HANDING_GRACE = 5_000;
 /** How long /p2p/next waits, how many may wait at once, and how many of those one sender may have. */
 const NEXT_WAIT = 20_000;
@@ -274,7 +279,7 @@ export class P2P {
     for (const s of this.opts.seeds) this.addPeer(s, { source: 'manual' });
     this.v6Ready = this.refreshStableV6();
     setInterval(() => this.refreshStableV6(), 10 * 60_000).unref();
-    this.server = createServer({ connectionsCheckingInterval: 2_000, headersTimeout: 10_000, requestTimeout: 60_000, keepAliveTimeout: 5_000 }, (req, res) => this.answer(req, res));
+    this.server = createServer({ connectionsCheckingInterval: 2_000, headersTimeout: 10_000, requestTimeout: 180_000 /* a big hand-over from a slow line; others get less, see readJson */, keepAliveTimeout: 5_000 }, (req, res) => this.answer(req, res));
     // Slow or idle connections are dropped instead of piling up.
     this.server.maxConnections = 128;
     this.server.maxRequestsPerSocket = 100; // so nobody keeps a slot for good
@@ -384,7 +389,7 @@ export class P2P {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: 'error',
-      signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : path === '/p2p/block' ? 30_000 : path === '/p2p/branch' ? 150_000 : path.startsWith('/p2p/next') ? NEXT_WAIT + 5_000 : path.startsWith('/p2p/headers') ? 15_000 : 5_000),
+      signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : path === '/p2p/block' ? 30_000 : path === '/p2p/branch' ? 240_000 : path.startsWith('/p2p/next') ? NEXT_WAIT + 5_000 : path.startsWith('/p2p/headers') ? 15_000 : 5_000),
     });
     const said = Date.parse(res.headers.get('date') ?? '');
     const known = this.peers.get(address);
@@ -815,7 +820,9 @@ export class P2P {
         }
         return;
       }
-      const r = this.chain.tryReorg(blocks, true);
+      const fresh = this.stillNew(blocks);
+      if (!fresh) return; // someone else brought them, or our chain moved on, while we were downloading: nobody's fault
+      const r = this.chain.tryReorg(fresh, true);
       if (r.error) {
         if (r.invalid) this.punishPeer(p, 100, r.error);
         else if (r.later) this.markFailure(p); // dated ahead of our clock: try again shortly, no blame
@@ -841,6 +848,10 @@ export class P2P {
       // one that keeps doing it is holding up syncing from everyone else, and is soon banned.
       // One that didn't answer at all may just be a PC nobody can dial.
       if (there) this.punishPeer(p, 10, 'stalled while we synced from it');
+      else { // but don't keep trying it at the expense of others
+        p.stalls = (p.stalls ?? 0) + 1;
+        p.syncAfter = Date.now() + Math.min(600_000, 5_000 * 2 ** p.stalls);
+      }
       this.markFailure(p);
     } finally {
       this.syncing = false;
@@ -877,12 +888,12 @@ export class P2P {
         const { height: fork } = await this.request(p.address, '/p2p/locate', { locator: this.chain.locator() });
         if (!Number.isSafeInteger(fork) || fork < 0 || fork >= this.chain.height) break;
         // It said it took them, but doesn't have them. It may have switched branch; or it wants us to send them for ever.
-        if (fork < has) break;
+        if (fork < has) { p.gives = (p.gives ?? 0) + 1; break; }
         const blocks: Block[] = [];
         let bytes = 0;
         // A competing branch only counts once it has more work than theirs, so that much has to go in one piece.
         for (let h = fork + 1; h <= this.chain.height && blocks.length < MAX_HANDED && bytes < MAX_HANDED_BYTES; h++) {
-          if (blocks.length >= SYNC_BATCH && this.chain.work[h - 1] > theirs) break;
+          if (blocks.length >= (p.giveSize ?? SYNC_BATCH) && this.chain.work[h - 1] > theirs) break;
           blocks.push(this.chain.blocks[h]);
           bytes += 500 + (this.chain.txCountAt(h) - 1) * 7_200; // the reward isn't signed, so it's small
         }
@@ -899,6 +910,8 @@ export class P2P {
           continue;
         }
         given += blocks.length;
+        p.lost = 0;
+        if (p.giveSize) p.giveSize = Math.min(SYNC_BATCH, p.giveSize * 2);
         has = fork + blocks.length;
         await new Promise((r) => setTimeout(r, 100));
       }
@@ -908,7 +921,11 @@ export class P2P {
       p.giveAfter = Date.now() + Math.min(3_600_000, 10_000 * 2 ** Math.min(p.gives ?? 0, 10));
       if (given) this.log(`handed ${given} block(s) to ${p.address}, which can't fetch them from here`);
     } catch (e: any) {
-      p.giveAfter = Date.now() + 15_000; // e.g. it's busy with someone else's
+      if (!e?.status) { // it broke off, perhaps because our line is slow: send less at once, and less often
+        p.lost = (p.lost ?? 0) + 1;
+        p.giveSize = Math.max(10, Math.floor((p.giveSize ?? SYNC_BATCH) / 2));
+      }
+      p.giveAfter = Date.now() + Math.min(600_000, 15_000 * 2 ** Math.min(p.lost ?? 0, 10)); // e.g. it's busy with someone else's
       if (e?.status && e.status !== 429 && e.status !== 409) this.log(`${p.address} didn't take our blocks: ${e.message}`);
     } finally {
       p.giving = false;
@@ -921,16 +938,17 @@ export class P2P {
     const all = [...this.handing.values()];
     if (this.handing.has(key) || (isPublicIp(ip) && all.filter((h) => h.net === net).length >= HANDING_PER_NET)) return false;
     if (all.length >= MAX_HANDING) {
-      // Whoever has been sending longest gives way, so slow senders can't keep everyone else out.
-      const slow = all.filter((h) => !h.done && Date.now() - h.since > HANDING_GRACE).sort((a, b) => a.since - b.since)[0];
-      if (!slow) return false;
+      // The slowest gives way, so slow senders can't keep everyone else out. (Everyone gets a second to begin.)
+      const rate = (h: { since: number; got: number }) => (h.got * 1000) / (Date.now() - h.since);
+      const slow = all.filter((h) => !h.done && Date.now() - h.since > 1_000).sort((a, b) => rate(a) - rate(b))[0];
+      if (!slow || rate(slow) >= HANDING_RATE) return false;
       slow.drop();
     }
     const place = { net, since: Date.now(), got: 0, done: false, drop: () => { leave(); req.socket.destroy(); } };
     const pace = setInterval(() => {
       const ms = Date.now() - place.since;
-      if (place.done || ms < HANDING_GRACE || place.got >= (HANDING_RATE * ms) / 1000) return;
-      this.bans.punish(ip, 5, 'handed blocks over too slowly');
+      if (place.done || ms < HANDING_GRACE || place.got >= (HANDING_DRIP * ms) / 1000) return;
+      this.bans.punish(ip, 2, 'handed blocks over too slowly');
       place.drop();
     }, 1_000);
     const leave = () => { clearInterval(pace); if (this.handing.get(key) === place) this.handing.delete(key); };
@@ -993,6 +1011,19 @@ export class P2P {
   }
 
   /** Blocks handed to us by a node we can't dial. Checked exactly as if we had fetched them. */
+  /**
+   * What's left to add of blocks that were checked a while ago. Another node may have brought some of them meanwhile,
+   * even past a checkpoint, and then the rest must be judged from where it now joins our chain. Null if it can't any more.
+   */
+  private stillNew(blocks: any[]): any[] | null {
+    let known = 0;
+    while (known < blocks.length && this.chain.heightOf.has(Chain.hashOf(blocks[known]) ?? '')) known++;
+    const left = blocks.slice(known);
+    if (!left.length) return left;
+    const fork = this.chain.heightOf.get(left[0].header.prevHash);
+    return fork === undefined || this.chain.reorgRefusal(fork) ? null : left;
+  }
+
   private async takeBranch(raw: unknown, ip: string, sender?: string): Promise<{ status: number; body: unknown }> {
     const no = (status: number, error: string) => ({ status, body: { error } });
     if (!Array.isArray(raw) || !raw.length || raw.length > MAX_HANDED || !Chain.hashOf(raw[0])) {
@@ -1036,7 +1067,10 @@ export class P2P {
         return no(400, checked.problem);
       }
       const before = chain.height;
-      const r = chain.tryReorg(checked.blocks, true);
+      const fresh = this.stillNew(checked.blocks);
+      if (!fresh) return no(409, 'our chain changed meanwhile');
+      if (!fresh.length) return { status: 200, body: { status: 'known', height: chain.height } };
+      const r = chain.tryReorg(fresh, true);
       if (r.error) {
         if (r.invalid) this.bans.punish(ip, 100, r.error);
         return no(r.invalid ? 400 : r.later ? 503 : 409, r.error);
@@ -1378,11 +1412,16 @@ async function readJson(req: IncomingMessage, limit: number, onData: (bytes: num
   if (Number(req.headers['content-length'] ?? 0) > limit) throw new Error('body too large');
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const c of req) {
-    size += c.length;
-    onData(c.length);
-    if (size > limit) throw new Error('body too large');
-    chunks.push(c);
+  const late = limit > 1_000_000 ? undefined : setTimeout(() => req.socket.destroy(), 60_000);
+  try {
+    for await (const c of req) {
+      size += c.length;
+      onData(c.length);
+      if (size > limit) throw new Error('body too large');
+      chunks.push(c);
+    }
+  } finally {
+    clearTimeout(late);
   }
   return JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
 }

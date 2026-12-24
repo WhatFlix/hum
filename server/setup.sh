@@ -25,7 +25,9 @@ SELF=/usr/local/sbin/groat-node-setup
 
 say() { echo "[groat] $*"; }
 fail() { echo "[groat] $*" >&2; exit 1; }
-fetch() { curl -fsSL --proto '=https' --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 -o "$2" "$1" || fail "could not download $1"; }
+fetch() { curl -fsSL --proto '=https' --retry 5 --retry-delay 3 --retry-all-errors --connect-timeout 20 --speed-limit 1000 --speed-time 60 -o "$2" "$1" || fail "could not download $1"; }
+
+note() { cat "$APP/$1" 2> /dev/null || true; } # something an earlier run wrote down
 
 [ "$(id -u)" = 0 ] || fail "run this as root: sudo bash setup.sh"
 [ -d /run/systemd/system ] || fail "this needs a server that uses systemd (Ubuntu 22.04 or newer, Debian 12 or newer)"
@@ -94,6 +96,7 @@ Wants=network-online.target
 [Service]
 Type=oneshot
 ExecStart=$SELF
+TimeoutStartSec=2h
 Restart=on-failure
 RestartSec=30min
 
@@ -113,18 +116,20 @@ Persistent=yes
 WantedBy=timers.target
 UNIT
 
-changed=
 for unit in groat-node.service groat-node-update.service groat-node-update.timer; do
   if ! cmp -s "$work/$unit" "/etc/systemd/system/$unit"; then
     install -m 644 "$work/$unit" "/etc/systemd/system/$unit"
-    changed=yes
+    touch "$APP/restart-needed" # on the disk, so that it also happens if this run is cut off
   fi
 done
 if [ ! "$0" -ef "$SELF" ]; then
   grep -qs '^# groat-node-setup:' "$0" || fail "save this script to a file first, then run: sudo bash setup.sh"
-  install -m 755 "$0" "$SELF"
+  install -m 755 "$0" "$SELF.tmp"
+  sync -f "$SELF.tmp"
+  mv "$SELF.tmp" "$SELF"
 fi
-[ -z "$changed" ] || systemctl daemon-reload
+sync -f /etc/systemd/system
+systemctl daemon-reload
 systemctl enable -q groat-node-update.service
 systemctl enable -q --now groat-node-update.timer
 # Started by hand or by the server's first boot, there's nobody to try again after a failure but the update service.
@@ -141,18 +146,29 @@ if ! command -v curl > /dev/null || ! command -v unzip > /dev/null || ! command 
   export DEBIAN_FRONTEND=noninteractive
   # A new server is often busy updating itself, and then apt refuses: keep trying for ten minutes.
   until=$((SECONDS + 600))
-  until apt-get update -q && apt-get install -yq curl ca-certificates unzip xz-utils; do
+  until { dpkg --configure -a || true; } && apt-get update -q && apt-get install -yq curl ca-certificates unzip xz-utils; do
     [ "$SECONDS" -lt "$until" ] || fail "could not install curl, unzip and xz-utils"
     sleep 10
   done
 fi
 
-# ---- Node.js ----
+# ---- what's the newest? ----
 fetch "$NODE_DIST/SHASUMS256.txt" "$work/node.txt"
 line=$(grep -E "^[0-9a-f]{64}  node-v24\.[0-9]+\.[0-9]+-linux-$ARCH\.tar\.xz$" "$work/node.txt") || fail "nodejs.org's list has no Node.js 24 for this server"
 tarball=${line#*  }
 node=${tarball%.tar.xz}
-if [ ! -x "$APP/$node/bin/node" ]; then
+fetch "$RELEASES/SHA256SUMS.txt" "$work/SHA256SUMS.txt"
+sum=$(grep -E '^[0-9a-f]{64}  Groat\.zip$' "$work/SHA256SUMS.txt") || fail "the release has no fingerprint for Groat.zip"
+id=${sum:0:16}
+new="groat-$id $node"
+too_old="the newest Groat release is too old for a public node: it needs 1.5.0 or newer"
+[ "$(note too-old)" != "$id" ] || fail "$too_old"
+# If these didn't work last time, they may be damaged on the disk: download them again, but only once.
+again=
+[ "$(note failed)" != "$new" ] || again=yes
+
+# ---- Node.js ----
+if [ -n "$again" ] || [ ! -x "$APP/$node/bin/node" ]; then
   say "downloading $node"
   fetch "$NODE_DIST/$tarball" "$work/$tarball"
   (cd "$work" && echo "$line" | sha256sum -c --quiet -) || fail "the Node.js download doesn't match its fingerprint"
@@ -163,16 +179,14 @@ if [ ! -x "$APP/$node/bin/node" ]; then
 fi
 
 # ---- Groat ----
-fetch "$RELEASES/SHA256SUMS.txt" "$work/SHA256SUMS.txt"
-sum=$(grep -E '^[0-9a-f]{64}  Groat\.zip$' "$work/SHA256SUMS.txt") || fail "the release has no fingerprint for Groat.zip"
-id=${sum:0:16}
-if [ ! -d "$APP/groat-$id" ]; then
+if [ -n "$again" ] || [ ! -d "$APP/groat-$id" ]; then
   say "downloading Groat"
   fetch "$RELEASES/Groat.zip" "$work/Groat.zip"
   (cd "$work" && echo "$sum" | sha256sum -c --quiet -) || fail "the Groat download doesn't match its fingerprint"
   unzip -q "$work/Groat.zip" -d "$work/unzipped"
-  [ -f "$work/unzipped/Groat/src/public-node.ts" ] || fail "the newest Groat release is too old for a public node: it needs 1.5.0 or newer"
+  [ -f "$work/unzipped/Groat/src/public-node.ts" ] || { echo "$id" > "$APP/too-old"; fail "$too_old"; }
   sync -f "$work"
+  rm -rf -- "${APP:?}/groat-$id"
   mv "$work/unzipped/Groat" "$APP/groat-$id"
 fi
 chown -R root:root "$APP/$node" "$APP/groat-$id"
@@ -205,14 +219,17 @@ start() {
 good_groat='' good_node=''
 [ ! -f "$APP/good" ] || read -r good_groat good_node < "$APP/good" || true
 if [ ! -d "$APP/$good_groat" ] || [ ! -d "$APP/$good_node" ]; then good_groat='' good_node=''; fi
-new="groat-$id $node"
-if [ "$good_groat $good_node" = "$new" ] && [ -z "$changed" ] && systemctl is-active -q groat-node; then
+if [ "$good_groat $good_node" = "$new" ] && [ ! -e "$APP/restart-needed" ] && systemctl is-active -q groat-node; then
+  rm -f "$APP/failed"
   say "already up to date"
   exit 0
 fi
-if [ "$(cat "$APP/refused" 2> /dev/null || true)" = "$new" ] && [ -n "$good_groat" ]; then
+if [ "$(note refused)" = "$new" ] && [ -n "$good_groat" ]; then
   say "the newest version didn't work here last time: staying on the one that does"
-  if [ "$(readlink "$APP/current")" != "$good_groat" ] || ! systemctl is-active -q groat-node; then start "$good_groat" "$good_node"; fi
+  if [ "$(readlink "$APP/current") $(readlink "$APP/node")" != "$good_groat $good_node" ] || [ -e "$APP/restart-needed" ] || ! systemctl is-active -q groat-node; then
+    start "$good_groat" "$good_node"
+    rm -f "$APP/restart-needed"
+  fi
   exit 0
 fi
 systemctl enable -q groat-node.service
@@ -225,20 +242,24 @@ if ! answers; then
     answers || fail "neither the new version nor the old one answers: see journalctl -u groat-node"
     fail "the new version didn't answer, so the old one is back"
   fi
-  systemctl stop groat-node || true
-  rm -rf -- "${APP:?}/groat-$id" "${APP:?}/$node" # downloaded afresh next time, in case these are damaged
-  fail "the node didn't answer"
+  # systemd keeps trying to start it: it may be something else, such as a full disk, that passes.
+  case "$(note failed)" in
+    "$new") echo "$new, also when downloaded again" > "$APP/failed" ;;
+    "$new,"*) ;;
+    *) echo "$new" > "$APP/failed" ;;
+  esac
+  fail "the node didn't answer: see journalctl -u groat-node"
 fi
 echo "$new" > "$APP/good.tmp"
 sync -f "$APP"
 mv "$APP/good.tmp" "$APP/good"
-rm -f "$APP/refused"
+rm -f "$APP/refused" "$APP/failed" "$APP/too-old" "$APP/restart-needed"
 # Only the versions in use, and the ones before them, are kept.
 for old in "$APP"/groat-* "$APP"/node-v*; do
   case "${old##*/}" in "groat-$id" | "$node" | "$good_groat" | "$good_node") ;; *) rm -rf -- "$old" ;; esac
 done
 
-address=$(ip -4 route get 1.1.1.1 2> /dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+address=$(ip -4 route get 1.1.1.1 2> /dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p' || true)
 case "$address" in # many clouds give the server a private address and keep the public one to themselves
   10.* | 192.168.* | 172.1[6-9].* | 172.2[0-9].* | 172.3[01].* | 100.6[4-9].* | 100.[7-9][0-9].* | 100.1[01][0-9].* | 100.12[0-7].*) address= ;;
 esac

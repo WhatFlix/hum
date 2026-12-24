@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
-import { createServer, type Server } from 'node:http';
+import { createServer, request as httpRequest, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -59,6 +59,15 @@ function home(chain: Chain, address: string) {
   return { node, peer, log };
 }
 const nodeHeaders = { 'content-type': 'application/json', 'x-groat-chain': CHAIN_ID, 'x-groat-node': 'test' };
+/** Hands blocks over from another address of this computer, so it counts as another PC. */
+const handFrom = (from: string, address: string, blocks: unknown) => new Promise<number>((resolve, reject) => {
+  const [host, port] = address.split(':');
+  const body = JSON.stringify({ blocks });
+  const req = httpRequest({ host, port, localAddress: from, path: '/p2p/branch', method: 'POST', headers: { ...nodeHeaders, 'content-length': Buffer.byteLength(body) } }, (res) => { res.resume(); resolve(res.statusCode!); });
+  req.once('error', reject);
+  req.end(body);
+});
+const banned = (n: P2P) => { const said: string[] = []; n.bans.punish = (_ip, points, why) => { if (points) said.push(`${points} ${why}`); return false; }; return said; };
 const handBlocks = (address: string, blocks: unknown) => fetch(`http://${address}/p2p/branch`, { method: 'POST', headers: nodeHeaders, body: JSON.stringify({ blocks }) });
 
 describe('a home PC nobody can dial', () => {
@@ -114,6 +123,40 @@ describe('a home PC nobody can dial', () => {
     assert.equal((await handBlocks(s.address, LONG)).status, 200);
     assert.equal(b.tip.hash, a.tip.hash);
     assert.deepEqual(said, []);
+  });
+
+  test('blocks that someone else brings while they are being checked cost nobody anything', async () => {
+    const b = new Chain(tempDir(), { checkpoints: [[2, LONG[1].hash]] });
+    const s = await serve(b), said = banned(s.node);
+    // One hands over, the other's are already checked by then: past the checkpoint, from before it.
+    const fresh = (s.node as any).stillNew(LONG);
+    assert.equal(fresh.length, 3);
+    assert.equal((await handBlocks(s.address, LONG.slice(0, 2))).status, 200);
+    assert.equal((s.node as any).stillNew(LONG).length, 1);
+    assert.equal((s.node as any).stillNew(RIVAL), null, 'a branch from before the checkpoint is too late');
+    assert.deepEqual(said, []);
+  });
+
+  // Only Linux lets a program use all of 127.x.x.x without setting it up.
+  test('two PCs at different addresses fill a new server at the same moment', { skip: process.platform !== 'linux' }, async () => {
+    for (let i = 0; i < 3; i++) {
+      const b = new Chain(tempDir(), { checkpoints: [[2, LONG[1].hash]] });
+      const s = await serve(b), said = banned(s.node);
+      const got = await Promise.all([handFrom('127.0.0.2', s.address, LONG), handFrom('127.0.0.3', s.address, LONG)]);
+      assert.deepEqual(got, [200, 200]);
+      assert.equal(b.height, 3);
+      assert.deepEqual(said, []);
+    }
+  });
+
+  test('sends less at once, and less often, after an upload broke off', async () => {
+    const a = chainOf(...LONG), h = home(a, (await serve(tempChain())).address);
+    const real = (h.node as any).request.bind(h.node);
+    (h.node as any).request = (to: string, path: string, body: any) => { if (path !== '/p2p/branch') return real(to, path, body); throw new Error('socket hang up'); };
+    const waits: number[] = [];
+    for (let i = 0; i < 3; i++) { h.peer.giveAfter = 0; await h.node.handOver(h.peer); waits.push(Math.round((h.peer.giveAfter - Date.now()) / 1000)); }
+    assert.deepEqual(waits, [30, 60, 120]);
+    assert.equal(h.peer.giveSize, 62);
   });
 
   test('is not made to upload for ever by a node that never keeps the blocks', async () => {
@@ -181,7 +224,6 @@ describe('a home PC nobody can dial', () => {
 });
 
 describe('what a server accepts from strangers', () => {
-  const banned = (n: P2P) => { const said: string[] = []; n.bans.punish = (_ip, points, why) => { if (points) said.push(`${points} ${why}`); return false; }; return said; };
 
   test('blocks without real proof of work are refused, blamed, and change nothing', async () => {
     const fake = tempChain(); grow(fake, who().addr, 3);
@@ -212,7 +254,7 @@ describe('what a server accepts from strangers', () => {
     const b = tempChain(), s = await serve(b); banned(s.node);
     (s.node as any).syncing = true; // someone is dripping their chain to us
     const dropped: number[] = [];
-    for (let i = 0; i < 8; i++) (s.node as any).handing.set(`slow${i}`, { net: `n${i}`, since: Date.now() - 6_000 + i, got: 1, done: false, drop: () => { dropped.push(i); (s.node as any).handing.delete(`slow${i}`); } });
+    for (let i = 0; i < 8; i++) (s.node as any).handing.set(`slow${i}`, { net: `n${i}`, since: Date.now() - 1_500, got: 1_000 + i, done: false, drop: () => { dropped.push(i); (s.node as any).handing.delete(`slow${i}`); } });
     assert.equal((await handBlocks(s.address, LONG)).status, 200);
     assert.deepEqual(dropped, [0], 'the slowest one gave way');
     assert.equal(b.height, 3);
@@ -230,6 +272,12 @@ describe('what a server accepts from strangers', () => {
     clearInterval(drip);
     assert.match(said.join(), /too slowly/);
     assert.equal((s.node as any).handing.size, 0);
+  });
+
+  test('but nobody gives way who is sending at a normal speed', async () => {
+    const s = await serve(tempChain()); banned(s.node);
+    for (let i = 0; i < 8; i++) (s.node as any).handing.set(`busy${i}`, { net: `n${i}`, since: Date.now() - 1_500, got: 500_000, done: false, drop: () => assert.fail('cut off') });
+    assert.equal((await handBlocks(s.address, LONG)).status, 429);
   });
 
   test('a branch with no more work, or that fits nowhere, is refused without blame', async () => {
