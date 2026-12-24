@@ -753,14 +753,16 @@ export class P2P {
           this.bans.punish(ip, 50, 'malformed transaction');
           return reply(res, 400, { error: 'malformed transaction' });
         }
-        if (this.seen.has(id)) return reply(res, 200, { status: 'known' });
+        // One we took and later dropped (its coins were spent elsewhere) may be good again, so it's looked at afresh.
+        const dropped = this.seen.has(id) && !chain.mempool.has(id) && !chain.txIndex.has(id);
+        if (this.seen.has(id) && !dropped) return reply(res, 200, { status: 'known' });
         const r = chain.submitTx(body.tx);
         // Remembered only once accepted: the id doesn't cover the signature, so a copy with a broken
         // signature sent first must not make us ignore the real payment.
         if (!('error' in r)) this.remember(id);
         if ('error' in r) {
           // Bad signatures are deliberate; "already spent" or "mempool full" happen to honest nodes too.
-          this.bans.punish(ip, /signature|malformed|invalid|public key/i.test(r.error) ? 50 : 2, `bad transaction: ${r.error}`);
+          if (!dropped) this.bans.punish(ip, /signature|malformed|invalid|public key/i.test(r.error) ? 50 : 2, `bad transaction: ${r.error}`);
           return reply(res, 400, r);
         }
         this.broadcastTx(chain.mempool.get(r.txid)!, sender);

@@ -135,9 +135,9 @@ function fmt(units) {
   const frac = String(u % 100_000_000n).padStart(8, '0').replace(/0+$/, '');
   return (neg ? '-' : '') + whole + (frac ? '.' + frac : '');
 }
-/** "1.5" -> 150000000 base units, or null. */
+/** "1.5" -> 150000000 base units, or null. A comma is refused, not guessed at: "0,5" is half a coin to many people. */
 function parseAmount(s) {
-  s = String(s ?? '').trim().replace(/,/g, '');
+  s = String(s ?? '').trim();
   if (!/^\d+(\.\d{1,8})?$/.test(s)) return null;
   const [i, f = ''] = s.split('.');
   const u = BigInt(i) * 100_000_000n + BigInt((f + '00000000').slice(0, 8));
@@ -899,7 +899,7 @@ function receive() {
     if (memo.value.trim()) q.set('memo', memo.value.trim());
     const text = `groat:${s.address}${q.toString() ? '?' + q : ''}`;
     current = text;
-    note.textContent = units ? `Asking for ${fmt(units)} ${tk()}${memo.value.trim() ? ` for "${memo.value.trim()}"` : ''}` : 'Anyone can scan this to pay you.';
+    note.textContent = units ? `Asking for ${fmt(units)} ${tk()}${memo.value.trim() ? ` for "${memo.value.trim()}"` : ''}` : amt.value.trim() ? 'That isn\'t an amount: use a dot for part of a coin, like 0.5' : 'Anyone can scan this to pay you.';
     try {
       const { svg } = await get(`/wallet/api/qr?d=${encodeURIComponent(text)}`);
       if (current === text) img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
@@ -1005,7 +1005,7 @@ function send(prefill = {}) {
     err.textContent = '';
     const here = way.page;
     const units = parseAmount(amt.value);
-    if (!units) return (err.textContent = 'Enter an amount, like 2.5');
+    if (!units) return (err.textContent = amt.value.includes(',') ? 'Use a dot for part of a coin, like 0.5, and no commas' : 'Enter an amount, like 2.5');
     let dest = to.value.trim(), name = null;
     if (!dest) return (err.textContent = 'Who are you paying?');
     if (/^@?[a-z0-9_]{3,15}$/i.test(dest) && !dest.toLowerCase().startsWith(ADDRESS_PREFIX)) {

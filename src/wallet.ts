@@ -32,6 +32,8 @@ interface WalletFile {
   phrases: string[];
   /** Set once the owner has shown they wrote [0] down. */
   phraseConfirmed?: string;
+  /** Set once a phrase or backup was restored into it, so another restore is added beside it, never put in its place. */
+  restored?: string;
   /** Goes up with every change, so the newest copy can be told without trusting the PC's clock. Absent before 1.1. */
   saves?: number;
   keys: WalletKey[];
@@ -150,7 +152,7 @@ function phraseBytes(text: string): Buffer {
   return Buffer.from(mnemonicToEntropy(words, wordlist));
 }
 
-const GAP = 20; // addresses checked past the last used one when looking for coins
+const GAP = 100; // addresses checked past the last used one when looking for coins (about 0.1 s of work)
 const KEEP_BACKUPS = 30;
 const stamp = () => new Date().toISOString().replace(/[:.]/g, '-');
 const parsed = (file: string): any => { try { return JSON.parse(cleanText(readFileSync(file, 'utf8'))); } catch { return null; } };
@@ -180,6 +182,7 @@ export class Wallet {
   keys: WalletKey[] = [];
   phrases: Buffer[] = [];
   phraseConfirmed: string | undefined;
+  private restored: string | undefined;
   /** Whether this wallet has a password, and the key it makes while unlocked. */
   hasPassword = false;
   private lock: Lock | null = null;
@@ -445,6 +448,7 @@ export class Wallet {
     this.keys = keys;
     this.phrases = phrases;
     this.phraseConfirmed = own || !at.has(0) ? undefined : value.phraseConfirmed;
+    this.restored = value.restored;
     this.saves = savesOf(value);
     return { renamed: keys.filter((k, i) => k.address !== value.keys[i].address).length, relabelled };
   }
@@ -693,7 +697,7 @@ export class Wallet {
 
   /** Makes a change that ends in a save. If any of it fails, the wallet in memory goes back to what it was. */
   private change<T>(make: () => T): T {
-    const before = { keys: [...this.keys], phrases: [...this.phrases], phraseConfirmed: this.phraseConfirmed, saves: this.saves };
+    const before = { keys: [...this.keys], phrases: [...this.phrases], phraseConfirmed: this.phraseConfirmed, restored: this.restored, saves: this.saves };
     try {
       return make();
     } catch (e) {
@@ -749,7 +753,7 @@ export class Wallet {
   }
 
   private json(): string {
-    const data: WalletFile = { version: 2, phrases: this.phrases.map((p) => p.toString('hex')), phraseConfirmed: this.phraseConfirmed, saves: this.saves || undefined, keys: this.keys };
+    const data: WalletFile = { version: 2, phrases: this.phrases.map((p) => p.toString('hex')), phraseConfirmed: this.phraseConfirmed, restored: this.restored, saves: this.saves || undefined, keys: this.keys };
     return JSON.stringify(data, null, 2);
   }
 
@@ -850,7 +854,7 @@ export class Wallet {
 
   /**
    * Looks for coins belonging to every phrase this wallet knows: makes addresses in order and keeps any
-   * that the chain has seen, until 20 in a row are unused. Returns how many addresses were added.
+   * that the chain has seen, until GAP in a row are unused. Returns how many addresses were added.
    */
   rescan(seen: (address: string) => boolean): number {
     if (this.locked) return 0; // done as soon as it's unlocked
@@ -885,6 +889,14 @@ export class Wallet {
   }
 
   /**
+   * Whether nobody would miss this wallet: one address nothing was sent to, words never written down, and nothing restored
+   * into it. The chain alone can't tell: before it has downloaded, every address looks unused.
+   */
+  private untouched(seen: (address: string) => boolean): boolean {
+    return !this.phraseConfirmed && !this.restored && this.keys.length <= 1 && this.keys.every((k) => k.phrase === 0 && !seen(k.address));
+  }
+
+  /**
    * Restores from a recovery phrase. A wallet that has never been used takes the phrase as its own;
    * otherwise the phrase is added beside it, so nothing already here is lost either way.
    */
@@ -892,8 +904,9 @@ export class Wallet {
     this.needUnlocked();
     const bytes = phraseBytes(text);
     if (this.phrases.some((p) => p.equals(bytes))) return { added: this.rescan(seen), replaced: false };
-    const fresh = this.keys.every((k) => k.phrase === 0 && !seen(k.address)) && this.keys.length <= 1;
+    const fresh = this.untouched(seen);
     return this.change(() => {
+      this.restored = new Date().toISOString();
       if (fresh) {
         this.phrases = [bytes];
         this.keys = [this.derive(0, 0, 'Main')];
@@ -973,7 +986,8 @@ export class Wallet {
   private merge(w: Partial<WalletFile>, seen: (address: string) => boolean): { added: number } {
     // On a wallet that has never been used (a new install), the backup simply becomes the wallet.
     // (One with a password never does: its owner's 24 words must stay the way back in.)
-    const fresh = !this.hasPassword && this.keys.length <= 1 && this.keys.every((k) => k.phrase === 0 && !seen(k.address));
+    const fresh = !this.hasPassword && this.untouched(seen);
+    this.restored = new Date().toISOString();
     const own = { phrase: this.phrases[0], confirmed: this.phraseConfirmed };
     if (fresh && w.phrases?.length) {
       this.phrases = [];

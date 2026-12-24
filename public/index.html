@@ -1571,8 +1571,14 @@ $('maxBtn').addEventListener('click', () => {
   const fee = Math.round(parseFloat($('fFee').value || '0') * COIN);
   if (k) $('fAmount').value = coins(Math.max(0, k.balance - (k.maturing || 0) - fee)).replace(/,/g, '');
 });
-$('sendForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
+/** Runs a form's payment once: a second click or Enter before the node has answered must not pay twice. */
+async function once(form, pay) {
+  const b = form.querySelector('button[type=submit], button:not([type])');
+  if (form.dataset.busy) return;
+  form.dataset.busy = '1'; if (b) b.disabled = true;
+  try { await pay(); } finally { delete form.dataset.busy; if (b) b.disabled = false; }
+}
+$('sendForm').addEventListener('submit', (e) => { e.preventDefault(); return once(e.currentTarget, async () => {
   const msg = $('sendMsg'); msg.className = 'msg'; msg.textContent = 'Signing…';
   try {
     const r = await api('/api/wallet/send', { from: $('fFrom').value, to: $('fTo').value.trim(), amount: $('fAmount').value.trim(), fee: $('fFee').value.trim(), memo: $('fMemo').value });
@@ -1582,7 +1588,7 @@ $('sendForm').addEventListener('submit', async (e) => {
     $('fAmount').value = ''; $('fMemo').value = '';
     await loadWallet();
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
-});
+}); });
 document.querySelectorAll('#inetSwitch button').forEach((b) => b.addEventListener('click', async () => {
   const on = b.dataset.inet === 'on';
   if (on === !!S.inet?.openToInternet) return;
@@ -2067,8 +2073,7 @@ $('mottoForm').addEventListener('submit', async (e) => {
     msg.className = 'msg ok'; msg.textContent = s.motto ? `The next blocks you mine will carry “${s.motto}”.` : 'Your blocks will carry no motto.';
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
 });
-$('claimForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
+$('claimForm').addEventListener('submit', (e) => { e.preventDefault(); return once(e.currentTarget, async () => {
   const msg = $('claimMsg');
   msg.className = 'msg'; msg.textContent = 'Signing…';
   try {
@@ -2077,7 +2082,7 @@ $('claimForm').addEventListener('submit', async (e) => {
     sound.play('send');
     await loadWallet(); loadProfile();
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
-});
+}); });
 
 $('fTo').addEventListener('input', () => {
   const v = $('fTo').value.trim(), h = $('toHint');

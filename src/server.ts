@@ -167,6 +167,10 @@ function isSale(tx: Tx, shop: string): boolean {
   return tx.to === shop && tx.from !== COINBASE && !isPerkMemo(tx.memo) && addressFromPublicKey(tx.from) !== shop;
 }
 
+/** For each till request, the sales made before it; and for payments matched by amount alone, the request each one settles. */
+const earlierSales = new Map<string, Set<string>>();
+const settles = new Map<string, string>();
+
 function shopView(tx: Tx, height?: number) {
   const from = addressFromPublicKey(tx.from);
   return { txid: txId(tx), height: height ?? null, time: height === undefined ? null : chain.blocks[height].header.time, from, fromName: names.nameOf(from)?.name ?? null, amount: tx.amount, memo: tx.memo };
@@ -540,6 +544,7 @@ const routes: Record<string, Handler> = {
   },
   /** A payment request for the till: amount, note and a short reference, as a QR code the pocket wallet can scan. */
   'POST /api/shop/request': async (body) => {
+    // Customers' payments from just before this request belong to earlier sales, not this one.
     const amount = parseCoins(body?.amount);
     if (amount === null || amount <= 0) throw new HttpError(400, 'enter an amount like 2.5');
     const ref = Array.from(randomBytes(4), (b) => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[b % 31]).join('');
@@ -547,6 +552,14 @@ const routes: Record<string, Handler> = {
     const memo = note ? `${note} #${ref}` : `#${ref}`;
     const uri = `groat:${wallet.main.address}?amount=${formatCoins(amount)}&memo=${encodeURIComponent(memo)}`;
     const svg = await QRCode.toString(uri, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#06070b', light: '#ffffff' } });
+    const before = new Set<string>();
+    for (const t of chain.mempool.values()) if (isSale(t, wallet.main.address)) before.add(txId(t));
+    const recent = Math.floor(Date.now() / 1000) - 5 * 60;
+    for (let h = chain.height; h > 0 && chain.blocks[h].header.time >= recent; h--) {
+      if (chain.txCountAt(h) > 1) for (const t of chain.blocks[h].txs) if (isSale(t, wallet.main.address)) before.add(txId(t));
+    }
+    earlierSales.set(ref, before);
+    if (earlierSales.size > 200) earlierSales.delete(earlierSales.keys().next().value!);
     return { ref, amount, memo, uri, svg, since: Math.floor(Date.now() / 1000) };
   },
   /** Has the till's request been paid? Matches the reference in the note, or failing that the exact amount. */
@@ -557,7 +570,15 @@ const routes: Record<string, Handler> = {
     const since = Number(url.searchParams.get('since') ?? 0) - 60;
     if (!/^[A-Z0-9]{4}$/.test(ref) || !Number.isSafeInteger(amount)) throw new HttpError(400, 'bad request');
     const byRef = (tx: Tx) => tx.memo.endsWith(`#${ref}`);
-    const byAmount = (tx: Tx) => tx.amount === amount && !/#[A-Z0-9]{4}$/.test(tx.memo);
+    // Without the reference, only a payment that came after the request and hasn't settled another one counts.
+    const byAmount = (tx: Tx) => {
+      if (tx.amount !== amount || /#[A-Z0-9]{4}$/.test(tx.memo)) return false;
+      const id = txId(tx);
+      if (earlierSales.get(ref)?.has(id) || (settles.get(id) ?? ref) !== ref) return false;
+      settles.set(id, ref);
+      if (settles.size > 1000) settles.delete(settles.keys().next().value!);
+      return true;
+    };
     for (const match of [byRef, byAmount]) {
       for (let h = chain.height; h > 0 && chain.blocks[h].header.time >= since; h--) {
         const tx = chain.blocks[h].txs.find((t) => isSale(t, shop) && match(t));
@@ -810,12 +831,12 @@ function send(res: ServerResponse, status: number, body: unknown) {
   res.end(JSON.stringify(body));
 }
 
-async function readBody(req: IncomingMessage): Promise<any> {
+async function readBody(req: IncomingMessage, limit = 1_000_000): Promise<any> {
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 1_000_000) throw new HttpError(413, 'body too large');
+    if (size > limit) throw new HttpError(413, 'body too large');
     chunks.push(chunk);
   }
   const text = Buffer.concat(chunks).toString('utf8');
@@ -835,10 +856,13 @@ async function readBody(req: IncomingMessage): Promise<any> {
 const phonePort = Number(args['phone-port']);
 const passwordFile = join(args.data!, 'phone-password.txt');
 
+const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 function loadPhonePassword(): string {
   if (existsSync(passwordFile)) {
     const saved = readFileSync(passwordFile, 'utf8').replace(/\u0000+/g, '').trim();
-    if (saved.length >= 8) return saved;
+    // Only letters a-z and digits count when signing in, so one made of anything else would let everybody in.
+    if (squash(saved).length >= 8) return saved;
+    console.log(`The phone password in ${passwordFile} needs at least 8 letters (a-z) or digits: made a new one`);
   }
   const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'; // no look-alikes such as 1/l or 0/o
   let p = '';
@@ -848,7 +872,6 @@ function loadPhonePassword(): string {
 }
 
 const phonePassword = phonePort ? loadPhonePassword() : '';
-const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 // Each phone that signs in gets its own random session, saved (as a hash) so it survives restarts and
 // power cuts. Sessions expire after 30 days and "Sign out all phones" on the PC ends them at once.
 const SESSION_TTL = 30 * 24 * 60 * 60_000;
@@ -881,7 +904,7 @@ function login(req: IncomingMessage, res: ServerResponse, body: any) {
   if (f.until > Date.now()) throw new HttpError(429, 'too many wrong passwords, try again in a few minutes');
   const given = Buffer.from(squash(String(body?.password ?? '')));
   const want = Buffer.from(squash(phonePassword));
-  if (given.length !== want.length || !timingSafeEqual(given, want)) {
+  if (!want.length || given.length !== want.length || !timingSafeEqual(given, want)) {
     f.count++;
     if (f.count >= 5) Object.assign(f, { count: 0, until: Date.now() + 5 * 60_000 });
     failures.set(ip, f);
@@ -994,7 +1017,8 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     if (method === 'POST') {
       // Requiring JSON forces a CORS preflight, which this server never approves.
       if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw new HttpError(415, 'use application/json');
-      body = await readBody(req);
+      // A big wallet's backup file is a few MB. Phones send theirs before signing in, so they keep the small limit.
+      body = await readBody(req, !phone && url.pathname === '/api/backup/restore' ? 16_000_000 : undefined);
     }
     const page = method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html');
     if (method === 'GET' && serveStatic(url.pathname, res)) return;
