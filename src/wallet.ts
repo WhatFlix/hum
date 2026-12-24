@@ -69,6 +69,9 @@ const sumOf = (v: LockedFile): string => {
 };
 const sound = (v: LockedFile) => v.lock.sum === sumOf(v);
 
+/** Said while the wallet is locked, about copies of a different one: see `otherWallets`. */
+const TRY_ITS_PASSWORD = 'enter its password instead and Groat opens it';
+
 function passwordKey(password: string, salt: Buffer, box: { n: number; r: number; p: number }): Buffer {
   // The settings come from a file: refuse ones that would eat all the memory, or that aren't scrypt settings at all.
   if (![2 ** 15, 2 ** 16, 2 ** 17, 2 ** 18, 2 ** 19].includes(box.n) || box.r !== 8 || box.p !== 1) throw new Error('unknown password settings in the wallet file');
@@ -131,6 +134,25 @@ const covers = (a: any, b: any): boolean => { const has = new Set(addressesOf(a)
 /** The part of each address that every prefix has in common (copies from Hum have "hum…" ones), without working any out. */
 const named = (v: any): string[] => (Array.isArray(v?.keys) ? v.keys.map((k: any) => String(k?.address ?? '').slice(-72, -8)).filter((a: string) => a.length === 64) : []);
 
+/** Whether a copy's addresses are readable and, if it's locked, its checksum is right. */
+const intact = (c: Copy | undefined): boolean => !!c && usable(c.value) && (!isLocked(c.value) || sound(c.value));
+
+/**
+ * The locks (by their salt) of passwords that a later one took the place of: an undamaged copy that comes first has another
+ * lock and an address in common with a copy that has this one.
+ */
+function replacedLocks(copies: Copy[]): Set<string> {
+  const out = new Set<string>();
+  const seen = new Map<string, string>(); // address -> the lock of the first undamaged copy that has it
+  for (const c of copies) {
+    const { salt } = (c.value as LockedFile).lock;
+    const has = named(c.value);
+    if (has.some((a) => seen.has(a) && seen.get(a) !== salt)) out.add(salt);
+    if (sound(c.value)) for (const a of has) if (!seen.has(a)) seen.set(a, salt);
+  }
+  return out;
+}
+
 /** Whether these words make this key at the number it says. */
 const makes = (phrase: Buffer | undefined, k: WalletKey): boolean => (
   !!phrase && Number.isInteger(k.index) && k.index! >= 0 && derivedKeyPair(phrase, k.index!).publicKey === k.publicKey);
@@ -190,7 +212,7 @@ export class Wallet {
   hasPassword = false;
   private lock: Lock | null = null;
   /** Things that went wrong with the wallet's files since the start, for the owner to read on the dashboard. */
-  readonly notices: string[] = [];
+  notices: string[] = [];
   /** The twin (wallet.json.bak) couldn't be written, so it's out of date. */
   twinStuck = false;
   /** wallet.json on the disk is damaged and hasn't been kept under another name yet: the next save does that first. */
@@ -204,6 +226,8 @@ export class Wallet {
   private doubt: Copy[] = [];
   /** The addresses in each dated copy, so that they aren't all read again at every save. */
   private seen = new Map<string, string[]>();
+  /** What was said about the copy shown while the wallet is locked: the password may open another one. */
+  private guessed: string[] = [];
   /** The copy the wallet was read from. */
   private from: string;
   readonly file: string;
@@ -259,16 +283,20 @@ export class Wallet {
         renameSync(best.file, file);
         this.from = file;
         this.damaged = false;
-      } else if (missing && ![twin, ...this.doubt].some((c) => c && c !== best && usable(c.value) && (lockOf(c) !== lockOf(best!) || !covers(best!.value, c.value)))) {
+      } else if (missing && !(isLocked(best.value) && this.isDated(best) && !intact(twin) && this.strangers(best, all).length) && ![twin, ...this.doubt].some((c) => c && c !== best && usable(c.value) && (lockOf(c) !== lockOf(best!) || !covers(best!.value, c.value)))) {
         // Not if another copy has another password, or an address this one lacks: this one may be another PC's, and once it's
-        // wallet.json nothing would look at the others again.
+        // wallet.json nothing would look at the others again. Nor a locked one while there are copies of a different wallet
+        // and no twin to say which is the owner's: only its password would be let in from then on.
         try { writeFileAtomic(file, best.text, { mode: 0o600 }); } catch (e) { console.error(`Could not put wallet.json back: ${(e as Error).message}`); }
       }
+      const before = this.notices.length;
       this.usedOlder(best.file, missing ? 'missing' : 'damaged');
-      if (this.isDated(best)) this.otherWallets(best, all);
+      if (isLocked(best.value)) this.showLocked(best.value);
+      if (this.isDated(best)) this.otherWallets(best, all, !intact(twin));
+      this.guessed = this.notices.slice(before);
     }
     if (isLocked(best.value)) {
-      this.showLocked(best.value);
+      if (!restored) this.showLocked(best.value);
       return;
     }
     const { renamed, relabelled } = this.adopt(best.value as WalletFile);
@@ -357,7 +385,14 @@ export class Wallet {
         try { for (const m of readFileSync(f, 'utf8').matchAll(/"address":\s*"[a-z]+?([0-9a-f]{64})[0-9a-f]{8}"/g)) seen.add(m[1]); } catch { /* gone, or it can't be opened */ }
       }
       const mine = (c: Copy) => named(c.value).some((a) => seen.has(a));
-      if (seen.size) return [...main, ...twin, ...rest.filter(mine), ...rest.filter((c) => !mine(c))];
+      if (seen.size) {
+        const order = [...rest.filter(mine), ...rest.filter((c) => !mine(c))];
+        // This can put another copy in front of the newest numbered one, which may have an address that one lacks.
+        const first = order.find((c) => usable(c.value));
+        const next = first && numbered.find((c) => usable(c.value) && share(first.value, c.value));
+        if (next && next !== first && !this.doubt.includes(next)) this.doubt.push(next);
+        return [...main, ...twin, ...order];
+      }
     }
     return [...main, ...newer, ...twin, ...rest];
   }
@@ -432,12 +467,34 @@ export class Wallet {
   }
 
   /** After a dated copy was used: says so if some of the others are from a different wallet, as it may have been the wrong one. */
-  private otherWallets(used: Copy, all: Copy[]) {
-    const has = new Set(named(used.value));
-    const others = all.filter((c) => this.isDated(c) && named(c.value).length > 0 && !named(c.value).some((a) => has.has(a)));
+  private otherWallets(used: Copy, all: Copy[], canOpen = false) {
+    const others = this.strangers(used, all);
     if (!others.length) return;
+    const replaced = this.replaced(all);
     const ends = [...new Set(others.map((c) => String(c.value.keys.find((k: any) => named({ keys: [k] }).length)?.address).slice(-6)))];
-    this.notice(`The backups folder also has ${others.length === 1 ? 'a copy' : 'copies'} of a different wallet, with the address ending ${ends.slice(0, 5).join(' or ')}${ends.length > 5 ? ' and more' : ''}: ${basename(others[0].file)}${others.length > 1 ? ` and ${others.length - 1} more` : ''}. If that one is yours and the one shown here isn't, import that file.`);
+    this.notice(`The backups folder also has ${others.length === 1 ? 'a copy' : 'copies'} of a different wallet, with the address ending ${ends.slice(0, 5).join(' or ')}${ends.length > 5 ? ' and more' : ''}: ${basename(others[0].file)}${others.length > 1 ? ` and ${others.length - 1} more` : ''}. If that one is yours and the one shown here isn't, ${!this.locked ? 'import that file' : !canOpen ? 'unlock this one, then import that file' : others.some((c) => isLocked(c.value) && !replaced.has(c.value.lock.salt)) ? TRY_ITS_PASSWORD : `move the locked copies of the one shown here, such as ${used.file}, out of the backups folder and start Groat again`}.`);
+  }
+
+  /**
+   * The locks of passwords that were replaced. The copies that show it are cleared away in time, but the file a reset with
+   * the words sets aside is not.
+   */
+  private replaced(all: Copy[]): Set<string> {
+    const out = replacedLocks(all.filter((c) => isLocked(c.value)));
+    const dir = dirname(this.file);
+    try {
+      for (const f of readdirSync(dir)) {
+        const v = f.startsWith(`${basename(this.file)}.forgotten-`) ? parsed(join(dir, f)) : undefined;
+        if (isLocked(v)) out.add(v.lock.salt);
+      }
+    } catch { /* the copies have to do */ }
+    return out;
+  }
+
+  /** The dated copies of other wallets than this copy's: those that share no address with it. */
+  private strangers(used: Copy, all: Copy[]): Copy[] {
+    const has = new Set(named(used.value));
+    return all.filter((c) => this.isDated(c) && named(c.value).length > 0 && !named(c.value).some((a) => has.has(a)));
   }
 
   /** Says so if words restored from another wallet are damaged, or don't make the keys said to come from them. */
@@ -530,7 +587,8 @@ export class Wallet {
     // The first undamaged copy decides which password is the right one, by its salt. One with another salt has an earlier
     // password: opening it would lose what was saved since, and let that password back in. So one of those only gets a try:
     // - if it has the password of this wallet's latest save, by its number (an older wallet.json was put back by hand);
-    // - if both wallet.json and its twin are damaged and it shares no address with the first, which may be another wallet's;
+    // - if neither wallet.json nor its twin can be trusted and it shares no address with the first, which may be another
+    //   wallet's. Never with a password that was replaced: copies from before a forgotten one keep it (see `replaced`);
     // - if nothing says which copies are damaged.
     const salt = (c: Copy) => (c.value as LockedFile).lock.salt;
     const whole = all.find((c) => sound(c.value));
@@ -539,7 +597,9 @@ export class Wallet {
     const sure = first.file === this.file || first.file === `${this.file}.bak`;
     const later = (c: Copy) => sound(c.value) && savesOf(first.value) > 0 && savesOf(c.value) > savesOf(first.value) && share(first.value, c.value);
     const latest = all.filter(later).sort((a, b) => savesOf(b.value) - savesOf(a.value))[0];
-    const others = all.filter((c) => !same.includes(c) && (whole ? (later(c) && salt(c) === salt(latest)) || (!sure && !share(first.value, c.value)) : same.length === 1));
+    const strangers = !sure && !intact(twin);
+    const replaced = this.replaced(all);
+    const others = all.filter((c) => !same.includes(c) && (whole ? (later(c) && salt(c) === salt(latest)) || (strangers && !replaced.has(salt(c)) && !share(first.value, c.value)) : same.length === 1));
     const keys = new Map<string, Buffer>(); // making a key takes half a second, and most copies share one
     const open = (copy: Copy): { lock: Lock; text: string } => {
       const box = (copy.value as LockedFile).lock;
@@ -570,17 +630,33 @@ export class Wallet {
         const names = ahead.length > 5 ? `${ahead.slice(0, 5).join(', ')} and ${ahead.length - 5} more` : ahead.join(', ');
         throw new Error(`${WRONG} for the newest ${ahead.length === 1 ? 'copy' : 'copies'} of this wallet: ${names}. ${isLocked(c.value) ? 'It does open an earlier copy, so if you have changed the password since, use the new one' : 'An earlier copy has no password'}. If you put ${ahead.length === 1 ? 'that file' : 'any of those files'} there from another computer, move ${ahead.length === 1 ? 'it' : 'them'} out of the backups folder and start Groat again.`);
       }
+      // The password of a copy passed over because a later one seems to have replaced it. That can't be told from another
+      // wallet's copy in front that shares an address with this one, so say what to do then.
+      const passed = strangers ? all.find((c) => !same.includes(c) && replaced.has(salt(c)) && !share(first.value, c.value) && opens(c)) : undefined;
+      if (passed) {
+        const ahead = all.slice(0, all.indexOf(passed)).filter((c) => this.isDated(c) && salt(c) !== salt(passed)).map((c) => c.file);
+        const names = ahead.length > 5 ? `${ahead.slice(0, 5).join(', ')} and ${ahead.length - 5} more` : ahead.join(', ');
+        throw new Error(`${WRONG} for the newest ${ahead.length === 1 ? 'copy' : 'copies'} in the backups folder: ${names}. It does open an earlier copy, so if you have changed the password since, use the new one. Only if ${ahead.length === 1 ? "that file isn't your wallet's, move it" : "some of those files aren't your wallet's, move those"} out of the backups folder and start Groat again.`);
+      }
+      // It may be a different wallet's, in front of the owner's own copies without a password. Those aren't opened by themselves.
+      if (!sure && this.isDated(first) && this.strangers(first, copies).some((c) => !isLocked(c.value) && usable(c.value))) {
+        const ahead = copies.filter((c) => this.isDated(c) && isLocked(c.value) && share(first.value, c.value)).map((c) => c.file);
+        throw new Error(`${WRONG} for ${ahead.slice(0, 5).join(', ')}${ahead.length > 5 ? ` and ${ahead.length - 5} more` : ''}. If you typed it right, that may be somebody else's: the backups folder also has copies of a different wallet, without a password. Only if that one is yours, move ${ahead.length === 1 ? 'the file named here' : 'the files named here'} out of the backups folder and start Groat again.`);
+      }
       throw new Error(WRONG);
     }
     this.lock = opened.lock;
     const { copy, inside } = opened;
     this.from = copy.file;
+    if (copy.file !== this.file) this.notices = this.notices.filter((n) => !this.guessed.includes(n)); // said again below, about the copy that was opened
+    this.guessed = [];
     let rewrite = copy.file !== this.file || !sound(copy.value);
     if (copy.file !== this.file) {
       this.damaged = existsSync(this.file); // kept, whatever is wrong with it
       const main = parsed(this.file);
       if (isLocked(main) && sound(main) && savesOf(main) < savesOf(copy.value)) this.notice(`wallet.json was an older one, as if it had been put back by hand, so Groat used its newer copy ${basename(copy.file)}. The older one is kept beside it.`);
       else this.usedOlder(copy.file, this.damaged ? 'damaged' : 'missing');
+      if (this.isDated(copy) && !sure) this.otherWallets(copy, copies);
     }
     const list = (keys: Partial<WalletKey>[]) => JSON.stringify(keys.map((k, i) => [k?.address, inside.keys[i]?.phrase, inside.keys[i]?.index]));
     if (JSON.stringify((copy.value as LockedFile).keys.map((k) => [k?.address, k?.phrase, k?.index])) !== list(this.keys)) {
@@ -768,6 +844,8 @@ export class Wallet {
       Object.assign(this, { keys: before.keys, phraseConfirmed: before.confirmed, saves: before.saves, phrases: [], hasPassword: true });
       throw e;
     }
+    this.notices = this.notices.map((n) => (this.guessed.includes(n) ? n.replace(TRY_ITS_PASSWORD, 'import that file') : n));
+    this.guessed = [];
     return { lost: lost.filter((a) => !this.get(a)) };
   }
 
