@@ -253,7 +253,8 @@ export async function makeSharePackage(invite: string[], outDir = desktopDir(), 
   }
   for (const f of INCLUDE_FILES) {
     if (!existsSync(join(root, f))) continue;
-    const data = readFileSync(join(root, f));
+    const raw = readFileSync(join(root, f));
+    const data = f.endsWith('.sh') ? Buffer.from(lf(raw.toString('utf8'))) : raw; // it runs on Linux, wherever this is packed
     entries.push({ name: f, data: f === 'README.md' ? Buffer.from(publicReadme(data.toString('utf8'))) : data });
   }
   let seeds: string[] = [];
@@ -278,7 +279,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
   let invite: string[] = [];
   try {
     const n: any = await (await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/network`, { signal: AbortSignal.timeout(3000) })).json();
-    if (n.publicNode) invite = [n.publicNode];
+    if (n.publicNode) invite = [n.publicNode.address];
     else if (n.openToInternet) {
       const v4 = n.publicIp && !String(n.publicIp).includes(':') ? `${n.publicIp}:${n.port}` : '';
       invite = v4 ? [v4] : (n.ipv6 ?? []).slice(0, 1);

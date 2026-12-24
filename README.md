@@ -430,6 +430,9 @@ After that, **Make a Groat package for a friend** builds in the server's address
 
 A PC that can't be dialled from outside works fully through such a node: it hands over its blocks, hears about new ones
 at once, and fetches waiting payments ([src/p2p.ts](src/p2p.ts), [src/public-node.ts](src/public-node.ts)).
+The one exception: if your PC mines on its own for more than about 7 hours without internet, the server can't take its branch in one
+piece. Then open your PC to the internet for a while, so the server can fetch it.
+
 The server can't spend anyone's coins or make up blocks. But if it's the only node everyone uses, it could hold things up, so
 more than one is better.
 

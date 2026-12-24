@@ -825,7 +825,7 @@ let lastShare = '';
 async function shareForFriend() {
   await p2p.v6Ready;
   // Friends join through an always-on public node if you're connected to one: your home address then stays private.
-  const via = p2p.publicNode();
+  const via = p2p.publicNode()?.address;
   let invite: string[] = via ? [via] : [];
   if (!via && settings.openToInternet) {
     const ip = mapper.status.state === 'open' && !mapper.status.cgnat ? mapper.status.externalIp : p2p.publicIp;

@@ -1427,7 +1427,7 @@ async function loadInternet() {
   let help = '';
   if (n.openToInternet && n.tunnel) { cls = 'good'; ic = '🌐'; head = 'Reachable anywhere through Cloudflare'; sub = 'Your router blocks incoming connections, so a Cloudflare tunnel carries phones to your node instead. Use 👛 Pocket wallet for the link. It changes when your PC restarts.'; }
   else if (n.reach?.reachable) { cls = 'good'; ic = '🌍'; head = 'Open to the internet'; sub = 'Checked by ' + esc(n.reach.checkedBy) + ': people anywhere can connect.'; }
-  else if (n.publicNode) { cls = 'good'; ic = '🌍'; head = 'Connected through a public node'; sub = 'Friends anywhere can join through ' + esc(n.publicNode) + '. Your home address stays private.'; }
+  else if (n.publicNode?.connected) { cls = 'good'; ic = '🌍'; head = 'Connected through a public node'; sub = 'Friends anywhere can join through ' + esc(n.publicNode.address) + '. Your home address stays private.'; }
   else if (n.openToInternet && n.ipv6?.length && (r.state === 'failed' || r.cgnat)) {
     cls = ''; ic = '🛰️'; head = 'Open over IPv6, waiting for a friend to confirm';
     sub = 'Your provider shares its IPv4 address between customers (Starlink does this), so Groat uses your own IPv6 address instead. It turns fully green when the first friend connects.';
