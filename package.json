@@ -1,6 +1,6 @@
 {
   "name": "groat",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "description": "Groat: a community cryptocurrency with post-quantum signatures, memory-hard home mining, a wallet app and block explorer",
   "type": "module",
   "private": true,
