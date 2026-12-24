@@ -203,12 +203,13 @@ function shopView(tx: Tx, height?: number) {
   return { txid: txId(tx), height: height ?? null, time: height === undefined ? null : chain.blocks[height].header.time, from, fromName: names.nameOf(from)?.name ?? null, amount: tx.amount, memo: tx.memo };
 }
 
-function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string) {
+function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true) {
   if (wallet.locked) throw new LockedError();
-  early = early.filter((t: any) => t?.from !== key.publicKey); // the owner may be paying again what one of these would pay
   const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
+  // The owner may have paid again what one of these would pay.
+  if (byOwner) early = early.filter((t: any) => t?.from !== key.publicKey);
   p2p.broadcastTx(tx);
   return r.txid;
 }
@@ -241,7 +242,7 @@ const pool = new Pool({
   chain,
   file: join(args.data!, 'pool.json'),
   address: () => wallet.main.address,
-  pay: (to, amount, fee, memo) => sendFrom(wallet.main, to, amount, fee, memo),
+  pay: (to, amount, fee, memo) => sendFrom(wallet.main, to, amount, fee, memo, false),
   ready: () => !wallet.locked,
   log: (m) => console.log(m),
 });

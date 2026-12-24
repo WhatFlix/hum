@@ -424,7 +424,7 @@ export class P2P {
    * restarting. Without this they'd wait here for good, and so would every later payment from the same wallet.
    */
   private announceWaiting(p: PeerState) {
-    if (this.ticks % 120 === 0) p.heard = undefined; // every 10 minutes, in case it restarted without our noticing
+    if (this.ticks % 720 === 0) p.heard = undefined; // every hour, in case it restarted without our noticing
     if (this.lines.has(p.address)) return; // still being told
     if (p.height < this.chain.height - 5) return; // it's still catching up: it can't judge them yet, and old versions would blame us
     const news = [...this.chain.mempool].filter(([id]) => !p.heard?.has(id)).map(([, tx]) => tx);
@@ -461,6 +461,7 @@ export class P2P {
       if (again && !this.patience(p)) { line.waiting.shift(); continue; }
       const r = await this.send(p, '/p2p/tx', { tx });
       if (r === 'lost') break;
+      if (r === 'busy' && again) { line.waiting = line.waiting.filter((w) => !w.again); continue; } // the rest another time
       if (r === 'busy' && ++tries < 10) { await new Promise((f) => setTimeout(f, 1_500)); continue; }
       tries = 0;
       line.waiting.shift();
@@ -468,6 +469,7 @@ export class P2P {
       p.heard ??= new Set();
       if (p.heard.size > 10_000) p.heard.clear();
       if (r === 'taken' || p.height >= this.chain.height - 5) p.heard.add(txId(tx)); // one that's catching up can't judge yet
+      if (again) await new Promise((f) => setTimeout(f, 50)); // well within what a peer allows, or it would blame us
     }
     this.lines.delete(p.address);
   }
@@ -792,9 +794,11 @@ export class P2P {
       return;
     }
     // So the phone wallet's page can read a refusal, and say so instead of "can't reach your node".
-    if (String(req.headers.origin ?? '')) res.setHeader('access-control-allow-origin', '*');
-    if (this.bans.isBanned(ip)) return reply(res, 403, { error: 'banned' }, true);
+    // Only for what that page uses: other pages have no business reading this node's peers.
     const url = new URL(req.url ?? '/', 'http://p2p');
+    const forPages = url.pathname === '/p2p/tx' || url.pathname.startsWith('/wallet/api/');
+    if (forPages) res.setHeader('access-control-allow-origin', '*');
+    if (this.bans.isBanned(ip)) return reply(res, 403, { error: 'banned' }, true);
     // A web page can make its visitor's browser send things here. Whoever shares that visitor's address (perhaps a node)
     // mustn't be banned for it, so browsers get no points; they pay in speed instead, and can't hand over blocks.
     const browser = req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined;
@@ -807,7 +811,7 @@ export class P2P {
     }
     // The phone wallet's permanent home is a web page on another address: let browsers read the public wallet API
     // and hand over signed payments. Nothing on this port uses cookies or logins, so any page may ask.
-    if (url.pathname === '/p2p/tx' || url.pathname.startsWith('/wallet/api/')) {
+    if (forPages) {
       if (req.method === 'OPTIONS') {
         res.writeHead(204, {
           'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET, POST',
@@ -815,7 +819,6 @@ export class P2P {
         });
         return void res.end();
       }
-      res.setHeader('access-control-allow-origin', '*');
     }
     const busy = (this.active.get(ip) ?? 0) + 1;
     if (busy > PER_IP_REQUESTS) return reply(res, 429, { error: 'slow down' }, true);

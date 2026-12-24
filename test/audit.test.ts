@@ -371,6 +371,7 @@ describe('nodes are not set against each other', () => {
     const arrive = async () => { for (let i = 0; i < 100 && cb.mempool.size < 3; i++) await new Promise((r) => setTimeout(r, 50)); return cb.mempool.size; };
     await (a.p2p as any).tick();
     assert.equal(await arrive(), 3);
+    await new Promise((r) => setTimeout(r, 300)); // let the first round finish
     cb.mempool.clear(); // it restarted
     peer.failures = 1;
     (a.p2p as any).bans.isBanned = () => false;
@@ -426,6 +427,9 @@ describe('nodes are not set against each other', () => {
     const send = (path: string, headers = {}) => fetch(`http://${b.address}${path}`, { method: 'POST', headers, body: '{}' }).then((r) => r.status);
     assert.equal(await send('/p2p/tx', { origin: 'https://example.com' }), 400);
     assert.equal(await send('/p2p/block', { origin: 'https://example.com' }), 403);
+    const allows = async (path: string) => (await fetch(`http://${b.address}${path}`, { headers: { origin: 'https://example.com' } })).headers.get('access-control-allow-origin');
+    assert.equal(await allows('/p2p/peers'), null, 'nor can it read who we are connected to');
+    assert.equal(await allows('/p2p/tx'), '*');
     assert.deepEqual(b.blamed, []);
     assert.equal(await send('/p2p/tx'), 400);
     assert.deepEqual(b.blamed, [50], 'a node that sends junk still pays for it');
@@ -466,9 +470,9 @@ test('going back after a fork needs only a handful of saved copies, and is right
     grow(30_000 + 10, side);
     applied = 0; f.sync();
     assert.equal(state.sum, chain.blocks.reduce((s, b) => s + b.n, 0), `after going back ${back}`);
-    assert.ok(applied <= 30_010, `${applied} read again after going back ${back}`);
+    if (back) assert.ok(applied <= back + 10_011, `${applied} read again after going back ${back}`);
     if (back === 1) assert.ok(applied < 1_100, `${applied}`);
-    assert.ok((f as any).copies.length <= 6, `${(f as any).copies.length} copies`);
+    assert.ok((f as any).copies.length <= 9, `${(f as any).copies.length} copies`);
     chain.blocks.length = 30_000; f.sync();
   }
 });

@@ -96,7 +96,8 @@ export class Pool {
   /** Saves now if `now` is set or it's been a while; otherwise marks the state for the next save. */
   private save(now = true) {
     this.unsaved = true;
-    if (!now && Date.now() - this.lastSave < SAVE_EVERY_MS) return;
+    const since = Date.now() - this.lastSave;
+    if (!now && since >= 0 && since < SAVE_EVERY_MS) return; // (below 0: the clock was put back)
     writeFileAtomic(this.d.file, JSON.stringify(this.state), { backup: true });
     this.lastSave = Date.now();
     this.unsaved = false;
@@ -233,7 +234,7 @@ export class Pool {
   tick(localMiners: { hashrate: number; address: string }[], now = Date.now()) {
     const pool = this.d.address();
     const dt = Math.min(30, (now - this.lastTick) / 1000);
-    if (now < this.lastTick - WINDOW_MS) { this.forget(now); this.payAgain = 0; } // the clock was ahead and has been put right
+    if (now < this.lastTick - WINDOW_MS) { this.forget(now); this.payAgain = 0; this.diff.clear(); } // the clock was ahead and has been put right
     this.lastTick = now;
     if (!this.state.enabled || !pool) return;
     for (const m of localMiners) if (m.address === pool && m.hashrate > 0) this.credit(pool, m.hashrate * dt, now);
