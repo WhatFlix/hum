@@ -395,6 +395,7 @@ const routes: Record<string, Handler> = {
   'GET /api/info': () => {
     const miners = chain.activeMiners();
     return {
+      pid: process.pid, // so Stop knows this is the node it started (see daemon.ts)
       coin: COIN_NAME,
       ticker: TICKER,
       unit: COIN,

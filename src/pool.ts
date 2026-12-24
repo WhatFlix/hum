@@ -75,6 +75,7 @@ export class Pool {
   private lastTick = Date.now();
   private lastSave = 0;
   private unsaved = false;
+  private payAgain = 0; // after a payout that couldn't be sent: when to try the next
 
   constructor(d: PoolDeps) {
     this.d = d;
@@ -113,8 +114,7 @@ export class Pool {
     if (at < this.newest - WINDOW_MS) {
       if (when !== undefined) return; // old work: already outside the window
       // The PC's clock was ahead and has been put right: work noted under the wrong time would shut out all new work.
-      this.work = []; this.head = 0; this.totals.clear(); this.all = 0;
-      this.newest = at;
+      this.forget(at);
     }
     this.newest = Math.max(this.newest, at);
     this.work.push({ address, work, at });
@@ -122,6 +122,11 @@ export class Pool {
     this.all += work;
     this.prune(at);
     while (this.work.length - this.head > 200_000) this.drop();
+  }
+
+  private forget(at: number) {
+    this.work = []; this.head = 0; this.totals.clear(); this.all = 0;
+    this.newest = at;
   }
 
   private drop() {
@@ -228,6 +233,7 @@ export class Pool {
   tick(localMiners: { hashrate: number; address: string }[], now = Date.now()) {
     const pool = this.d.address();
     const dt = Math.min(30, (now - this.lastTick) / 1000);
+    if (now < this.lastTick - WINDOW_MS) { this.forget(now); this.payAgain = 0; } // the clock was ahead and has been put right
     this.lastTick = now;
     if (!this.state.enabled || !pool) return;
     for (const m of localMiners) if (m.address === pool && m.hashrate > 0) this.credit(pool, m.hashrate * dt, now);
@@ -302,19 +308,21 @@ export class Pool {
 
   private payOut(now: number): boolean {
     if (this.d.ready && !this.d.ready()) return false; // what's owed is kept, and paid once it can be
-    // Paying without being able to write it down (a full disk) would pay everyone again after a restart.
-    if (Object.values(this.state.owed).some((o) => o >= PAYOUT_MIN)) {
-      try { this.save(); } catch (e: any) {
-        this.d.log?.(`Pool payouts wait until ${this.d.file} can be saved: ${e?.message ?? e}`);
-        return false;
-      }
-    }
     let changed = false;
     let sent = 0;
     const unconfirmed = new Set(this.state.payouts.filter((p) => p.status === 'sent').map((p) => p.to));
     for (const [to, owed] of Object.entries(this.state.owed)) {
       // One payout per phone at a time: the next one waits until this one is confirmed, and covers everything since.
       if (owed < PAYOUT_MIN || unconfirmed.has(to) || sent + unconfirmed.size >= MAX_PAYOUTS_PER_ROUND) continue;
+      // Paying without being able to write it down (a full disk) would pay everyone again after a restart.
+      if (!sent) {
+        if (now < this.payAgain) return false;
+        try { this.save(); } catch (e: any) {
+          this.d.log?.(`Pool payouts wait until ${this.d.file} can be saved: ${e?.message ?? e}`);
+          this.payAgain = now + SAVE_EVERY_MS;
+          return false;
+        }
+      }
       const amount = owed - PAYOUT_FEE;
       try {
         const txid = this.d.pay(to, amount, PAYOUT_FEE, 'pool payout');
@@ -324,6 +332,7 @@ export class Pool {
         changed = true;
       } catch (e: any) {
         this.d.log?.(`Pool payout to ...${to.slice(-6)} not sent yet: ${e?.message ?? e}`);
+        this.payAgain = now + SAVE_EVERY_MS;
         break; // probably out of spendable coins or too many pending; try again later
       }
     }

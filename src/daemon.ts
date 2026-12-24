@@ -13,7 +13,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type WriteStream } from 'node:fs';
-import { connect, createServer } from 'node:net';
+import { connect, createServer, type Socket } from 'node:net';
 import { writeFileAtomic } from './safefile.ts';
 import { homedir, tmpdir, totalmem, uptime } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -36,6 +36,8 @@ interface State {
   supervisor: number;
   /** The program folder this Groat runs from (absent before 0.6). */
   program?: string;
+  /** Set when it couldn't open a control channel: only its process numbers can stop it. */
+  noChannel?: boolean;
   /** Its version (absent up to 1.3.0, whose runner also has no control channel: see ask). */
   version?: string;
   started: string;
@@ -79,11 +81,17 @@ const version = (): string => { try { return JSON.parse(readFileSync(join(root, 
 // nor a process number another program has since been given can fool Start or Stop.
 
 const channelId = createHash('sha256').update(dataDir.toLowerCase()).digest('hex').slice(0, 16);
-const channel = process.platform === 'win32' ? `\\\\.\\pipe\\groat-${channelId}`
-  : join(dataDir, 'runner.sock').length < 100 ? join(dataDir, 'runner.sock') : join(tmpdir(), `groat-${channelId}.sock`);
+/** Where it can be, first choice first: some drives (USB sticks, network shares) can't hold a socket file. */
+const channels = process.platform === 'win32' ? [`\\\\.\\pipe\\groat-${channelId}`]
+  : [join(dataDir, 'runner.sock'), join(tmpdir(), `groat-${channelId}.sock`)].filter((p) => Buffer.byteLength(p) < 100);
 
 /** Asks the runner something. Null if there is none (or it's from before the channel). */
-function ask(what: 'who' | 'stop'): Promise<State | null> {
+async function ask(what: 'who' | 'stop'): Promise<State | null> {
+  for (const c of channels) { const s = await askOn(c, what); if (s) return s; }
+  return null;
+}
+
+function askOn(channel: string, what: 'who' | 'stop'): Promise<State | null> {
   return new Promise((done) => {
     let text = '';
     const s = connect(channel, () => s.write(`${what}\n`));
@@ -94,9 +102,20 @@ function ask(what: 'who' | 'stop'): Promise<State | null> {
   });
 }
 
-/** Whether the processes a state file from before the channel names are still that Groat. */
+/** Whether the processes named by a state file whose runner has no channel (from before it, or it couldn't open one) are still that Groat. */
 async function olderRuns(s: State | null): Promise<boolean> {
-  return !!s && !s.version && alive(s.supervisor) && (fromThisBoot(s) || await nodeAnswers()); // the clock may have been put right since
+  if (!s || (s.version && !s.noChannel) || !alive(s.supervisor)) return false;
+  return fromThisBoot(s) || (s.version ? await isOurNode(s) : await nodeAnswers()); // the clock may have been put right since
+}
+
+/** Whether the node that answers is the very process this state file names. */
+async function isOurNode(s: State): Promise<boolean> {
+  try {
+    const i: any = await (await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/info`, { signal: AbortSignal.timeout(1500) })).json();
+    return !!i.pid && i.pid === s.pids.node;
+  } catch {
+    return false;
+  }
 }
 
 async function running(): Promise<State | null> {
@@ -106,17 +125,17 @@ async function running(): Promise<State | null> {
   return await olderRuns(old) ? old : null;
 }
 
-/** A runner that was killed (Task Manager) can leave its node and miner behind. While a node answers, they're still those. */
+/** A runner that was killed (Task Manager) can leave its node and miner behind. While that very node answers, they're still those. */
 async function stopLeftovers(): Promise<boolean> {
   const s = readState();
-  if (!s?.version || !alive(s.pids.node) || !(await nodeAnswers())) return false;
+  if (!s?.version || !(await isOurNode(s))) return false;
   for (const pid of Object.values(s.pids)) if (alive(pid)) process.kill(pid);
   return true;
 }
 
 /** Stops a running Groat and waits until it's gone. */
 async function stopRunning(s: State) {
-  if (!s.version) return stopFrom(s);
+  if (!s.version || s.noChannel) return stopFrom(s);
   await ask('stop');
   for (let i = 0; i < 40 && (await ask('who')); i++) await new Promise((r) => setTimeout(r, 250));
 }
@@ -187,7 +206,9 @@ async function up(withMiner: boolean) {
 async function down() {
   let stopped = false;
   const live = await ask('who');
-  if (live) { await stopRunning(live); stopped = true; } else stopped = await stopLeftovers();
+  const s = readState();
+  if (live) { await stopRunning(live); stopped = true; }
+  else if (!(await olderRuns(s))) stopped = await stopLeftovers(); // otherwise its runner goes first, below
   for (const file of [stateFile, legacyStateFile]) {
     const s = readState(file);
     if (s && await olderRuns(s)) {
@@ -257,26 +278,40 @@ async function supervise(withMiner: boolean) {
     if (!left.length) process.exit(0);
     setTimeout(() => { for (const c of left) c.kill('SIGKILL'); process.exit(0); }, 5_000);
   };
-  const hold = createServer((s) => {
+  const answer = (s: Socket) => {
     s.on('error', () => { /* the asker went away */ });
     s.on('data', (d) => {
       s.end(JSON.stringify(state));
       if (String(d).trim() === 'stop') stop();
     });
-  });
-  await new Promise<void>((held) => {
-    let retried = false;
-    hold.on('error', async (e: NodeJS.ErrnoException) => {
-      if (e.code === 'EADDRINUSE' && process.platform !== 'win32' && !retried && !(await ask('who'))) {
-        retried = true; // a socket file left behind by a power cut
-        attempt(() => rmSync(channel, { force: true }));
-        return hold.listen(channel, held);
-      }
-      if (e.code === 'EADDRINUSE') process.exit(0); // Groat was started twice at once: the other one runs it
-      held(); // a folder that can't hold a socket: run without one
+  };
+  /** Takes the channel: 'taken' if another runner has it, 'unusable' if this place can't hold one. */
+  const hold = (channel: string, retried = false) => new Promise<'held' | 'taken' | 'unusable'>((done) => {
+    const server = createServer(answer);
+    server.once('error', async (e: NodeJS.ErrnoException) => {
+      if (e.code !== 'EADDRINUSE') return done('unusable');
+      if (process.platform === 'win32' || (await askOn(channel, 'who'))) return done('taken');
+      if (retried) return done('unusable');
+      attempt(() => rmSync(channel, { force: true })); // a socket file left behind by a power cut
+      done(await hold(channel, true));
     });
-    hold.listen(channel, held);
+    server.listen(channel, () => { server.on('error', () => { /* carry on */ }); done('held'); });
   });
+  let channel = '';
+  for (const c of channels) {
+    const r = await hold(c);
+    if (r === 'taken') process.exit(0); // Groat was started twice at once: the other one runs it
+    if (r === 'held') { channel = c; break; }
+  }
+  if (!channel) state.noChannel = true;
+  // Someone tidying up may delete the socket file: put it back, or Stop couldn't reach this runner. And if two runners
+  // started at the same moment over a file left by a power cut, the one that lost the channel gives way.
+  else if (process.platform !== 'win32') setInterval(async () => {
+    if (stopping) return;
+    if (!existsSync(channel)) return void hold(channel, true);
+    const holder = await askOn(channel, 'who');
+    if (holder && holder.supervisor !== process.pid) stop();
+  }, 5_000).unref();
   if (process.platform !== 'win32') process.on('SIGTERM', stop);
   save();
 
@@ -312,9 +347,17 @@ async function supervise(withMiner: boolean) {
     const start = () => {
       if (stopping) return;
       const startedAt = Date.now();
-      const child: ChildProcess = spawn(cmd ? cmd.exe : process.execPath, cmd ? cmd.args : ['--no-warnings', ...options, join(root, 'src', script)], {
-        cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
-      });
+      let child: ChildProcess;
+      try {
+        child = spawn(cmd ? cmd.exe : process.execPath, cmd ? cmd.args : ['--no-warnings', ...options, join(root, 'src', script)], {
+          cwd: root, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
+        });
+      } catch (e: any) { // Windows refuses some files outright: half-downloaded, or blocked by antivirus
+        out(`\n[${new Date().toISOString()}] ${name} could not start: ${e?.message ?? e}\n`);
+        delete state.pids[name];
+        save();
+        return again(startedAt);
+      }
       children.set(name, child);
       const seen = (d: Buffer) => { out(d); cmd?.onOutput?.(String(d)); };
       child.stdout?.on('data', seen);

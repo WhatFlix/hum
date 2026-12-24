@@ -72,7 +72,8 @@ npm run down               # stop everything
 npm run autostart -- on    # also start in the background every time you log in to Windows (off: -- off)
 ```
 
-Logs go to `Groat Data/logs/`. **Mining power** (Pause, 25 %, 50 %, 75 %, Max) is set from the dashboard, on the PC or
+Only one runs at a time: starting it again does nothing, unless the program folder now holds a different version, in
+which case it restarts with that one. Logs go to `Groat Data/logs/`. **Mining power** (Pause, 25 %, 50 %, 75 %, Max) is set from the dashboard, on the PC or
 your phone, and the miner picks it up within a second. Lower power means fewer processor threads mine (cooler, quieter).
 
 ### Install it as an app
@@ -359,7 +360,10 @@ Printable pages your node makes, with your own QR codes in them. Print them, or 
 The first time the node listens on your network, Windows Firewall asks whether to allow `node.exe`.
 Allow it on **Private networks** only. Node options: `--p2p-port 0` turns networking off;
 `--p2p-host 127.0.0.1` keeps it on this PC only; `--solo` mines before joining the real chain (only for a throwaway test chain); `--port` / `--p2p-port` / `--data` let you run
-several nodes on one PC.
+several nodes on one PC. Setting `GROAT_PORT` moves all three ports at once (`GROAT_PORT=9000` uses 9000, 9001 and 9002).
+
+If the dashboard says this PC's clock looks wrong, set it to update by itself in your system's date and time settings: other
+nodes refuse blocks dated more than 2 minutes ahead.
 
 ## Share Groat with a friend
 
@@ -397,8 +401,11 @@ Off by default. In the dashboard: **Network → 🌍 Internet → Open to the in
 
 What protects a node that strangers can reach ([src/p2p.ts](src/p2p.ts), [src/netguard.ts](src/netguard.ts)):
 
-- Per-IP rate limits, at most 128 connections, request size caps, and half-sent requests dropped after 10 s.
-- Misbehaviour points per IP: an invalid block or a forged signature gets that IP banned for 24 hours.
+- Per-IP rate limits, at most 128 connections (24 from one internet network), request size caps, and connections dropped
+  when nothing moves for 30 s.
+- Misbehaviour points per IP: an invalid block or a forged signature gets that IP banned for 24 hours. Things that
+  happen to honest nodes (a slow line, a clashing payment, a block found at the same moment) cost nothing, and a web
+  page can't get its visitor banned.
 - Requests for another chain (`x-groat-chain` header) are refused straight away.
 - Addresses learned from other nodes are only used if they're public IPs on ports ≥ 1024, so nobody can
   aim your node at your router or other devices at home. Home addresses are only shared with home peers.
@@ -418,7 +425,9 @@ Groat is built to survive the power going off at any moment:
   far beyond what fits in memory as text, and a switch to a competing branch trims the file back instead of
   rewriting all of it. If a power cut leaves the last one half-written,
   the node keeps every good block on its next start, saves the damaged file next to it
-  (`blocks.jsonl.damaged-...`) and downloads or mines the rest again.
+  (`blocks.jsonl.damaged-...`) and downloads or mines the rest again. If one of its own copies holds more of the
+  chain than what's left, it starts from that instead.
+- Payments still waiting to confirm are kept too, and sent to other nodes again after a restart.
 - The wallet, settings, peers and phone password are saved in one step (a new copy is written and forced
   onto the disk before it replaces the old one), so a power cut leaves the old or the new version, never a
   broken one. The wallet also keeps a twin, `wallet.json.bak`, used automatically if
