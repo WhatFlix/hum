@@ -1720,7 +1720,7 @@ function downloadBackup() {
       const file = await api('/api/backup/file', { password: pw });
       const a = document.createElement('a');
       a.href = URL.createObjectURL(new Blob([JSON.stringify(file, null, 2)], { type: 'application/json' }));
-      a.download = `hum-wallet-backup-${new Date().toISOString().slice(0, 10)}${file.encrypted ? '-locked' : ''}.json`;
+      a.download = `groat-wallet-backup-${new Date().toISOString().slice(0, 10)}${file.encrypted ? '-locked' : ''}.json`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 5000);
       openModal(`<h3>✓ Backup saved</h3><p class="muted">It's in your Downloads folder as <span class="mono">${esc(a.download)}</span>. Copy it to a USB stick or another device: a backup on the same PC won't help if the PC is lost.</p><button class="btn primary" data-close style="width:100%">Done</button>`);

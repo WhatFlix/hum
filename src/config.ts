@@ -100,8 +100,10 @@ export const GENESIS_MESSAGE = 'Groat genesis 20 Dec 2026 - money made common: n
 /**
  * The phone wallet's permanent home: a static copy of public/pocket (npm run pocket-site), so wallets made there
  * keep their keys whatever happens to a node's link. Phones connect it to a node with #node=<https link>.
+ * Up to 1.3.0 this was https://whatflix.github.io/hum/ (Groat's earlier name). A copy stays there, in the
+ * whatflix.github.io repository, for wallets and Home Screen icons made at that address.
  */
-export const POCKET_HOME = 'https://whatflix.github.io/hum/';
+export const POCKET_HOME = 'https://whatflix.github.io/groat/';
 
 export const DEFAULT_PORT = 7777;
 /** Port other nodes connect to. Unlike the wallet port, it listens on your network. */
