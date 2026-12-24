@@ -98,6 +98,8 @@ export class PortMapper {
   private timer?: NodeJS.Timeout;
   private lease = LEASE;
   private readonly port: number;
+  /** The router was asked to forward the port and hasn't confirmed taking that off again. */
+  mapped = false;
   log: (m: string) => void = (m) => console.log(`[upnp] ${m}`);
 
   constructor(port: number) {
@@ -111,7 +113,19 @@ export class PortMapper {
     return { router: gw.host, externalIp: ip };
   }
 
-  async open(): Promise<UpnpStatus> {
+  private last: Promise<unknown> = Promise.resolve();
+  /** One at a time, in the order asked: closing while the router is still opening must close it afterwards. */
+  private inTurn<T>(job: () => Promise<T>): Promise<T> {
+    const mine = this.last.then(job);
+    this.last = mine.catch(() => {});
+    return mine;
+  }
+
+  private wanted = false;
+  open(): Promise<UpnpStatus> { this.wanted = true; return this.inTurn(() => this.openNow()); }
+  close(): Promise<UpnpStatus> { this.wanted = false; return this.inTurn(() => this.closeNow()); }
+
+  private async openNow(): Promise<UpnpStatus> {
     clearInterval(this.timer);
     this.status = { state: 'opening' };
     try {
@@ -120,17 +134,34 @@ export class PortMapper {
       const ip = /<NewExternalIPAddress>([^<]*)<\/NewExternalIPAddress>/.exec(await soap(this.gw, 'GetExternalIPAddress', {}))?.[1] ?? '';
       this.status = { state: 'open', port: this.port, externalIp: ip, cgnat: !!ip && !isPublicIp(ip), since: Date.now() };
       this.log(`router forwards port ${this.port} to this PC; public address ${ip || 'unknown'}${this.status.cgnat ? ' (shared by your provider: CGNAT)' : ''}`);
-      this.timer = setInterval(() => this.map().catch((e) => this.fail(e)), 30 * 60_000);
-      this.timer.unref();
+      this.renewIn(30 * 60_000);
     } catch (e: any) {
       this.fail(e);
     }
     return this.status;
   }
 
+  /** Renews the 2-hour forward. A router that's busy or restarting is asked again every minute, not given up on. */
+  private renewIn(ms: number) {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(async () => {
+      const mine = this.timer;
+      let next = 30 * 60_000;
+      // In turn with open and close, so it can't open the port again just after it was closed.
+      try { await this.inTurn(async () => { if (this.timer === mine) await this.map(); }); } catch (e: any) {
+        this.log(`could not renew the router's forward (${e?.message ?? e}); trying again in a minute`);
+        next = 60_000;
+        this.gw = undefined; // it may come back with another control address: look for it again
+      }
+      if (this.timer === mine) this.renewIn(next); // not if it was closed meanwhile
+    }, ms);
+    this.timer.unref();
+  }
+
   private async map() {
-    const gw = this.gw!;
+    const gw = this.gw ??= await discover();
     const client = await localAddressFor(gw);
+    if (!this.wanted) throw new Error('switched off meanwhile');
     const args = (lease: number) => ({
       NewRemoteHost: '', NewExternalPort: this.port, NewProtocol: 'TCP', NewInternalPort: this.port,
       NewInternalClient: client, NewEnabled: 1, NewPortMappingDescription: 'Groat node', NewLeaseDuration: lease,
@@ -142,6 +173,7 @@ export class PortMapper {
       this.lease = 0;
       await soap(gw, 'AddPortMapping', args(0));
     }
+    this.mapped = true;
   }
 
   private fail(e: any) {
@@ -153,27 +185,34 @@ export class PortMapper {
 
   /** True once the router has made a permanent forward (it doesn't support ones that expire). */
   get permanent(): boolean {
-    return this.lease === 0 && this.status.state === 'open';
+    return this.lease === 0 && this.mapped;
   }
 
   /**
    * Removes a permanent forward left behind when the PC lost power while open to the internet.
-   * Quiet: a router that can't be found or has no such forward is fine.
+   * Quiet, and true once it's certainly gone.
    */
-  async removeLeftover(): Promise<void> {
+  async removeLeftover(): Promise<boolean> {
     try {
       this.gw ??= await discover();
       await soap(this.gw, 'DeletePortMapping', { NewRemoteHost: '', NewExternalPort: this.port, NewProtocol: 'TCP' });
       this.log(`removed a leftover forward of port ${this.port} from the router`);
-    } catch { /* nothing to remove */ }
+      return true;
+    } catch (e: any) {
+      return e?.code === '714'; // 714: the router has no such forward. Anything else: it may still be there
+    }
   }
 
-  async close(): Promise<UpnpStatus> {
+  private async closeNow(): Promise<UpnpStatus> {
     clearInterval(this.timer);
-    if (this.gw && this.status.state === 'open') {
+    this.timer = undefined;
+    if (this.mapped) {
+      try { this.gw ??= await discover(); } catch { /* said below */ }
+    }
+    if (this.gw && this.mapped) {
       await soap(this.gw, 'DeletePortMapping', { NewRemoteHost: '', NewExternalPort: this.port, NewProtocol: 'TCP' })
-        .then(() => this.log(`closed port ${this.port} on the router`))
-        .catch((e) => this.log(`could not remove the forward (${e.message}); it expires on its own`));
+        .then(() => { this.mapped = false; this.log(`closed port ${this.port} on the router`); })
+        .catch((e) => this.log(`could not remove the forward (${e.message}); ${this.lease ? 'it expires on its own' : 'Groat tries again when it next starts'}`));
     }
     this.status = { state: 'off' };
     return this.status;

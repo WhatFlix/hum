@@ -103,8 +103,9 @@ export const GENESIS_MESSAGE = 'Groat genesis 20 Dec 2026 - money made common: n
  */
 export const POCKET_HOME = 'https://whatflix.github.io/hum/';
 
-export const DEFAULT_PORT = 7777;
+/** GROAT_PORT moves all three ports (dashboard, network, phone dashboard) together: for tests, or a second Groat on one PC. */
+export const DEFAULT_PORT = Number(process.env.GROAT_PORT) || 7777;
 /** Port other nodes connect to. Unlike the wallet port, it listens on your network. */
-export const DEFAULT_P2P_PORT = 7778;
+export const DEFAULT_P2P_PORT = DEFAULT_PORT + 1;
 /** Peers this node remembers and keeps in touch with (at most 2 per network, see p2p.ts). */
 export const MAX_PEERS = 48;

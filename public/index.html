@@ -397,6 +397,10 @@
     <div class="txt"><b>Your coins aren't backed up yet</b><span id="bannerSub">Write down your 24-word recovery phrase. It takes 2 minutes and gets every coin back if this PC is lost, broken or wiped.</span></div>
     <button class="btn primary pc-only" type="button" data-backup="phrase">Back up now</button>
   </div>
+  <div class="backup-banner" id="clockBanner" hidden>
+    <div class="ico">⏰</div>
+    <div class="txt"><b id="clockTitle"></b><span>Blocks this PC mines may not count until its clock is right. On Windows: Settings → Time &amp; language → Date &amp; time → turn on "Set time automatically", then Sync now.</span></div>
+  </div>
   <div class="backup-banner" id="lockBanner" hidden>
     <div class="ico">🔒</div>
     <div class="txt"><b>Your wallet is locked</b><span id="lockSub">Mining and incoming payments carry on. Enter your password to send coins, or to pay phones in the pool.</span></div>
@@ -1226,6 +1230,8 @@ function newBlock(b) {
 
 function renderStats() {
   const i = S.info;
+  $('clockBanner').hidden = !i.clockAhead;
+  if (i.clockAhead) $('clockTitle').textContent = `This PC's clock looks ${dur(Math.abs(i.clockAhead))} ${i.clockAhead > 0 ? 'fast' : 'slow'}, compared with the other PCs it's connected to`;
   const minerRate = i.miners.reduce((s, m) => s + m.hashrate, 0);
   const paused = i.miningPower === 0;
   reactor.rate = paused ? 0 : minerRate;
@@ -1236,10 +1242,11 @@ function renderStats() {
   document.querySelectorAll('#devSwitch button').forEach((b) => b.classList.toggle('on', b.dataset.mdev === (i.miningDevice || 'gpu')));
   const [v, u] = rateParts(minerRate);
   $('rate').innerHTML = !i.miners.length ? 'Idle' : paused ? 'Paused' : `${v}<small>${u}</small>`;
-  $('dev').textContent = i.miners.length ? i.miners.map((m) => m.device).join(' + ') : 'No miner running — start one with  npm run mine';
+  $('dev').textContent = i.joiningUntil ? (i.peers ? `Downloading the chain: block ${i.height.toLocaleString()} so far. Mining starts by itself after that.` : 'Connect to a friend first: Network tab → Link another PC. Mining starts by itself after that.')
+    : i.miners.length ? i.miners.map((m) => m.device).join(' + ') : 'No miner running — start one with  npm run mine';
   $('mineDot').classList.toggle('on', !!i.miners.length && !paused);
   $('reactor').classList.toggle('idle', !i.miners.length || paused);
-  $('mineLabel').textContent = !i.miners.length ? 'Miner offline' : paused ? 'Paused · tap a level to resume'
+  $('mineLabel').textContent = i.joiningUntil ? 'Not mining yet' : !i.miners.length ? 'Miner offline' : paused ? 'Paused · tap a level to resume'
     : `Mining · ${i.miningPower < 100 ? i.miningPower + '% power' : 'full power'}`;
   $('curBlock').textContent = '#' + (i.height + 1).toLocaleString();
 
@@ -1570,8 +1577,14 @@ $('maxBtn').addEventListener('click', () => {
   const fee = Math.round(parseFloat($('fFee').value || '0') * COIN);
   if (k) $('fAmount').value = coins(Math.max(0, k.balance - (k.maturing || 0) - fee)).replace(/,/g, '');
 });
-$('sendForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
+/** Runs a form's payment once: a second click or Enter before the node has answered must not pay twice. */
+async function once(form, pay) {
+  const b = form.querySelector('button[type=submit], button:not([type])');
+  if (form.dataset.busy) return;
+  form.dataset.busy = '1'; if (b) b.disabled = true;
+  try { await pay(); } finally { delete form.dataset.busy; if (b) b.disabled = false; }
+}
+$('sendForm').addEventListener('submit', (e) => { e.preventDefault(); return once(e.currentTarget, async () => {
   const msg = $('sendMsg'); msg.className = 'msg'; msg.textContent = 'Signing…';
   try {
     const r = await api('/api/wallet/send', { from: $('fFrom').value, to: $('fTo').value.trim(), amount: $('fAmount').value.trim(), fee: $('fFee').value.trim(), memo: $('fMemo').value });
@@ -1581,7 +1594,7 @@ $('sendForm').addEventListener('submit', async (e) => {
     $('fAmount').value = ''; $('fMemo').value = '';
     await loadWallet();
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
-});
+}); });
 document.querySelectorAll('#inetSwitch button').forEach((b) => b.addEventListener('click', async () => {
   const on = b.dataset.inet === 'on';
   if (on === !!S.inet?.openToInternet) return;
@@ -2066,8 +2079,7 @@ $('mottoForm').addEventListener('submit', async (e) => {
     msg.className = 'msg ok'; msg.textContent = s.motto ? `The next blocks you mine will carry “${s.motto}”.` : 'Your blocks will carry no motto.';
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
 });
-$('claimForm').addEventListener('submit', async (e) => {
-  e.preventDefault();
+$('claimForm').addEventListener('submit', (e) => { e.preventDefault(); return once(e.currentTarget, async () => {
   const msg = $('claimMsg');
   msg.className = 'msg'; msg.textContent = 'Signing…';
   try {
@@ -2076,7 +2088,7 @@ $('claimForm').addEventListener('submit', async (e) => {
     sound.play('send');
     await loadWallet(); loadProfile();
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }
-});
+}); });
 
 $('fTo').addEventListener('input', () => {
   const v = $('fTo').value.trim(), h = $('toHint');

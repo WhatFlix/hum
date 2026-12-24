@@ -168,6 +168,8 @@ export class Pocket {
   private readonly names: NameIndex;
 
   private readonly perks: PerkIndex;
+  /** Set by the server: the height this node must reach before anyone mines on it, or 0. */
+  joiningUntil: () => number = () => 0;
   /** Set by the server: tells peers about a block a phone found. */
   onBlockFound: () => void = () => {};
   /** The current work per phone address, reused until the tip changes. */
@@ -287,6 +289,7 @@ export class Pocket {
           if (this.threadsLogged.size > 200) this.threadsLogged.delete(this.threadsLogged.keys().next().value!);
           console.log(`Phone ...${a.slice(-6)} mining: ${threads} (${Math.round(rate)} H/s)`);
         }
+        if (this.joiningUntil()) throw new ApiError(409, 'this node is still downloading the Groat chain');
         const tip = chain.tip.hash;
         const pool = this.pool?.enabled ? this.pool : null;
         let w = this.work.get(a);
@@ -318,7 +321,7 @@ export class Pocket {
       case 'qr': {
         const d = url.searchParams.get('d') ?? '';
         // Only things this app shows: an address, or a payment request for one.
-        if (d.length > 300 || !new RegExp(`^(groat:)?${ADDRESS_PREFIX}[0-9a-f]{72}(\\?[\\w=&%.~+-]*)?$`).test(d)) throw new ApiError(400, 'not a payment request');
+        if (d.length > 200 + 9 * MAX_MEMO_LENGTH || !new RegExp(`^(groat:)?${ADDRESS_PREFIX}[0-9a-f]{72}(\\?[\\w=&%.~+*-]*)?$`).test(d)) throw new ApiError(400, 'not a payment request');
         return { svg: qrSvg(d) };
       }
       default:

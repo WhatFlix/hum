@@ -147,6 +147,12 @@ export class RateLimiter {
     b.tokens -= cost;
     return true;
   }
+
+  /** Takes tokens for something already done, even if that leaves the sender in debt for a while. */
+  charge(rawIp: string, cost: number) {
+    const b = this.buckets.get(senderKey(rawIp));
+    if (b) b.tokens = Math.max(-this.burst, b.tokens - cost);
+  }
 }
 
 /** Misbehaviour points per IP; 100 points = banned for a day. Points fade by half every hour. */

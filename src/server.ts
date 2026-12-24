@@ -1,6 +1,6 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
 import { copyDurable, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,7 +23,8 @@ import { Pocket } from './pocket.ts';
 import { Pool } from './pool.ts';
 import { Watch } from './watch.ts';
 import { counterSign, inviteSheet } from './kit.ts';
-import { checkOffer, confirmationsFor, endMemo, isPerkMemo, offerMemo, PerkIndex } from './perks.ts';
+import { checkOffer, confirmationsFor, endMemo, offerMemo, PerkIndex } from './perks.ts';
+import { isSale, recentSales } from './sales.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({
@@ -33,7 +34,8 @@ const { values: args } = parseArgs({
     'p2p-port': { type: 'string', default: String(DEFAULT_P2P_PORT) }, // 0 = no networking
     'p2p-host': { type: 'string', default: '::' }, // all addresses, IPv4 and IPv6
     peers: { type: 'string', default: '' }, // comma-separated host:port list to connect to
-    'phone-port': { type: 'string', default: '7779' }, // password-protected dashboard for phones on your Wi-Fi; 0 = off
+    solo: { type: 'boolean', default: false }, // mine even before joining the real chain: only for throwaway test chains
+    'phone-port': { type: 'string', default: String(DEFAULT_PORT + 2) }, // password-protected dashboard for phones on your Wi-Fi; 0 = off
   },
 });
 const port = Number(args.port);
@@ -43,7 +45,7 @@ const backupDir = join(args.data!, 'backups');
 const COPY_NAMES = ['blocks-copy-1.jsonl', 'blocks-copy-2.jsonl'];
 restoreChainIfMissing();
 console.log(`Loading ${COIN_NAME} chain from ${args.data} ...`);
-const chain = new Chain(args.data!);
+const chain = loadChain();
 const wallet = new Wallet(join(args.data!, 'wallet.json'));
 const seen = (address: string) => chain.accounts.has(address);
 /** Looks for coins on more of the phrase's addresses. A wallet that can't be saved now must never stop the node. */
@@ -80,6 +82,32 @@ function restoreChainIfMissing() {
   console.log(`blocks.jsonl was missing: restored the chain from ${copy}`);
 }
 
+/** Loads the chain. If its file was damaged and one of our own copies holds more of the chain, that copy is used instead. */
+function loadChain(): Chain {
+  const c = new Chain(args.data!);
+  if (!c.damaged) return c;
+  const live = join(args.data!, 'blocks.jsonl');
+  const trial = join(args.data!, 'chain-check');
+  let best = c;
+  try {
+    for (const copy of chainCopies()) {
+      if (existsSync(live) && statSync(copy).size <= statSync(live).size) continue;
+      rmSync(trial, { recursive: true, force: true });
+      mkdirSync(trial, { recursive: true });
+      copyDurable(copy, join(trial, 'blocks.jsonl'));
+      if (new Chain(trial).totalWork <= best.totalWork) continue; // every block in it is checked again here
+      copyDurable(join(trial, 'blocks.jsonl'), live);
+      best = new Chain(args.data!);
+      console.log(`Used the copy of the chain in ${copy} instead: it goes up to #${best.height}`);
+    }
+  } catch (e) {
+    console.error(`Could not use the copies of the chain in ${backupDir}: ${(e as Error).message}`);
+    best = new Chain(args.data!);
+  }
+  try { rmSync(trial, { recursive: true, force: true }); } catch { /* tidied up next time */ }
+  return best;
+}
+
 function copyChain() {
   try {
     const live = join(args.data!, 'blocks.jsonl');
@@ -87,7 +115,10 @@ function copyChain() {
     const copies = COPY_NAMES.map((f) => join(backupDir, f));
     const age = (f: string) => (existsSync(f) ? statSync(f).mtimeMs : 0);
     if (Date.now() - Math.max(age(copies[0]), age(copies[1])) < 3 * 3600_000) return;
-    copyDurable(live, age(copies[0]) <= age(copies[1]) ? copies[0] : copies[1]);
+    // A copy that holds more than the chain in use is kept: the chain may have lost blocks to damage.
+    const size = statSync(live).size;
+    const target = copies.filter((f) => !existsSync(f) || statSync(f).size <= size).sort((a, b) => age(a) - age(b))[0];
+    if (target) copyDurable(live, target);
   } catch (e) {
     console.error(`Could not copy the chain to backups: ${(e as Error).message}`);
   }
@@ -161,21 +192,24 @@ async function kitPage(path: string, url: URL): Promise<string | null> {
   return null;
 }
 
-/** A payment into the shop from someone else (not a perk note, not a mining reward). */
-function isSale(tx: Tx, shop: string): boolean {
-  return tx.to === shop && tx.from !== COINBASE && !isPerkMemo(tx.memo) && addressFromPublicKey(tx.from) !== shop;
-}
+/** Saved payments that don't fit the chain yet (see retryEarly). */
+let early: unknown[] = [];
+/** For each till request, the sales made before it; and for payments matched by amount alone, the request each one settles. */
+const earlierSales = new Map<string, { before: Set<string>; height: number; time: number }>();
+const settles = new Map<string, string>();
 
 function shopView(tx: Tx, height?: number) {
   const from = addressFromPublicKey(tx.from);
   return { txid: txId(tx), height: height ?? null, time: height === undefined ? null : chain.blocks[height].header.time, from, fromName: names.nameOf(from)?.name ?? null, amount: tx.amount, memo: tx.memo };
 }
 
-function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string) {
+function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true) {
   if (wallet.locked) throw new LockedError();
   const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
+  // The owner may have paid again what one of these would pay.
+  if (byOwner) early = early.filter((t: any) => t?.from !== key.publicKey);
   p2p.broadcastTx(tx);
   return r.txid;
 }
@@ -197,7 +231,10 @@ watch.onNotable = (n) => {
   console.log(`Chain watch: ${n.depth} block(s) after #${n.fork} were replaced by a branch with more work; ${n.reversed.length} payment(s) did not survive`);
   for (const p of n.reversed) if (wallet.get(p.to)) console.log(`Chain watch: a payment of ${formatCoins(p.amount)} ${TICKER} to you (${p.txid.slice(0, 16)}...) was taken back`);
 };
+/** Mining waits until this node has the real chain (see Chain.joiningUntil). */
+const joiningUntil = () => (args.solo ? 0 : chain.joiningUntil);
 const pocket = new Pocket(chain, names, perks);
+pocket.joiningUntil = joiningUntil;
 pocket.onBlockFound = () => p2p.broadcastBlock(chain.tip);
 
 // The phone pool (pool.ts): off until the owner switches it on, because it pays phones from the mining address.
@@ -205,7 +242,7 @@ const pool = new Pool({
   chain,
   file: join(args.data!, 'pool.json'),
   address: () => wallet.main.address,
-  pay: (to, amount, fee, memo) => sendFrom(wallet.main, to, amount, fee, memo),
+  pay: (to, amount, fee, memo) => sendFrom(wallet.main, to, amount, fee, memo, false),
   ready: () => !wallet.locked,
   log: (m) => console.log(m),
 });
@@ -225,6 +262,37 @@ const p2p = new P2P(chain, {
   dataDir: args.data!,
   seeds: [...loadSeeds(), ...args.peers!.split(',').filter(Boolean)],
 });
+// Payments still waiting to confirm survive a restart (sent on to other nodes again once they connect).
+const waitingFile = join(args.data!, 'waiting.json');
+/** Payments that don't fit the chain yet, because it's still getting back blocks a power cut lost. Tried again for an hour. */
+const retryEarly = () => {
+  early = early.filter((tx) => {
+    try {
+      const r = chain.submitTx(tx);
+      if ('txid' in r) p2p.broadcastTx(chain.mempool.get(r.txid)!);
+      if ('txid' in r || !/nonce|funds/i.test(r.error)) return false;
+      const { from, nonce } = tx as Tx;
+      return nonce >= chain.pendingNonce(addressFromPublicKey(from)) && process.uptime() < 3600; // a used nonce never fits again
+    } catch { return false; } // damaged
+  });
+};
+{
+  const { value } = readJsonSafe<unknown>(waitingFile, []);
+  if (Array.isArray(value)) early = value;
+  retryEarly();
+}
+let savedWaiting: string | null = null, retriedAt = chain.tip.hash;
+const saveWaiting = () => {
+  if (early.length && chain.tip.hash !== retriedAt) { retriedAt = chain.tip.hash; retryEarly(); }
+  // At most 500, this wallet's own first: a flood of strangers' payments mustn't keep the disk busy.
+  const own: Tx[] = [], others: Tx[] = [];
+  for (const tx of chain.mempool.values()) (wallet.get(addressFromPublicKey(tx.from)) ? own : others).push(tx);
+  const keep = [...early, ...own, ...others].slice(0, 500);
+  const text = JSON.stringify(keep);
+  if (text === savedWaiting) return;
+  try { writeFileAtomic(waitingFile, text); savedWaiting = text; } catch { /* disk full: next time */ }
+};
+setInterval(saveWaiting, 10_000).unref();
 p2p.start();
 
 // Settings changed from the dashboard (kept in data/settings.json).
@@ -251,12 +319,13 @@ p2p.allowInternet = settings.openToInternet;
 const rememberPermanent = () => { if (mapper.permanent !== !!settings.upnpPermanent) { settings.upnpPermanent = mapper.permanent; saveSettings(); } };
 if (settings.openToInternet && p2p.enabled) void mapper.open().then(rememberPermanent);
 // The PC lost power while a permanent forward was open: it's still on the router, so take it off.
-else if (settings.upnpPermanent) void mapper.removeLeftover().then(() => { settings.upnpPermanent = false; saveSettings(); });
+else if (settings.upnpPermanent) void mapper.removeLeftover().then((gone) => { if (!gone) return; settings.upnpPermanent = false; saveSettings(); });
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
   process.on(sig, () => {
     try { pool.flush(); } catch { /* best effort */ }
+    saveWaiting();
     const done = () => process.exit(0);
-    if (mapper.status.state === 'open') void mapper.close().finally(done);
+    if (mapper.mapped) void mapper.close().finally(done);
     else done();
     setTimeout(done, 3000).unref();
   });
@@ -347,6 +416,7 @@ const routes: Record<string, Handler> = {
   'GET /api/info': () => {
     const miners = chain.activeMiners();
     return {
+      pid: process.pid, // so Stop knows this is the node it started (see daemon.ts)
       coin: COIN_NAME,
       ticker: TICKER,
       unit: COIN,
@@ -369,6 +439,8 @@ const routes: Record<string, Handler> = {
       proofOfWork: `${POW.algorithm} · ${POW.memoryKiB / 1024} MiB per guess`,
       addressPrefix: ADDRESS_PREFIX,
       miningPower: settings.miningPower,
+      joiningUntil: joiningUntil(),
+      clockAhead: p2p.clockAhead(),
       rewardAddress: wallet.main.address,
       miningDevice: settings.miningDevice,
       peers: p2p.list().filter((p) => p.connected).length,
@@ -515,26 +587,16 @@ const routes: Record<string, Handler> = {
   'GET /api/shop': () => {
     const shop = wallet.main.address;
     const since = Date.now() / 1000 - 86400;
-    const sales: unknown[] = [];
-    let todayTotal = 0, todayCount = 0;
-    const locs = chain.addressIndex.get(shop) ?? [];
-    for (let i = locs.length - 1, scanned = 0; i >= 0 && scanned < 5000; i--, scanned++) {
-      const { height, index } = locs[i];
-      const tx = index ? chain.txAt(height, index) : undefined; // rewards aren't sales: don't read them back
-      if (!tx || !isSale(tx, shop)) continue;
-      const time = chain.blocks[height].header.time;
-      if (time >= since) { todayTotal += tx.amount; todayCount++; }
-      if (sales.length < 30) sales.push(shopView(tx, height));
-      else if (time < since) break;
-    }
+    const recent = recentSales(chain, shop, since);
     const pendingUses = [...chain.mempool.values()].filter((tx) => tx.to === shop)
       .map((tx) => ({ tx, v: perks.pendingUse(tx) })).filter((x) => x.v)
       .map(({ tx, v }) => ({ ...shopView(tx), perk: v!.perk.id, reward: v!.perk.reward, ok: v!.ok, reason: v!.reason ?? null }));
     const uses = perks.usesAt(shop, 15).map((u) => ({ ...u, customerName: names.nameOf(u.customer)?.name ?? null, time: chain.blocks[u.height].header.time }));
-    return { address: shop, name: names.nameOf(shop)?.name ?? null, balance: chain.accounts.get(shop)?.balance ?? 0, todayTotal, todayCount, sales, perks: perks.forShop(shop), uses, pendingUses };
+    return { address: shop, name: names.nameOf(shop)?.name ?? null, balance: chain.accounts.get(shop)?.balance ?? 0, todayTotal: recent.total, todayCount: recent.count, sales: recent.newest.map((x) => shopView(x.tx, x.height)), perks: perks.forShop(shop), uses, pendingUses };
   },
   /** A payment request for the till: amount, note and a short reference, as a QR code the pocket wallet can scan. */
   'POST /api/shop/request': async (body) => {
+    // Customers' payments from just before this request belong to earlier sales, not this one.
     const amount = parseCoins(body?.amount);
     if (amount === null || amount <= 0) throw new HttpError(400, 'enter an amount like 2.5');
     const ref = Array.from(randomBytes(4), (b) => 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'[b % 31]).join('');
@@ -542,6 +604,13 @@ const routes: Record<string, Handler> = {
     const memo = note ? `${note} #${ref}` : `#${ref}`;
     const uri = `groat:${wallet.main.address}?amount=${formatCoins(amount)}&memo=${encodeURIComponent(memo)}`;
     const svg = await QRCode.toString(uri, { type: 'svg', margin: 1, errorCorrectionLevel: 'M', color: { dark: '#06070b', light: '#ffffff' } });
+    const before = new Set<string>();
+    for (const t of chain.mempool.values()) if (isSale(t, wallet.main.address)) before.add(txId(t));
+    for (let h = chain.height; h > 0 && h > chain.height - 60; h--) {
+      if (chain.txCountAt(h) > 1) for (const t of chain.blocks[h].txs) if (isSale(t, wallet.main.address)) before.add(txId(t));
+    }
+    earlierSales.set(ref, { before, height: chain.height, time: Date.now() / 1000 });
+    if (earlierSales.size > 200) earlierSales.delete(earlierSales.keys().next().value!);
     return { ref, amount, memo, uri, svg, since: Math.floor(Date.now() / 1000) };
   },
   /** Has the till's request been paid? Matches the reference in the note, or failing that the exact amount. */
@@ -551,11 +620,25 @@ const routes: Record<string, Handler> = {
     const amount = Number(url.searchParams.get('amount'));
     const since = Number(url.searchParams.get('since') ?? 0) - 60;
     if (!/^[A-Z0-9]{4}$/.test(ref) || !Number.isSafeInteger(amount)) throw new HttpError(400, 'bad request');
-    const byRef = (tx: Tx) => tx.memo.endsWith(`#${ref}`);
-    const byAmount = (tx: Tx) => tx.amount === amount && !/#[A-Z0-9]{4}$/.test(tx.memo);
+    // By height, not by the clock: this PC's may run ahead of the miners'. (A request from before a restart goes by time.)
+    const asked = earlierSales.get(ref);
+    const fits = (h: number) => (asked ? h > asked.height - 10 : chain.blocks[h].header.time >= since);
+    const byRef = (tx: Tx, _h?: number) => tx.memo.endsWith(`#${ref}`);
+    // Without the reference, only a payment that came after the request and hasn't settled another one counts.
+    const byAmount = (tx: Tx, h?: number) => {
+      if (tx.amount !== amount || /#[A-Z0-9]{4}$/.test(tx.memo)) return false;
+      const id = txId(tx);
+      if (asked?.before.has(id) || (settles.get(id) ?? ref) !== ref) return false;
+      // While this PC catches up, blocks from before the request arrive after it: an old payment of the same amount
+      // mustn't count, unless it was seen waiting since the request. (Allowing for clocks a little apart.)
+      if (asked && h !== undefined && !settles.has(id) && chain.blocks[h].header.time < asked.time - p2p.clockAhead() - 120) return false;
+      settles.set(id, ref);
+      if (settles.size > 1000) settles.delete(settles.keys().next().value!);
+      return true;
+    };
     for (const match of [byRef, byAmount]) {
-      for (let h = chain.height; h > 0 && chain.blocks[h].header.time >= since; h--) {
-        const tx = chain.blocks[h].txs.find((t) => isSale(t, shop) && match(t));
+      for (let h = chain.height; h > 0 && fits(h); h--) {
+        const tx = chain.txCountAt(h) < 2 ? undefined : chain.blocks[h].txs.find((t) => isSale(t, shop) && match(t, h));
         if (!tx) continue;
         if (tx.amount < amount) return { status: 'short', payment: shopView(tx, h) };
         // Bigger payments wait a few blocks, so a payer can't take one back by mining a competing branch.
@@ -624,6 +707,7 @@ const routes: Record<string, Handler> = {
 
   // Mining
   'GET /api/mining/template': (_b, url) => {
+    if (joiningUntil()) throw new HttpError(409, 'mining starts once this node has downloaded the Groat chain from another one');
     const r = chain.createTemplate(url.searchParams.get('address') ?? '', false, settings.motto);
     if ('error' in r) throw new HttpError(400, r.error);
     return r;
@@ -804,12 +888,12 @@ function send(res: ServerResponse, status: number, body: unknown) {
   res.end(JSON.stringify(body));
 }
 
-async function readBody(req: IncomingMessage): Promise<any> {
+async function readBody(req: IncomingMessage, limit = 1_000_000): Promise<any> {
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 1_000_000) throw new HttpError(413, 'body too large');
+    if (size > limit) throw new HttpError(413, 'body too large');
     chunks.push(chunk);
   }
   const text = Buffer.concat(chunks).toString('utf8');
@@ -829,10 +913,13 @@ async function readBody(req: IncomingMessage): Promise<any> {
 const phonePort = Number(args['phone-port']);
 const passwordFile = join(args.data!, 'phone-password.txt');
 
+const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 function loadPhonePassword(): string {
   if (existsSync(passwordFile)) {
     const saved = readFileSync(passwordFile, 'utf8').replace(/\u0000+/g, '').trim();
-    if (saved.length >= 8) return saved;
+    // Only letters a-z and digits count when signing in, so one made of anything else would let everybody in.
+    if (squash(saved).length >= 8) return saved;
+    console.log(`The phone password in ${passwordFile} needs at least 8 letters (a-z) or digits: made a new one`);
   }
   const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'; // no look-alikes such as 1/l or 0/o
   let p = '';
@@ -842,7 +929,6 @@ function loadPhonePassword(): string {
 }
 
 const phonePassword = phonePort ? loadPhonePassword() : '';
-const squash = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, '');
 // Each phone that signs in gets its own random session, saved (as a hash) so it survives restarts and
 // power cuts. Sessions expire after 30 days and "Sign out all phones" on the PC ends them at once.
 const SESSION_TTL = 30 * 24 * 60 * 60_000;
@@ -875,7 +961,7 @@ function login(req: IncomingMessage, res: ServerResponse, body: any) {
   if (f.until > Date.now()) throw new HttpError(429, 'too many wrong passwords, try again in a few minutes');
   const given = Buffer.from(squash(String(body?.password ?? '')));
   const want = Buffer.from(squash(phonePassword));
-  if (given.length !== want.length || !timingSafeEqual(given, want)) {
+  if (!want.length || given.length !== want.length || !timingSafeEqual(given, want)) {
     f.count++;
     if (f.count >= 5) Object.assign(f, { count: 0, until: Date.now() + 5 * 60_000 });
     failures.set(ip, f);
@@ -988,7 +1074,8 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     if (method === 'POST') {
       // Requiring JSON forces a CORS preflight, which this server never approves.
       if (!(req.headers['content-type'] ?? '').startsWith('application/json')) throw new HttpError(415, 'use application/json');
-      body = await readBody(req);
+      // A big wallet's backup file is a few MB. Phones send theirs before signing in, so they keep the small limit.
+      body = await readBody(req, !phone && url.pathname === '/api/backup/restore' ? 16_000_000 : undefined);
     }
     const page = method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html');
     if (method === 'GET' && serveStatic(url.pathname, res)) return;
@@ -1050,7 +1137,10 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
   }
 }
 
-createServer((req, res) => handle(req, res, false)).listen(port, '127.0.0.1', () => {
+createServer((req, res) => handle(req, res, false)).on('error', (e: NodeJS.ErrnoException) => {
+  console.error(e.code === 'EADDRINUSE' ? `Port ${port} is already in use: is another ${COIN_NAME} running?` : `Can't use port ${port}: ${e.message}`);
+  process.exit(1);
+}).listen(port, '127.0.0.1', () => {
   console.log(`\n${COIN_NAME} node running:  http://127.0.0.1:${port}`);
   console.log(`Mining rewards go to:   ${wallet.main.address}`);
   console.log(`Your wallet and chain:  ${args.data}`);
@@ -1060,7 +1150,9 @@ createServer((req, res) => handle(req, res, false)).listen(port, '127.0.0.1', ()
 });
 
 if (phonePort) {
-  createServer((req, res) => handle(req, res, true)).listen(phonePort, '0.0.0.0', () => {
+  createServer((req, res) => handle(req, res, true)).on('error', (e: NodeJS.ErrnoException) => {
+    console.error(`Phone dashboard off: port ${phonePort} can't be used (${e.code ?? e.message}). Everything else works.`);
+  }).listen(phonePort, '0.0.0.0', () => {
     const urls = p2p.publicAddresses().map((a) => `http://${a.split(':')[0]}:${phonePort}`);
     console.log(`Phone dashboard (same Wi-Fi): ${urls.join('  ') || `http://<this PC's IP>:${phonePort}`}`);
     console.log(`Phone password: ${phonePassword}   (stored in ${passwordFile})\n`);

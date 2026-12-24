@@ -128,6 +128,7 @@ async function main() {
   /** Recent templates. A hit on an older template for the same tip is still a valid block, so it is kept. */
   const jobs = new Map<string, { prevHash: string; time: number }>();
   let power = -1;
+  let joining = false; // the node doesn't have the real chain yet, so there is nothing worth mining
   let mode = '';   // what the dashboard says should mine: 'cpu' | 'gpu' | 'both'
   let active = 0;  // processor threads currently working
   let useGpu = false;
@@ -157,15 +158,19 @@ async function main() {
 
   // The graphics card needs its program compiled first (from a few seconds to about a minute); the
   // processor mines meanwhile.
+  let gpuError: string | undefined;
   const startGpu = (retry = false) => {
-    console.log(retry ? 'Trying the graphics card again...' : 'Preparing the graphics card...');
+    if (!gpuError) console.log(retry ? 'Trying the graphics card again...' : 'Preparing the graphics card...');
     GpuMiner.open().then(({ gpu: g, error }) => {
       if (!g) {
-        console.log(`Graphics card not used: ${error}`);
-        if (retry) setTimeout(() => startGpu(true), 5 * 60_000);
+        if (error !== gpuError) console.log(`Graphics card not used: ${error}`);
+        gpuError = error;
+        // It may just not be ready yet (at login), or be busy with a game. Without its package it never will be.
+        if (!/not installed/.test(error ?? '')) setTimeout(() => startGpu(true), 5 * 60_000);
         return;
       }
       gpu = g;
+      gpuError = undefined;
       console.log(`Graphics card ready: ${g.name} (${g.lanes} guesses at a time)`);
       plan();
       dispatch();
@@ -223,6 +228,14 @@ async function main() {
         console.log(`Rewards now go to ${address}`);
         job = null;
       }
+      if (info.joiningUntil) {
+        if (!joining) console.log('Waiting for the node to download the Groat chain from another one. Mining starts by itself after that.');
+        joining = true;
+        if (job) { job = null; dispatch(); }
+        await new Promise((r) => setTimeout(r, 3000));
+        continue;
+      }
+      joining = false;
       if (!job || info.tipHash !== job.prevHash || Date.now() - jobFetched > 5_000) {
         const fresh = await api(`/api/mining/template?address=${address}`);
         if (fresh.height !== job?.height) console.log(`Working on block #${fresh.height}  (reward ${fresh.reward / 1e8} ${TICKER}, ${fresh.txCount} tx)`);

@@ -9,6 +9,7 @@
 // None of this changes what makes a block valid, so it needs no new chain.
 import type { Block } from './block.ts';
 import type { Chain } from './chain.ts';
+import { Follower } from './follow.ts';
 import { COIN } from './config.ts';
 import { addressFromPublicKey, BURN_ADDRESS } from './crypto.ts';
 import { COINBASE, txId, type Tx } from './tx.ts';
@@ -55,29 +56,25 @@ function parseClaim(tx: Tx): { name: string; avatar: string } | null {
 
 export interface NameEntry { name: string; address: string; avatar: string; height: number; txid: string }
 
-/** Names claimed on the chain, kept in step with the tip (rebuilt after a reorg). */
+/** Names claimed on the chain, kept in step with the tip (see follow.ts). */
 export class NameIndex {
   private byName = new Map<string, NameEntry>();
   private byAddress = new Map<string, string>();
-  private hashes: string[] = [];
   private readonly chain: Chain;
+  private readonly follower: Follower<{ byName: Map<string, NameEntry>; byAddress: Map<string, string> }>;
 
   constructor(chain: Chain) {
     this.chain = chain;
+    this.follower = new Follower(chain, {
+      fresh: () => ({ byName: new Map(), byAddress: new Map() }),
+      get: () => ({ byName: this.byName, byAddress: this.byAddress }),
+      set: (s) => { this.byName = s.byName; this.byAddress = s.byAddress; },
+      apply: (b) => this.apply(b),
+    });
   }
 
   private sync() {
-    const blocks = this.chain.blocks;
-    let h = this.hashes.length - 1;
-    if (h >= 0 && blocks[h]?.hash !== this.hashes[h]) {
-      this.byName.clear();
-      this.byAddress.clear();
-      this.hashes = [];
-    }
-    for (let i = this.hashes.length; i < blocks.length; i++) {
-      this.apply(blocks[i]);
-      this.hashes.push(blocks[i].hash);
-    }
+    this.follower.sync();
   }
 
   private apply(block: Block) {

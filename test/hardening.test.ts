@@ -112,7 +112,8 @@ describe('sync batches', () => {
   test('blocks that do not link up, or lack proof of work, are refused', async () => {
     const c = tempChain();
     const b = mined(c);
-    assert.deepEqual(await checkBatch([b], 'ab'.repeat(32)), { problem: 'blocks out of order' });
+    assert.deepEqual(await checkBatch([b], 'ab'.repeat(32)), { problem: 'does not follow on from the last batch' });
+    assert.deepEqual(await checkBatch([b, b], b.header.prevHash), { problem: 'blocks out of order' });
     const lazy = makeBlock(c, who().addr);
     while (meetsTarget(powHashBytes(serializeHeader(lazy.header)).toString('hex'), lazy.header.bits)) lazy.header.nonce++;
     assert.deepEqual(await checkBatch([lazy], c.tip.hash), { problem: 'proof of work does not meet the target' });
