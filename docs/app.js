@@ -903,7 +903,9 @@ function receive() {
     try {
       const { svg } = await get(`/wallet/api/qr?d=${encodeURIComponent(text)}`);
       if (current === text) img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-    } catch { /* offline: the address below still works */ }
+    } catch { // offline: the address below still works, but an older picture would ask for the wrong amount
+      if (current === text) img.removeAttribute('src');
+    }
   };
   let t = 0;
   const later = () => { clearTimeout(t); t = setTimeout(draw, 300); };

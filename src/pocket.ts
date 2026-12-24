@@ -321,7 +321,7 @@ export class Pocket {
       case 'qr': {
         const d = url.searchParams.get('d') ?? '';
         // Only things this app shows: an address, or a payment request for one.
-        if (d.length > 300 || !new RegExp(`^(groat:)?${ADDRESS_PREFIX}[0-9a-f]{72}(\\?[\\w=&%.~+-]*)?$`).test(d)) throw new ApiError(400, 'not a payment request');
+        if (d.length > 200 + 9 * MAX_MEMO_LENGTH || !new RegExp(`^(groat:)?${ADDRESS_PREFIX}[0-9a-f]{72}(\\?[\\w=&%.~+*-]*)?$`).test(d)) throw new ApiError(400, 'not a payment request');
         return { svg: qrSvg(d) };
       }
       default:

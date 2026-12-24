@@ -99,7 +99,7 @@ export class PortMapper {
   private lease = LEASE;
   private readonly port: number;
   /** The router was asked to forward the port and hasn't confirmed taking that off again. */
-  private mapped = false;
+  mapped = false;
   log: (m: string) => void = (m) => console.log(`[upnp] ${m}`);
 
   constructor(port: number) {
@@ -113,7 +113,18 @@ export class PortMapper {
     return { router: gw.host, externalIp: ip };
   }
 
-  async open(): Promise<UpnpStatus> {
+  private last: Promise<unknown> = Promise.resolve();
+  /** One at a time, in the order asked: closing while the router is still opening must close it afterwards. */
+  private inTurn(job: () => Promise<UpnpStatus>): Promise<UpnpStatus> {
+    const mine = this.last.then(job);
+    this.last = mine.catch(() => {});
+    return mine;
+  }
+
+  open(): Promise<UpnpStatus> { return this.inTurn(() => this.openNow()); }
+  close(): Promise<UpnpStatus> { return this.inTurn(() => this.closeNow()); }
+
+  private async openNow(): Promise<UpnpStatus> {
     clearInterval(this.timer);
     this.status = { state: 'opening' };
     try {
@@ -138,6 +149,7 @@ export class PortMapper {
       try { await this.map(); } catch (e: any) {
         this.log(`could not renew the router's forward (${e?.message ?? e}); trying again in a minute`);
         next = 60_000;
+        this.gw = undefined; // it may come back with another control address: look for it again
       }
       if (this.timer === mine) this.renewIn(next); // not if it was closed meanwhile
     }, ms);
@@ -145,7 +157,7 @@ export class PortMapper {
   }
 
   private async map() {
-    const gw = this.gw!;
+    const gw = this.gw ??= await discover();
     const client = await localAddressFor(gw);
     const args = (lease: number) => ({
       NewRemoteHost: '', NewExternalPort: this.port, NewProtocol: 'TCP', NewInternalPort: this.port,
@@ -188,9 +200,12 @@ export class PortMapper {
     }
   }
 
-  async close(): Promise<UpnpStatus> {
+  private async closeNow(): Promise<UpnpStatus> {
     clearInterval(this.timer);
     this.timer = undefined;
+    if (this.mapped) {
+      try { this.gw ??= await discover(); } catch { /* said below */ }
+    }
     if (this.gw && this.mapped) {
       await soap(this.gw, 'DeletePortMapping', { NewRemoteHost: '', NewExternalPort: this.port, NewProtocol: 'TCP' })
         .then(() => { this.mapped = false; this.log(`closed port ${this.port} on the router`); })

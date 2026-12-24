@@ -1,9 +1,9 @@
 // Problems found by the December 2026 audit: each of these failed before it was fixed.
 import assert from 'node:assert/strict';
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as httpServer } from 'node:http';
-import { createServer, type AddressInfo } from 'node:net';
+import { connect, createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -12,6 +12,7 @@ import { P2P } from '../src/p2p.ts';
 import { claimMemo, NAME_PRICE, NameIndex } from '../src/social.ts';
 import { Wallet } from '../src/wallet.ts';
 import { Chain } from '../src/chain.ts';
+import { PortMapper } from '../src/upnp.ts';
 import { Pool } from '../src/pool.ts';
 import { recentSales } from '../src/sales.ts';
 import { add, cleanupAll, grow, makeBlock, pay, tempChain, tempDir, who } from './helpers.ts';
@@ -295,7 +296,7 @@ describe('nodes are not set against each other', () => {
     const blamed: number[] = [];
     (p2p.bans as any).punish = (_ip: string, n: number) => { if (n) blamed.push(n); return false; };
     let open = 0, most = 0;
-    const srv = httpServer((req, res) => { most = Math.max(most, ++open); res.once('close', () => open--); void (p2p as any).handle(req, res); });
+    const srv = httpServer((req, res) => { most = Math.max(most, ++open); res.once('close', () => open--); (p2p as any).answer(req, res); });
     servers.push(srv);
     await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
     return { p2p, blamed, address: `127.0.0.1:${(srv.address() as AddressInfo).port}`, most: () => most };
@@ -319,6 +320,39 @@ describe('nodes are not set against each other', () => {
     assert.equal(cb.mempool.size, 20);
     assert.ok(b.most() <= 1, `${b.most()} at once`);
     assert.equal(peer.failures, 0);
+  });
+
+  test('payments made while a peer was away reach it when it comes back', async () => {
+    const { a, ca, cb, rich, peer } = await pair();
+    const txs = [0, 1, 2].map((i) => pay(rich, who().addr, 1000, i));
+    for (const tx of txs) assert.ok('txid' in ca.submitTx(tx)); // nobody was told: the peer was off
+    const arrive = async () => { for (let i = 0; i < 100 && cb.mempool.size < 3; i++) await new Promise((r) => setTimeout(r, 50)); return cb.mempool.size; };
+    await (a.p2p as any).tick();
+    assert.equal(await arrive(), 3);
+    cb.mempool.clear(); // it restarted
+    peer.failures = 1;
+    (a.p2p as any).bans.isBanned = () => false;
+    (cb as any).pruneMempool?.();
+    await (a.p2p as any).tick();
+    assert.equal(await arrive(), 3);
+  });
+
+  test('an upload cut off half-way is not blamed on its sender, and a failed disk read does not stop the node', async () => {
+    const { b, cb } = await pair();
+    await new Promise<void>((done) => {
+      const [host, port] = b.address.split(':');
+      const s = connect(Number(port), host, () => {
+        s.write('POST /p2p/block HTTP/1.1\r\nhost: x\r\ncontent-length: 5000\r\n\r\n{"block":');
+        setTimeout(() => { s.destroy(); setTimeout(done, 200); }, 100);
+      });
+    });
+    assert.deepEqual(b.blamed, []);
+    const real = cb.blocks[1];
+    cb.blocks[1] = Object.defineProperty({ ...real }, 'txs', { enumerable: true, get() { throw new Error('file is locked'); } }) as any;
+    const r = await fetch(`http://${b.address}/p2p/blocks?from=1`);
+    assert.equal(r.status, 500);
+    cb.blocks[1] = real;
+    assert.equal((await fetch(`http://${b.address}/p2p/status`)).status, 200);
   });
 
   test('payments that clash cost neither side anything', async () => {
@@ -362,4 +396,33 @@ test('after a fork, names go back only as far as they must, and end up the same 
   assert.deepEqual(names.all().map((n) => n.name), ['anna']);
   assert.ok(read < 500, `went back ${read} blocks`);
   assert.deepEqual(names.all(), new NameIndex(c).all());
+});
+
+test('closing the router port while it is still being opened closes it afterwards', async () => {
+  const m = new PortMapper(12345) as any;
+  const did: string[] = [];
+  m.openNow = async () => { await new Promise((r) => setTimeout(r, 50)); did.push('open'); return {}; };
+  m.closeNow = async () => { did.push('close'); return {}; };
+  await Promise.all([m.open(), m.close()]);
+  assert.deepEqual(did, ['open', 'close']);
+});
+
+test('installing never replaces another program\'s folder', () => {
+  const dir = tempDir();
+  mkdirSync(join(dir, 'src'));
+  writeFileSync(join(dir, 'src', 'mine.txt'), 'keep me');
+  writeFileSync(join(dir, 'package.json'), '{"name":"something-else"}');
+  const home = tempDir();
+  const r = spawnSync(process.execPath, ['--no-warnings', fileURLToPath(new URL('../src/install.ts', import.meta.url)), dir], { encoding: 'utf8', env: { ...process.env, HOME: home, USERPROFILE: home, GROAT_DATA: join(home, 'data') } });
+  assert.equal(r.status, 1, r.stdout + r.stderr);
+  assert.match(r.stderr, /already has something else/);
+  assert.equal(readFileSync(join(dir, 'src', 'mine.txt'), 'utf8'), 'keep me');
+});
+
+test('payment requests with a star or a long note in another alphabet still get a QR code', async () => {
+  const { call, p2p } = await startNode(tempDir());
+  for (const memo of ['2* coffee', '茶'.repeat(80)]) {
+    const text = `groat:${who().addr}?${new URLSearchParams({ amount: '50', memo })}`;
+    assert.equal((await call(`/wallet/api/qr?d=${encodeURIComponent(text)}`, undefined, p2p)).status, 200, memo);
+  }
 });

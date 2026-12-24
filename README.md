@@ -23,7 +23,7 @@ differ, don't open it.
 
 - **Your wallet and chain live in "Groat Data"** in your user folder (`C:\Users\<you>\Groat Data`, or
   `~/Groat Data` on Mac and Linux), never in the program folder. Deleting, moving or replacing the program
-  folder (an update, tidying Downloads) can't touch your coins. Set `HUM_DATA` or pass `--data` to use
+  folder (an update, tidying Downloads) can't touch your coins. Set `GROAT_DATA` or pass `--data` to use
   another folder.
 - **Recovery phrase.** Every wallet has 24 words (the standard BIP39 English word list). The dashboard asks
   you to write them down on paper and type three back. Those words rebuild your wallet on any computer:

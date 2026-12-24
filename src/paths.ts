@@ -11,7 +11,7 @@
 //   Linux    /home/<you>/Groat Data
 //
 // (Not AppData or Documents: on Windows those can be redirected to OneDrive, which would upload your
-// keys, or hidden away from you.) Set HUM_DATA, or start with --data, to use another folder.
+// keys, or hidden away from you.) Set GROAT_DATA, or start with --data, to use another folder.
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';

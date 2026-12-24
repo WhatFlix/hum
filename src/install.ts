@@ -6,7 +6,7 @@
 //
 // Running it again updates the installed copy: program files are replaced, nothing in Groat Data is touched.
 import { execFileSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { COIN_NAME } from './config.ts';
@@ -14,13 +14,23 @@ import { DEFAULT_DATA_DIR, PROGRAM_DIR, prepareDataDir } from './paths.ts';
 import { starters } from './share.ts';
 
 const target = resolve(process.argv[2] ?? join(homedir(), COIN_NAME));
-if (target.toLowerCase() === PROGRAM_DIR.toLowerCase()) {
+const real = (p: string) => { try { return realpathSync.native(p).toLowerCase(); } catch { return resolve(p).toLowerCase(); } }; // sees through links
+if (real(target) === real(PROGRAM_DIR)) {
   console.log(`${COIN_NAME} is already running from ${target}.`);
   process.exit(0);
 }
 if (target.toLowerCase() === DEFAULT_DATA_DIR.toLowerCase() || target.toLowerCase().startsWith(DEFAULT_DATA_DIR.toLowerCase() + '\\')) {
   console.error(`Don't install into ${DEFAULT_DATA_DIR}: that folder is for your wallet.`);
   process.exit(1);
+}
+// Program folders are replaced below, so never do that to someone else's folder.
+if (existsSync(target) && readdirSync(target).length) {
+  let name: unknown;
+  try { name = JSON.parse(readFileSync(join(target, 'package.json'), 'utf8')).name; } catch { /* not a program */ }
+  if (name !== 'groat' && name !== 'hum') { // earlier versions were called Hum
+    console.error(`${target} already has something else in it. Choose an empty or new folder.`);
+    process.exit(1);
+  }
 }
 // Stop Groat first: a running miner keeps its graphics-card driver file locked, and its chain file must not be
 // copied half-written. Then hand this folder's wallet and chain over to Groat Data if they're still here
@@ -34,8 +44,11 @@ mkdirSync(target, { recursive: true });
 // "licenses" carries Node.js's licence, without which friend packages leave the built-in Node.js out.
 for (const dir of ['src', 'public', 'node_modules', 'licenses']) {
   if (!existsSync(join(PROGRAM_DIR, dir))) continue;
+  const fresh = join(target, `${dir}.new`); // copied in full before the old one goes
+  rmSync(fresh, { recursive: true, force: true });
+  cpSync(join(PROGRAM_DIR, dir), fresh, { recursive: true });
   rmSync(join(target, dir), { recursive: true, force: true });
-  cpSync(join(PROGRAM_DIR, dir), join(target, dir), { recursive: true });
+  renameSync(fresh, join(target, dir));
 }
 for (const f of ['package.json', 'package-lock.json', 'genesis.json', 'seeds.json', 'README.md', 'WHITEPAPER.md', 'LICENSE']) {
   if (existsSync(join(PROGRAM_DIR, f))) cpSync(join(PROGRAM_DIR, f), join(target, f));

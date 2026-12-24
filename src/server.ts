@@ -259,6 +259,19 @@ const p2p = new P2P(chain, {
   dataDir: args.data!,
   seeds: [...loadSeeds(), ...args.peers!.split(',').filter(Boolean)],
 });
+// Payments still waiting to confirm survive a restart (sent on to other nodes again once they connect).
+const waitingFile = join(args.data!, 'waiting.json');
+{
+  const { value } = readJsonSafe<unknown>(waitingFile, []);
+  if (Array.isArray(value)) for (const tx of value) try { chain.submitTx(tx); } catch { /* damaged */ }
+}
+let savedWaiting = '';
+const saveWaiting = () => {
+  const ids = [...chain.mempool.keys()].join();
+  if (ids === savedWaiting) return;
+  try { writeFileAtomic(waitingFile, JSON.stringify([...chain.mempool.values()])); savedWaiting = ids; } catch { /* disk full: next time */ }
+};
+setInterval(saveWaiting, 5_000).unref();
 p2p.start();
 
 // Settings changed from the dashboard (kept in data/settings.json).
@@ -289,8 +302,9 @@ else if (settings.upnpPermanent) void mapper.removeLeftover().then((gone) => { i
 for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) {
   process.on(sig, () => {
     try { pool.flush(); } catch { /* best effort */ }
+    saveWaiting();
     const done = () => process.exit(0);
-    if (mapper.status.state === 'open') void mapper.close().finally(done);
+    if (mapper.mapped) void mapper.close().finally(done);
     else done();
     setTimeout(done, 3000).unref();
   });

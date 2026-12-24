@@ -303,6 +303,12 @@ async function supervise(withMiner: boolean) {
   function run(name: string, script: string, delayMs = 0, cmd?: { exe: string; args: string[]; onOutput?: (text: string) => void; onExit?: () => void }, options: string[] = []) {
     const out = logStream(name);
     let fails = 0;
+    const again = (startedAt: number) => {
+      fails = Date.now() - startedAt < 60_000 ? fails + 1 : 0; // failing straight away? back off
+      const wait = Math.min(60_000, 3_000 * 2 ** Math.min(fails, 5));
+      out(`[${new Date().toISOString()}] restarting ${name} in ${wait / 1000}s\n`);
+      setTimeout(start, wait);
+    };
     const start = () => {
       if (stopping) return;
       const startedAt = Date.now();
@@ -311,17 +317,18 @@ async function supervise(withMiner: boolean) {
       });
       children.set(name, child);
       const seen = (d: Buffer) => { out(d); cmd?.onOutput?.(String(d)); };
-      child.stdout!.on('data', seen);
-      child.stderr!.on('data', seen);
-      child.on('error', (e) => out(`\n[${new Date().toISOString()}] ${name} could not start: ${e.message}\n`));
-      state.pids[name] = child.pid!;
+      child.stdout?.on('data', seen);
+      child.stderr?.on('data', seen);
+      child.on('error', (e) => {
+        out(`\n[${new Date().toISOString()}] ${name} could not start: ${e.message}\n`);
+        if (!child.pid) again(startedAt); // it never ran, so there will be no 'exit'
+      });
+      if (child.pid) state.pids[name] = child.pid; else delete state.pids[name];
       save();
       child.on('exit', (code) => {
         cmd?.onExit?.();
-        fails = Date.now() - startedAt < 60_000 ? fails + 1 : 0; // crashing straight away? back off
-        const wait = Math.min(60_000, 3_000 * 2 ** Math.min(fails, 5));
-        out(`\n[${new Date().toISOString()}] ${name} exited (code ${code}); restarting in ${wait / 1000}s\n`);
-        setTimeout(start, wait);
+        out(`\n[${new Date().toISOString()}] ${name} exited (code ${code})\n`);
+        again(startedAt);
       });
     };
     setTimeout(start, delayMs);

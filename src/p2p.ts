@@ -49,6 +49,8 @@ export interface PeerState {
   upgradeHeight?: number | null;
   /** seconds its clock is ahead of ours (negative: behind), from its last answer */
   clock?: number;
+  /** payments it has answered about since we last connected: no need to tell it again */
+  heard?: Set<string>;
 }
 
 interface Options {
@@ -110,7 +112,7 @@ export function normalizePeer(address: unknown): string | null {
 }
 
 /** Payments waiting to be passed on to a peer. */
-interface Line { busy: boolean; waiting: unknown[] }
+interface Line { busy: boolean; waiting: { tx: Tx }[] }
 
 export class P2P {
   private readonly lines = new Map<string, Line>();
@@ -214,9 +216,10 @@ export class P2P {
     for (const s of this.opts.seeds) this.addPeer(s, { source: 'manual' });
     this.v6Ready = this.refreshStableV6();
     setInterval(() => this.refreshStableV6(), 10 * 60_000).unref();
-    this.server = createServer({ connectionsCheckingInterval: 2_000, headersTimeout: 10_000, requestTimeout: 60_000, keepAliveTimeout: 5_000 }, (req, res) => this.handle(req, res).catch((e) => reply(res, 500, { error: String(e?.message ?? e) })));
+    this.server = createServer({ connectionsCheckingInterval: 2_000, headersTimeout: 10_000, requestTimeout: 60_000, keepAliveTimeout: 5_000 }, (req, res) => this.answer(req, res));
     // Slow or idle connections are dropped instead of piling up.
     this.server.maxConnections = 128;
+    this.server.maxRequestsPerSocket = 100; // so nobody keeps a slot for good
     this.server.setTimeout(30_000); // nothing moving either way, such as a reply nobody reads
     // One sender can't take most of the connection slots, and in "home only" mode strangers are dropped
     // before they can even send headers.
@@ -323,7 +326,7 @@ export class P2P {
       },
       body: body === undefined ? undefined : JSON.stringify(body),
       redirect: 'error',
-      signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : path.startsWith('/p2p/headers') ? 15_000 : 5_000),
+      signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : path === '/p2p/block' ? 30_000 : path.startsWith('/p2p/headers') ? 15_000 : 5_000),
     });
     const said = Date.parse(res.headers.get('date') ?? '');
     const known = this.peers.get(address);
@@ -368,6 +371,7 @@ export class P2P {
   }
 
   private markAlive(p: PeerState, status: any) {
+    if (p.failures) p.heard = undefined; // it may have restarted and forgotten what it was waiting to confirm
     p.failures = 0;
     p.nextTry = 0;
     p.lastSeen = Date.now();
@@ -398,12 +402,27 @@ export class P2P {
       if (p.address === except || !this.usable(p)) continue;
       if (path === '/p2p/block') void this.send(p, path, body); // at once: a late block is a wasted one
       else {
-        const line = this.lines.get(p.address) ?? { busy: false, waiting: [] };
-        this.lines.set(p.address, line);
-        if (line.waiting.length < 500) line.waiting.push(body); // far behind already: it hears of the rest in blocks
-        void this.pump(p, line);
+        this.tell(p, [(body as { tx: Tx }).tx]);
       }
     }
+  }
+
+  private tell(p: PeerState, txs: Tx[]) {
+    const line = this.lines.get(p.address) ?? { busy: false, waiting: [] };
+    this.lines.set(p.address, line);
+    for (const tx of txs) if (line.waiting.length < 500) line.waiting.push({ tx }); // the rest follow later: see announceWaiting
+    void this.pump(p, line);
+  }
+
+  /**
+   * Tells a peer about waiting payments it hasn't answered about: ones made while it was away, or that it lost by
+   * restarting. Without this they'd wait here for good, and so would every later payment from the same wallet.
+   */
+  private announceWaiting(p: PeerState) {
+    if (this.ticks % 120 === 0) p.heard = undefined; // every 10 minutes, in case it restarted without our noticing
+    if (this.lines.has(p.address)) return; // still being told
+    const news = [...this.chain.mempool].filter(([id]) => !p.heard?.has(id)).map(([, tx]) => tx);
+    if (news.length) this.tell(p, news);
   }
 
   private async send(p: PeerState, path: string, body: unknown): Promise<'taken' | 'busy' | 'refused' | 'lost'> {
@@ -430,7 +449,10 @@ export class P2P {
       if (r === 'lost') break;
       if (r === 'busy' && ++tries < 10) { await new Promise((f) => setTimeout(f, 1_500)); continue; }
       tries = 0;
-      line.waiting.shift();
+      const { tx } = line.waiting.shift()!;
+      p.heard ??= new Set();
+      if (p.heard.size > 10_000) p.heard.clear();
+      p.heard.add(txId(tx));
     }
     this.lines.delete(p.address);
   }
@@ -461,6 +483,7 @@ export class P2P {
           this.markAlive(p, st);
           if (typeof st.yourIp === 'string' && isPublicIp(splitHostPort(p.address).host)) this.voteIp(splitHostPort(p.address).host, st.yourIp);
           if (typeof st.work === 'string' && /^\d{1,80}$/.test(st.work) && BigInt(st.work) > this.chain.totalWork) await this.syncFrom(p);
+          this.announceWaiting(p);
           if (this.ticks % 12 === 1) {
             const list = await this.request(p.address, '/p2p/peers');
             if (Array.isArray(list)) for (const a of list.slice(0, 32)) this.addPeer(a, { source: 'network', sourceIp: splitHostPort(p.address).host });
@@ -732,6 +755,10 @@ export class P2P {
 
   // ---- incoming -----------------------------------------------------------------
 
+  private answer(req: IncomingMessage, res: ServerResponse) {
+    void this.handle(req, res).catch((e) => { if (res.headersSent) res.destroy(); else reply(res, 500, { error: String(e?.message ?? e) }); });
+  }
+
   private async handle(req: IncomingMessage, res: ServerResponse) {
     const ip = callerIp(req);
     // "Home only": strangers can't even open a conversation. (Peers you dial yourself still work: we pull from them.)
@@ -739,10 +766,16 @@ export class P2P {
       req.socket.destroy();
       return;
     }
+    // So the phone wallet's page can read a refusal, and say so instead of "can't reach your node".
+    if (String(req.headers.origin ?? '')) res.setHeader('access-control-allow-origin', '*');
     if (this.bans.isBanned(ip)) return reply(res, 403, { error: 'banned' }, true);
     const url = new URL(req.url ?? '/', 'http://p2p');
+    // A web page can make its visitor's browser send things here. Whoever shares that visitor's address (perhaps a node)
+    // mustn't be banned for it, so browsers get no points; they pay in speed instead, and can't hand over blocks.
+    const browser = req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined;
+    const blame = (points: number, reason: string) => { if (browser) this.limiter.charge(ip, points); else this.bans.punish(ip, points, reason); };
     if (!this.limiter.take(ip, COST[url.pathname] ?? 1)) {
-      this.bans.punish(ip, 1, 'too many requests');
+      if (!browser) this.bans.punish(ip, 1, 'too many requests');
       return reply(res, 429, { error: 'slow down' }, true);
     }
     // The phone wallet's permanent home is a web page on another address: let browsers read the public wallet API
@@ -761,10 +794,6 @@ export class P2P {
     if (busy > PER_IP_REQUESTS) return reply(res, 429, { error: 'slow down' }, true);
     this.active.set(ip, busy);
     res.once('close', () => { const n = (this.active.get(ip) ?? 1) - 1; if (n > 0) this.active.set(ip, n); else this.active.delete(ip); });
-    // A web page can make its visitor's browser send things here. Whoever shares that visitor's address (perhaps a node)
-    // mustn't be banned for it, so browsers get no points; they pay in speed instead, and can't hand over blocks.
-    const browser = req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined;
-    const blame = (points: number, reason: string) => { if (browser) this.limiter.charge(ip, points); else this.bans.punish(ip, points, reason); };
     if (browser && (url.pathname === '/p2p/block' || url.pathname === '/p2p/locate')) return reply(res, 403, { error: 'for nodes only' }, true);
     if (this.opts.pages?.handle(req, res, url, { punish: blame })) return;
     if (req.headers['x-groat-node'] === this.nodeId) return reply(res, 409, { error: 'self' });
@@ -776,7 +805,9 @@ export class P2P {
     if (req.method === 'POST') {
       const limit = BODY_LIMIT[url.pathname];
       if (!limit) return reply(res, 404, { error: 'not found' }, true);
-      body = await readJson(req, limit).catch(() => null);
+      let cut = false;
+      body = await readJson(req, limit).catch((e) => { cut = e?.code === 'ECONNRESET'; return null; });
+      if (cut) return; // the sender's connection dropped half-way: nobody's fault
       if (body === null) {
         blame(20, 'oversized or malformed request');
         return reply(res, 400, { error: 'bad request' }, true);
@@ -963,8 +994,9 @@ export async function checkBatch(
 }
 
 function reply(res: ServerResponse, status: number, body: unknown, close = false) {
+  const text = JSON.stringify(body); // first: it may read old payments from disk, and that can fail
   res.writeHead(status, { 'content-type': 'application/json', ...(close ? { connection: 'close' } : {}) });
-  res.end(JSON.stringify(body));
+  res.end(text);
 }
 
 async function readJson(req: IncomingMessage, limit: number): Promise<any> {
