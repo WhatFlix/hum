@@ -2,7 +2,7 @@
 import { after, afterEach, describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { createCipheriv, randomBytes, scryptSync } from 'node:crypto';
+import crypto, { createCipheriv, randomBytes, scryptSync } from 'node:crypto';
 import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { createServer } from 'node:net';
@@ -823,8 +823,375 @@ describe('starting', () => {
     v.keys.push({ label: 'Odd', created: v.keys[0].created, phrase: 1, index: 0, ...generateKeyPair() });
     for (const f of [file, `${file}.bak`, ...backupsOf(dir)]) fs.writeFileSync(f, JSON.stringify(v));
     const again = quietly(() => new Wallet(file));
-    assert.deepEqual(say(again), []);
+    assert.doesNotMatch(say(again).join(), /words in wallet\.json were damaged/);
+    assert.match(say(again).join(), /from another wallet/);
+    assert.deepEqual(say(new Wallet(file)), [], 'said once');
     assert.ok(again.phraseConfirmed && again.phraseWords().join(' ') === words && again.keys.length === 2 && again.main.address === w.main.address);
+  });
+});
+
+describe('copies that do not belong together', () => {
+  /** A wallet on a second PC with the same 24 words and more saves, copied into this one's backups folder. */
+  function secondPc(words: string, dir: string, password = '') {
+    const other = newWallet();
+    other.restorePhrase(words, never);
+    for (let i = 0; i < 6; i++) other.create(`second ${i}`);
+    if (password) other.setPassword(password);
+    const to = join(dir, 'backups', `wallet-${new Date(Date.now() + 1000).toISOString().replace(/[:.]/g, '-')}.json`);
+    fs.copyFileSync(other.file, to);
+    return { other, to };
+  }
+  const anywhere = (dir: string, text: string) => [...fs.readdirSync(dir).map((f) => join(dir, f)), ...backupsOf(dir)].some((f) => fs.statSync(f).isFile() && read(f) === text);
+
+  test('a second PC\'s copy never hides a key only this one has', () => {
+    for (const lose of [cutShort, (f: string) => fs.rmSync(f)]) {
+      const { w, words, file, dir } = made();
+      const old = withKey();
+      w.importBackup(old.file, '', never);
+      const { other } = secondPc(words, dir);
+      lose(file);
+      const again = quietly(() => new Wallet(file));
+      assert.ok(again.keys.some((k) => k.privateKey === old.key), 'the imported key is in the list');
+      assert.ok(other.keys.every((k) => again.get(k.address)), 'and so is everything the other copy had');
+      assert.equal(new Set(again.keys.map((k) => k.address)).size, again.keys.length);
+      const third = new Wallet(file);
+      assert.ok(third.keys.some((k) => k.privateKey === old.key));
+      assert.deepEqual(say(third), []);
+    }
+  });
+
+  test('nor when the wallet has a password: it is added, or the copy is kept and named', () => {
+    const { w, words, file, dir } = made();
+    const old = withKey();
+    w.importBackup(old.file, '', never);
+    w.setPassword(PW);
+    secondPc(words, dir, PW2);
+    cutShort(file);
+    const twin = read(`${file}.bak`);
+    const again = quietly(() => new Wallet(file));
+    quietly(() => again.unlock(PW2)); // the owner knows the second PC's password too
+    const kept = backupsOf(dir).filter((f) => read(f) === twin);
+    assert.ok(kept.length, 'this PC\'s copy is kept');
+    assert.ok(kept.some((f) => say(again).join().includes(f)), 'and named');
+    assert.equal(again.importBackup(JSON.parse(read(kept[0])), PW, never).added, 1);
+    assert.ok(again.keys.some((k) => k.privateKey === old.key));
+
+    const b = made();
+    b.w.importBackup(old.file, '', never);
+    const plain = read(b.file);
+    b.w.setPassword(PW);
+    secondPc(b.words, b.dir, PW2);
+    cutShort(b.file);
+    fs.writeFileSync(`${b.file}.bak`, plain);
+    const open = quietly(() => new Wallet(b.file));
+    quietly(() => open.unlock(PW2));
+    assert.ok(open.keys.some((k) => k.privateKey === old.key), 'a readable twin\'s key is added');
+    assert.ok([b.file, `${b.file}.bak`].every(locked));
+  });
+
+  /** A copy from before saves were numbered, made while the PC's clock was a day fast. */
+  function dayFast(file: string, dir: string, n = 1) {
+    const { saves: _, ...value } = JSON.parse(read(file));
+    for (const f of backupsOf(dir)) fs.rmSync(f);
+    for (let i = 0; i < n; i++) fs.writeFileSync(join(dir, 'backups', `wallet-${new Date(Date.now() + 86_400_000 + i * 1000).toISOString().replace(/[:.]/g, '-')}.json`), JSON.stringify(value));
+  }
+
+  test('a forgotten password never comes back through a copy dated in the future', () => {
+    const { w, words, file, dir } = made();
+    dayFast(file, dir);
+    w.setPassword(PW);
+    w.lockNow();
+    quietly(() => w.resetWithPhrase(words));
+    w.setPassword(PW2);
+    cutShort(file);
+    const again = quietly(() => new Wallet(file));
+    assert.throws(() => again.unlock(PW), /wrong password/);
+    quietly(() => again.unlock(PW2));
+    assert.ok(w.keys.every((k) => again.get(k.address)));
+
+    const b = made();
+    dayFast(b.file, b.dir);
+    b.w.setPassword(PW);
+    b.w.lockNow();
+    quietly(() => b.w.resetWithPhrase(b.words));
+    cutShort(b.file);
+    assert.equal(quietly(() => new Wallet(b.file)).locked, false, 'nor locks a wallet that has none now');
+  });
+
+  test('a wrong password is refused quickly however many copies there are', () => {
+    const { w, words, file, dir } = made();
+    w.importBackup(withKey().file, '', never);
+    dayFast(file, dir, 28);
+    w.setPassword(PW);
+    for (const f of backupsOf(dir)) if (JSON.parse(read(f)).saves) fs.rmSync(f);
+    secondPc(words, dir, PW2);
+    cutShort(file);
+    const again = quietly(() => new Wallet(file));
+    const real = crypto.scryptSync;
+    let runs = 0;
+    (crypto as { scryptSync: unknown }).scryptSync = (...a: Parameters<typeof real>) => { runs++; return real(...a); };
+    syncBuiltinESMExports();
+    try { assert.throws(() => again.unlock('not any of them'), /wrong password/); } finally { (crypto as { scryptSync: unknown }).scryptSync = real; syncBuiltinESMExports(); }
+    assert.ok(runs >= 2 && runs <= 3, `the slow step ran ${runs} times`);
+  });
+
+  test('a copy kept beside wallet.json is named too', () => {
+    const { w, file, dir } = made();
+    w.setPassword(PW);
+    const old = read(file);
+    w.setPassword('', PW);
+    const before = backupsOf(dir);
+    w.importBackup(withKey().file, '', never);
+    for (const f of backupsOf(dir)) if (!before.includes(f)) fs.rmSync(f);
+    fs.writeFileSync(file, old);
+    const again = quietly(() => new Wallet(file));
+    cannotReplace('newer.json');
+    try { quietly(() => again.unlock(PW)); } finally { restore(); }
+    const kept = fs.readdirSync(dir).filter((f) => f.includes('.kept-'));
+    assert.equal(kept.length, 1);
+    assert.ok(say(again).join().includes(kept[0]), say(again).join());
+  });
+
+  test('one with another password never locks the owner out without saying what to do', () => {
+    for (const lose of [cutShort, (f: string) => fs.rmSync(f)]) for (const password of [true, false]) {
+      const { w, words, file, dir } = made();
+      if (password) w.setPassword(PW);
+      const { to } = secondPc(words, dir, PW2);
+      lose(file);
+      const twin = read(`${file}.bak`);
+      const again = quietly(() => new Wallet(file));
+      const why = (() => { try { again.unlock(PW); } catch (e) { return (e as Error).message; } return ''; })();
+      assert.match(why, /^wrong password/);
+      assert.ok(why.includes(to) && /another computer/.test(why), why);
+      assert.ok(again.locked, 'and it stays shut');
+      assert.ok(!/bak/.test((() => { try { again.unlock('not any of them'); } catch (e) { return (e as Error).message; } return ''; })()) || !password, 'nothing is said about a wrong guess');
+      fs.renameSync(to, join(dir, '..', `moved-${Date.now()}-${Math.random()}.json`));
+      assert.equal(read(`${file}.bak`), twin);
+      const third = quietly(() => new Wallet(file));
+      if (password) quietly(() => third.unlock(PW));
+      assert.equal(third.locked, false);
+      assert.equal(third.main.privateKey, w.main.privateKey);
+    }
+  });
+
+  test('a copy from before save numbers, made while the clock was fast, never beats a newer one that has more', () => {
+    for (const lock of [false, true]) {
+      const { w, file, dir } = made();
+      if (lock) w.setPassword(PW);
+      fastClock(dir);
+      const fast = backupsOf(dir).at(-1)!;
+      const v = JSON.parse(read(fast));
+      delete v.saves;
+      if (v.lock) delete v.lock.sum;
+      fs.writeFileSync(fast, JSON.stringify(v, null, 2));
+      const old = withKey();
+      w.importBackup(old.file, '', never);
+      for (const f of [file, `${file}.bak`]) cutShort(f);
+      const again = quietly(() => new Wallet(file));
+      if (lock) quietly(() => again.unlock(PW));
+      assert.ok(again.keys.some((k) => k.privateKey === old.key), `locked ${lock}`);
+    }
+  });
+
+  test('but one made by an earlier version after going back to it still counts', () => {
+    const { w, file, dir } = made();
+    const old = withKey();
+    w.importBackup(old.file, '', never);
+    fastClock(dir);
+    const late = backupsOf(dir).at(-1)!;
+    const v = JSON.parse(read(late));
+    delete v.saves;
+    fs.writeFileSync(late, JSON.stringify(v, null, 2));
+    fs.rmSync(backupsOf(dir).at(-2)!); // the numbered copies are from before the import now
+    for (const f of backupsOf(dir)) if (f !== late && JSON.parse(read(f)).keys.length > 1) fs.rmSync(f);
+    for (const f of [file, `${file}.bak`]) cutShort(f);
+    assert.ok(quietly(() => new Wallet(file)).keys.some((k) => k.privateKey === old.key));
+  });
+
+  test('a readable twin with the only copy of a key is kept, locked, when an old locked wallet.json is put back', () => {
+    for (const forgot of [false, true]) {
+      const { w, words, file, dir } = made();
+      w.setPassword(PW);
+      const old = read(file);
+      w.setPassword('', PW);
+      const before = backupsOf(dir);
+      const key = withKey();
+      w.importBackup(key.file, '', never);
+      for (const f of backupsOf(dir)) if (!before.includes(f)) fs.rmSync(f);
+      fs.writeFileSync(file, old);
+      const again = quietly(() => new Wallet(file));
+      const readable: string[] = [];
+      (fs as any).renameSync = (from: string, to: string) => { if (/-newer\.json$/.test(to) && read(from).includes('privateKey')) readable.push(to); return real.renameSync(from, to); };
+      syncBuiltinESMExports();
+      quietly(() => { if (forgot) again.resetWithPhrase(words); else again.unlock(PW); });
+      restore();
+      assert.equal(readable.length, forgot ? 1 : 0, 'never readable, even for a moment, if there is a password');
+      const kept = backupsOf(dir).filter((f) => f.endsWith('-newer.json'));
+      assert.equal(kept.length, 1, `forgotten ${forgot}`);
+      assert.equal(locked(kept[0]), !forgot);
+      if (!forgot) assert.ok(!read(kept[0]).includes(key.key) && !read(`${file}.bak`).includes('privateKey'));
+      assert.ok(say(again).join().includes(kept[0]), 'and named');
+      again.importBackup(JSON.parse(read(kept[0])), forgot ? '' : PW, never);
+      assert.ok(again.keys.some((k) => k.privateKey === key.key));
+    }
+  });
+
+  test('damaged words with no keys are said once too', () => {
+    const { file, dir } = made();
+    const v = JSON.parse(read(file));
+    v.phrases.push(`x${'0'.repeat(63)}`);
+    for (const f of [file, `${file}.bak`, ...backupsOf(dir)]) fs.writeFileSync(f, JSON.stringify(v, null, 2));
+    assert.match(say(quietly(() => new Wallet(file))).join(), /from another wallet/);
+    assert.deepEqual(say(new Wallet(file)), []);
+  });
+
+  test('a second PC set up by copying this one\'s wallet file never hides a key either', () => {
+    for (const lose of [cutShort, (f: string) => fs.rmSync(f)]) for (const restart of [false, true]) {
+      const { w, file, dir } = made();
+      w.setPassword(PW);
+      const there = join(tempDir(), 'wallet.json');
+      fs.copyFileSync(file, there);
+      const other = new Wallet(there);
+      other.unlock(PW);
+      for (let i = 0; i < 6; i++) other.create(`second ${i}`);
+      const old = withKey();
+      w.importBackup(old.file, '', never);
+      fs.copyFileSync(there, join(dir, 'backups', `wallet-${new Date(Date.now() + 1000).toISOString().replace(/[:.]/g, '-')}.json`));
+      lose(file);
+      if (restart) quietly(() => new Wallet(file));
+      const again = quietly(() => new Wallet(file));
+      quietly(() => again.unlock(PW));
+      assert.ok(again.keys.some((k) => k.privateKey === old.key));
+      assert.equal(again.keys.length, 8);
+    }
+  });
+
+  test('a key added from the twin is still there if the first save fails', () => {
+    const { w, words, file, dir } = made();
+    const old = withKey();
+    w.importBackup(old.file, '', never);
+    secondPc(words, dir);
+    fs.rmSync(file);
+    let saves = 0;
+    (fs as any).renameSync = (from: string, to: string) => {
+      // Putting wallet.json back would work; saving it with the added key doesn't.
+      if (String(to).endsWith('wallet.json') && (saves++ || read(from).includes(old.key))) throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' });
+      return real.renameSync(from, to);
+    };
+    syncBuiltinESMExports();
+    listen();
+    const again = new Wallet(file);
+    restore();
+    assert.ok(again.keys.some((k) => k.privateKey === old.key));
+    assert.ok(quietly(() => new Wallet(file)).keys.some((k) => k.privateKey === old.key));
+  });
+
+  test('a numbered copy from elsewhere never takes the place of this wallet\'s own newer ones without numbers', () => {
+    for (const same of [false, true]) for (const lock of [false, true]) {
+      const { w, words, file, dir } = made();
+      const { to } = secondPc(same ? words : made().words, dir, lock ? PW2 : '');
+      const foreign = read(to);
+      fs.rmSync(to);
+      const old = withKey();
+      w.importBackup(old.file, '', never);
+      unnumbered(dir);
+      fs.writeFileSync(join(dir, 'backups', 'wallet-2026-01-01T00-00-00-000Z.json'), foreign);
+      for (const f of [file, `${file}.bak`]) cutShort(f);
+      const again = quietly(() => new Wallet(file));
+      if (same && lock) quietly(() => {
+        assert.throws(() => again.unlock(PW), /another computer/);
+        again.unlock(PW2);
+      });
+      assert.equal(again.main.address, w.main.address);
+      assert.ok(again.keys.some((k) => k.privateKey === old.key), `same words ${same}, locked ${lock}`);
+    }
+  });
+
+  test('a forgotten password after a second PC\'s copy was used loses nothing that can be read', () => {
+    for (const lose of [cutShort, (f: string) => fs.rmSync(f)]) for (const password of [false, true]) {
+      const { w, words, file, dir } = made();
+      const old = withKey();
+      w.importBackup(old.file, '', never);
+      if (password) w.setPassword(PW);
+      for (const f of backupsOf(dir)) fs.rmSync(f);
+      secondPc(words, dir, PW2);
+      lose(file);
+      const again = quietly(() => new Wallet(file));
+      const { lost } = quietly(() => again.resetWithPhrase(words));
+      const address = w.keys.find((k) => k.privateKey === old.key)!.address;
+      if (!password) assert.ok(again.get(address), 'added');
+      else assert.ok(say(again).join().includes(address.slice(-6)), 'named');
+      assert.ok(!lost.includes(address));
+      assert.equal(new Wallet(file).keys.length, again.keys.length);
+    }
+  });
+
+  test('a copy that cannot be kept in the backups folder is kept beside the wallet', () => {
+    const { w, words, file, dir } = made();
+    const old = withKey();
+    w.importBackup(old.file, '', never);
+    w.setPassword(PW);
+    for (const f of backupsOf(dir)) fs.rmSync(f);
+    secondPc(words, dir, PW2);
+    cutShort(file);
+    const again = quietly(() => new Wallet(file));
+    cannotReplace('-other.json');
+    listen();
+    again.unlock(PW2);
+    restore();
+    const kept = fs.readdirSync(dir).filter((f) => f.startsWith('wallet.json.kept-')).map((f) => join(dir, f));
+    assert.equal(kept.length, 1);
+    assert.ok(say(again).join().includes(kept[0]));
+    assert.equal(again.importBackup(JSON.parse(read(kept[0])), PW, never).added, 1);
+  });
+
+  test('a damaged twin is never said to open with its password', () => {
+    const { w, file, dir } = made();
+    w.setPassword(PW);
+    w.create('Newer');
+    const dated = backupsOf(dir);
+    fs.rmSync(dated.at(-1)!);
+    for (const f of [file, `${file}.bak`]) {
+      const v = JSON.parse(read(f));
+      v.lock.tag = randomBytes(16).toString('base64');
+      fs.writeFileSync(f, JSON.stringify(v));
+    }
+    const again = quietly(() => new Wallet(file));
+    quietly(() => again.unlock(PW));
+    assert.match(say(again).join(), /may be damaged/);
+    assert.doesNotMatch(say(again).join(), /with the password it had/);
+  });
+
+  test('every copy in the way is named at once', () => {
+    const { w, words, file, dir } = made();
+    w.setPassword(PW);
+    const a = secondPc(words, dir, PW2).to;
+    const b = join(dir, 'backups', 'wallet-2027-06-01T00-00-00-000Z.json');
+    fs.renameSync(secondPc(words, dir, 'a third password').to, b);
+    cutShort(file);
+    const again = quietly(() => new Wallet(file));
+    assert.throws(() => again.unlock(PW), (e: Error) => e.message.includes(a) && e.message.includes(b));
+  });
+
+  test('damaged words from another wallet are said once, and its keys stay', () => {
+    for (const how of ['x', 'other']) for (const lock of [false, true]) {
+      const { w, words, file, dir } = made();
+      const other = made();
+      w.create('Savings'); // a wallet in use keeps its own words
+      w.restorePhrase(other.words, never);
+      const v = JSON.parse(read(file));
+      v.phrases[1] = how === 'x' ? `x${v.phrases[1].slice(1)}` : randomBytes(32).toString('hex');
+      for (const f of [file, `${file}.bak`, ...backupsOf(dir)]) fs.writeFileSync(f, JSON.stringify(v, null, 2));
+      const again = quietly(() => new Wallet(file));
+      assert.ok(again.keys.some((k) => k.privateKey === other.w.main.privateKey));
+      assert.equal(again.phraseWords().join(' '), words);
+      assert.ok(again.phraseConfirmed);
+      assert.equal(say(again).filter((n) => /from another wallet/.test(n)).length, 1, how);
+      if (lock) again.setPassword(PW);
+      const third = quietly(() => new Wallet(file));
+      if (lock) quietly(() => third.unlock(PW));
+      assert.deepEqual(say(third), [], `${how}: said once`);
+    }
   });
 });
 
