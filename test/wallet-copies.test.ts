@@ -146,3 +146,32 @@ test('nothing is said about different wallets when every copy is of this one', (
   fs.rmSync(`${file}.bak`);
   assert.ok(!new Wallet(file).notices.some((n) => /different wallet/.test(n)));
 });
+
+for (const [what, spoil] of [['no first key', (v: any) => { v.keys[0] = null; }], ['a first key without its address', (v: any) => { delete v.keys[0].address; }]] as const) {
+  test(`Groat still opens when another wallet's copy has ${what}`, () => {
+    const { w, file } = made();
+    for (const l of ['a', 'b', 'c']) w.create(l);
+    const stranger = made().w;
+    stranger.create('second');
+    const v = JSON.parse(read(stranger.file));
+    spoil(v);
+    put(w, dated(-400), JSON.stringify(v));
+    fs.rmSync(file);
+    fs.rmSync(`${file}.bak`);
+    assert.equal(new Wallet(file).main.address, w.main.address);
+  });
+}
+
+test("a copy that can't be read, or only in part, is never cleared away", () => {
+  const { w } = made();
+  const text = read(made().file);
+  const v = JSON.parse(text);
+  delete v.keys[0].address;
+  const short = put(w, dated(-400), text.slice(0, -3));
+  const part = put(w, dated(-401), JSON.stringify(v));
+  const later = put(w, dated(-402), text.slice(0, -3));
+  for (let i = 0; i < 33; i++) w.create(`a${i}`);
+  fs.writeFileSync(later, text); // it can be read again
+  for (let i = 0; i < 5; i++) w.create(`b${i}`);
+  for (const f of [short, part, later]) assert.ok(fs.existsSync(f), f);
+});

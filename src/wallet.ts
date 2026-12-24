@@ -433,7 +433,7 @@ export class Wallet {
     const has = new Set(named(used.value));
     const others = all.filter((c) => this.isDated(c) && named(c.value).length > 0 && !named(c.value).some((a) => has.has(a)));
     if (!others.length) return;
-    const ends = [...new Set(others.map((c) => c.value.keys[0].address.slice(-6)))];
+    const ends = [...new Set(others.map((c) => String(c.value.keys.find((k: any) => named({ keys: [k] }).length)?.address).slice(-6)))];
     this.notice(`The backups folder also has ${others.length === 1 ? 'a copy' : 'copies'} of a different wallet, with the address ending ${ends.slice(0, 5).join(' or ')}${ends.length > 5 ? ' and more' : ''}: ${basename(others[0].file)}${others.length > 1 ? ` and ${others.length - 1} more` : ''}. If that one is yours and the one shown here isn't, import that file.`);
   }
 
@@ -837,8 +837,14 @@ export class Wallet {
       // Never one with an address this wallet lacks: it may be the only copy of that key. Those don't count towards the 30.
       const has = new Set(named(this));
       const spare = old.filter((f) => {
-        const inside = this.seen.get(f) ?? named(parsed(join(this.backupDir, f)));
-        this.seen.set(f, inside);
+        let inside = this.seen.get(f);
+        if (!inside) {
+          // One that can't be read, or only in part, may hold a key this wallet lacks: it stays, and is looked at again.
+          const v = parsed(join(this.backupDir, f));
+          inside = named(v);
+          if (!Array.isArray(v?.keys) || inside.length !== v.keys.length) return false;
+          this.seen.set(f, inside);
+        }
         return inside.every((a) => has.has(a));
       });
       for (const f of spare.slice(0, Math.max(0, spare.length + 1 - KEEP_BACKUPS))) {
