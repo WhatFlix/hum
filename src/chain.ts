@@ -537,6 +537,15 @@ export class Chain {
   }
 
   /**
+   * The checkpoint this chain still has to reach, or 0 once it's past them all. Blocks up to there were mined long
+   * ago, so mining before then is wasted: it only makes a private chain that the real one replaces.
+   */
+  get joiningUntil(): number {
+    const last = Math.max(0, ...this.checkpoints.keys());
+    return this.height < last ? last : 0;
+  }
+
+  /**
    * Why we won't switch to a branch that splits from our chain after block `fork`, or null if we might.
    * `invalid`: the branch breaks a checkpoint, so whoever sent it is on a bad chain.
    */

@@ -33,6 +33,7 @@ const { values: args } = parseArgs({
     'p2p-port': { type: 'string', default: String(DEFAULT_P2P_PORT) }, // 0 = no networking
     'p2p-host': { type: 'string', default: '::' }, // all addresses, IPv4 and IPv6
     peers: { type: 'string', default: '' }, // comma-separated host:port list to connect to
+    solo: { type: 'boolean', default: false }, // mine even before joining the real chain: only for throwaway test chains
     'phone-port': { type: 'string', default: '7779' }, // password-protected dashboard for phones on your Wi-Fi; 0 = off
   },
 });
@@ -197,7 +198,10 @@ watch.onNotable = (n) => {
   console.log(`Chain watch: ${n.depth} block(s) after #${n.fork} were replaced by a branch with more work; ${n.reversed.length} payment(s) did not survive`);
   for (const p of n.reversed) if (wallet.get(p.to)) console.log(`Chain watch: a payment of ${formatCoins(p.amount)} ${TICKER} to you (${p.txid.slice(0, 16)}...) was taken back`);
 };
+/** Mining waits until this node has the real chain (see Chain.joiningUntil). */
+const joiningUntil = () => (args.solo ? 0 : chain.joiningUntil);
 const pocket = new Pocket(chain, names, perks);
+pocket.joiningUntil = joiningUntil;
 pocket.onBlockFound = () => p2p.broadcastBlock(chain.tip);
 
 // The phone pool (pool.ts): off until the owner switches it on, because it pays phones from the mining address.
@@ -369,6 +373,7 @@ const routes: Record<string, Handler> = {
       proofOfWork: `${POW.algorithm} · ${POW.memoryKiB / 1024} MiB per guess`,
       addressPrefix: ADDRESS_PREFIX,
       miningPower: settings.miningPower,
+      joiningUntil: joiningUntil(),
       rewardAddress: wallet.main.address,
       miningDevice: settings.miningDevice,
       peers: p2p.list().filter((p) => p.connected).length,
@@ -624,6 +629,7 @@ const routes: Record<string, Handler> = {
 
   // Mining
   'GET /api/mining/template': (_b, url) => {
+    if (joiningUntil()) throw new HttpError(409, 'mining starts once this node has downloaded the Groat chain from another one');
     const r = chain.createTemplate(url.searchParams.get('address') ?? '', false, settings.motto);
     if ('error' in r) throw new HttpError(400, r.error);
     return r;

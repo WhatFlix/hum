@@ -208,8 +208,15 @@ export class P2P {
       open.set(key, n);
       socket.once('close', () => { const m = (open.get(key) ?? 1) - 1; if (m > 0) open.set(key, m); else open.delete(key); });
     });
-    this.server.on('error', (e) => this.log(`cannot listen on ${this.opts.host}:${this.opts.port}: ${e.message}`));
-    this.server.listen(this.opts.port, this.opts.host, () => this.log(`listening on ${this.opts.host}:${this.opts.port}`));
+    let host = this.opts.host;
+    const listen = () => this.server!.listen(this.opts.port, host);
+    this.server.on('listening', () => this.log(`listening on ${host}:${this.opts.port}`));
+    this.server.on('error', (e: NodeJS.ErrnoException) => {
+      // '::' takes IPv4 and IPv6, but a computer with IPv6 switched off refuses it: IPv4 alone still works there.
+      if (host === '::' && (e.code === 'EAFNOSUPPORT' || e.code === 'EADDRNOTAVAIL')) { host = '0.0.0.0'; listen(); return; }
+      this.log(`cannot listen on ${host}:${this.opts.port}: ${e.message}`);
+    });
+    listen();
     setInterval(() => this.tick(), 5_000);
     setTimeout(() => this.tick(), 500);
   }

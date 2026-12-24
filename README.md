@@ -344,6 +344,8 @@ Printable pages your node makes, with your own QR codes in them. Print them, or 
 - **Invite a friend** (Network → ✉️): a page for a friend with a phone QR code for the pocket wallet, the PC
   download link and steps, and your node's address for *Link another PC*. For a friend on a PC, the friend package
   (Network → Make a package) is easier still: it connects to you by itself.
+- A new node doesn't mine until it has downloaded the real chain from someone. Before then it could only make a
+  private chain, whose coins would vanish as soon as it connected.
 - New wallets start empty. Coins come from mining, or from a friend who sends a few to start.
 
 ## Connect a second PC
@@ -356,7 +358,7 @@ Printable pages your node makes, with your own QR codes in them. Print them, or 
 
 The first time the node listens on your network, Windows Firewall asks whether to allow `node.exe`.
 Allow it on **Private networks** only. Node options: `--p2p-port 0` turns networking off;
-`--p2p-host 127.0.0.1` keeps it on this PC only; `--port` / `--p2p-port` / `--data` let you run
+`--p2p-host 127.0.0.1` keeps it on this PC only; `--solo` mines before joining the real chain (only for a throwaway test chain); `--port` / `--p2p-port` / `--data` let you run
 several nodes on one PC.
 
 ## Share Groat with a friend

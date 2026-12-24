@@ -165,7 +165,7 @@ test('a node with a locked wallet still gives out mining work and takes payments
   const server = fileURLToPath(new URL('../src/server.ts', import.meta.url));
   const url = `http://127.0.0.1:${port}`;
   const start = async () => {
-    node = spawn(process.execPath, ['--no-warnings', server, '--port', String(port), '--p2p-port', '0', '--phone-port', '0', '--data', dir], { stdio: 'ignore' });
+    node = spawn(process.execPath, ['--no-warnings', server, '--port', String(port), '--p2p-port', '0', '--phone-port', '0', '--solo', '--data', dir], { stdio: 'ignore' });
     for (let i = 0; i < 100; i++) { try { if ((await fetch(`${url}/api/info`)).ok) return; } catch { /* starting */ } await new Promise((r) => setTimeout(r, 200)); }
     throw new Error('the node did not start');
   };

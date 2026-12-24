@@ -128,6 +128,7 @@ async function main() {
   /** Recent templates. A hit on an older template for the same tip is still a valid block, so it is kept. */
   const jobs = new Map<string, { prevHash: string; time: number }>();
   let power = -1;
+  let joining = false; // the node doesn't have the real chain yet, so there is nothing worth mining
   let mode = '';   // what the dashboard says should mine: 'cpu' | 'gpu' | 'both'
   let active = 0;  // processor threads currently working
   let useGpu = false;
@@ -223,6 +224,14 @@ async function main() {
         console.log(`Rewards now go to ${address}`);
         job = null;
       }
+      if (info.joiningUntil) {
+        if (!joining) console.log('Waiting for the node to download the Groat chain from another one. Mining starts by itself after that.');
+        joining = true;
+        if (job) { job = null; dispatch(); }
+        await new Promise((r) => setTimeout(r, 3000));
+        continue;
+      }
+      joining = false;
       if (!job || info.tipHash !== job.prevHash || Date.now() - jobFetched > 5_000) {
         const fresh = await api(`/api/mining/template?address=${address}`);
         if (fresh.height !== job?.height) console.log(`Working on block #${fresh.height}  (reward ${fresh.reward / 1e8} ${TICKER}, ${fresh.txCount} tx)`);

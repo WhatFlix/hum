@@ -260,7 +260,7 @@ const at = (path) => node + path;
 async function get(path) {
   const r = await fetch(at(path), { cache: 'no-store' });
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(body.error ?? `the node answered ${r.status}`);
+  if (!r.ok) throw Object.assign(new Error(body.error ?? `the node answered ${r.status}`), { status: r.status });
   return body;
 }
 function setOnline(ok) {
@@ -627,6 +627,7 @@ async function getWork(stopping = false) {
   try {
     const w = await get(`/wallet/api/work?a=${s.address}&rate=${stopping ? 0 : Math.round(mine.rate)}${mine.slow ? `&slow=${encodeURIComponent(mine.slow)}` : ''}&cores=${navigator.hardwareConcurrency || 0}&threads=${mine.workers.length}${tune.results.length ? `&tune=${tune.results.join(',')}${tune.on ? '' : ',done'}` : ''}`);
     setOnline(true);
+    mine.waiting = false;
     awake.check(); // it may have been refused before (battery saver)
     mine.net = w.networkRate;
     mine.reward = w.reward;
@@ -635,8 +636,10 @@ async function getWork(stopping = false) {
       mine.job = w;
       sendJob();
     }
-  } catch {
-    return setOnline(false);
+  } catch (e) {
+    mine.waiting = e.status === 409; // the node answered, but it doesn't have the real chain yet
+    setOnline(mine.waiting);
+    if (!mine.waiting) return;
   }
   updateMineCard();
 }
@@ -739,7 +742,8 @@ function updateMineCard() {
     $('mBar').style.width = `${Math.min(100, (p.owed / p.payoutMin) * 100)}%`;
     set('mPart', `${p.sending ? `${fmt(p.sending)} ${tk()} has been sent and is confirming. ` : ''}Your part of the pool's recent work: ${p.part ? (p.part < 0.001 ? 'under 0.1' : (p.part * 100).toFixed(p.part < 0.1 ? 2 : 1)) : '0'}%. The bar fills with what's confirmed, and you're paid at ${fmt(p.payoutMin)} ${tk()}.`);
   }
-  set('mEta', !sh ? 'Warming up…'
+  set('mEta', mine.waiting ? 'Your node is still downloading the Groat chain. Mining starts by itself after that.'
+    : !sh ? 'Warming up…'
     : tune.on ? `Finding the best number of threads for this phone (now ${mine.workers.length})…`
     : p ? `About ${day} a day at this speed, from the blocks the pool finds.`
     : `A block ${every(info.blockTime / sh)} at this speed, or about ${day} a day.`);
