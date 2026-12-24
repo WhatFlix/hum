@@ -181,7 +181,13 @@ export class Chain {
   /** cumulative expected hashes up to each height; the chain with the most work wins */
   readonly work: bigint[] = [];
   /** per block: the accounts it changed and their values before it, so it can be undone */
-  private readonly undo: Map<string, Account | null>[] = [];
+  private readonly undo: (Map<string, Account | null> | undefined)[] = [];
+  /** Undo records below this height are freed: we never go back further than maxReorgDepth. */
+  private undoFrom = 0;
+  /** True while switching branches, when every undo record may still be needed to put things back. */
+  private switching = false;
+  /** Set if blocks.jsonl was damaged when it was read, so only the blocks before the damage were kept. */
+  damaged = false;
   supply = 0;
 
   private readonly templates = new Map<string, { block: Block; created: number }>();
@@ -195,6 +201,8 @@ export class Chain {
   private readonly fileEnd: number[] = [];
   /** Old blocks' payments recently read back from disk (by block hash). */
   private readonly bodyCache = new Map<string, Tx[]>();
+  /** Single payments recently read back from disk, by "block hash:index": a wallet's history is spread over many blocks. */
+  private readonly txCache = new Map<string, Tx>();
   /** Known-good block hashes by height (see CHECKPOINTS), and how far back we'll undo our own blocks. */
   private readonly checkpoints: Map<number, string>;
   readonly maxReorgDepth: number;
@@ -276,6 +284,7 @@ export class Chain {
       ok = take(carry, pos + 1);
     }
     if (problem) {
+      this.damaged = true;
       // Keep every block before the damage and carry on: the rest is downloaded again from other
       // nodes, or mined again. The damaged file is kept next to it, untouched, just in case.
       const kept = `${this.blocksFile}.damaged-${new Date().toISOString().replace(/[:.]/g, '-')}`;
@@ -441,6 +450,7 @@ export class Chain {
       this.accounts.set(address, account);
     }
     this.undo.push(undo);
+    this.freeUndo();
     this.work.push((this.work.at(-1) ?? 0n) + workForBits(block.header.bits));
     this.heightOf.set(block.hash, block.height);
     this.blocks.push(block);
@@ -462,6 +472,11 @@ export class Chain {
     this.pruneMempool();
   }
 
+  private freeUndo() {
+    if (this.switching) return;
+    while (this.undoFrom < this.undo.length - 1 - this.maxReorgDepth) this.undo[this.undoFrom++] = undefined;
+  }
+
   // ---- old blocks' payments live on disk ---------------------------------------
 
   /** Block h's mining reward, without reading an old block back from disk. */
@@ -479,7 +494,15 @@ export class Chain {
   /** Transaction `index` of block `h`. */
   txAt(h: number, index: number): Tx | undefined {
     if (!this.blocks[h]) return undefined;
-    return index === 0 ? this.coinbaseAt(h) : this.blocks[h].txs[index];
+    if (index === 0) return this.coinbaseAt(h);
+    if (!(SHED in this.blocks[h])) return this.blocks[h].txs[index];
+    const key = `${this.blocks[h].hash}:${index}`;
+    const hit = this.txCache.get(key);
+    if (hit) return hit;
+    const tx = this.blocks[h].txs[index];
+    if (tx) this.txCache.set(key, tx);
+    if (this.txCache.size > 4_000) this.txCache.delete(this.txCache.keys().next().value!);
+    return tx;
   }
 
   /** Lets go of block h's payments (they're on disk); `block.txs` then reads them back when asked. */
@@ -561,6 +584,7 @@ export class Chain {
   /** Removes the tip block and restores the accounts it changed. */
   private disconnectTip(): Block {
     if (this.height === 0) throw new Error('cannot disconnect genesis');
+    if (!this.undo.at(-1)) throw new Error('cannot go back that far');
     this.countFresh(this.height, -1);
     const block = this.blocks.pop()!;
     this.unshed(block);
@@ -592,6 +616,11 @@ export class Chain {
    */
   /** `powChecked`: the caller already verified every block's proof of work (p2p sync does, in parallel). */
   tryReorg(blocks: any[], powChecked = false): { error?: string; invalid?: boolean; later?: boolean; disconnected?: number; restored?: Tx[] } {
+    this.switching = true;
+    try { return this.switchTo(blocks, powChecked); } finally { this.switching = false; this.freeUndo(); }
+  }
+
+  private switchTo(blocks: any[], powChecked: boolean): ReturnType<Chain['tryReorg']> {
     if (!Array.isArray(blocks) || blocks.length === 0) return { error: 'no blocks' };
     const fork = this.heightOf.get(blocks[0]?.header?.prevHash);
     if (fork === undefined) return { error: 'branch does not attach to our chain' };
@@ -609,9 +638,16 @@ export class Chain {
     const pending = [...this.mempool.values()];
     const old: Block[] = [];
     const cut = this.fileEnd[fork];
+    if (this.height > fork) {
+      for (let h = fork + 1; h <= this.height; h++) this.unshed(this.blocks[h]); // read back before they're cut off the file
+      // Another program (antivirus, backup) may have the file open. Then nothing has changed yet: try again shortly.
+      // If the power goes after this, we restart at the fork point and download the rest again.
+      try { this.truncateFile(cut); } catch (e: any) {
+        this.tornEnd = true;
+        return { error: `blocks.jsonl is in use by another program (${e?.message ?? e})`, later: true };
+      }
+    }
     while (this.height > fork) old.unshift(this.disconnectTip());
-    // If the power goes now, we restart at the fork point and download the rest again.
-    if (old.length > 0) this.truncateFile(cut);
     for (const [i, b] of blocks.entries()) {
       let err: string | null;
       try {
@@ -622,7 +658,7 @@ export class Chain {
       }
       if (err) {
         while (this.height > fork) this.disconnectTip();
-        if (old.length > 0 || i > 0) this.truncateFile(cut);
+        if (old.length > 0 || i > 0) try { this.truncateFile(cut); } catch { this.tornEnd = true; /* cut before the next save */ }
         for (const o of old) this.addBlock(o, { persist: true, checkClock: false, checkPow: false });
         // With no room even for our own blocks, we stop at the last one saved: their payments go back to waiting.
         for (const o of old) if (!this.heightOf.has(o.hash)) this.refill(o.txs.slice(1));

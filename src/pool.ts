@@ -107,10 +107,16 @@ export class Pool {
   }
 
   /** Adds `work` (expected hashes) for `address` to the 10-minute window. */
-  credit(address: string, work: number, at = Date.now()) {
+  credit(address: string, work: number, when?: number) {
+    const at = when ?? Date.now();
     if (!(work > 0) || !Number.isFinite(work)) return;
+    if (at < this.newest - WINDOW_MS) {
+      if (when !== undefined) return; // old work: already outside the window
+      // The PC's clock was ahead and has been put right: work noted under the wrong time would shut out all new work.
+      this.work = []; this.head = 0; this.totals.clear(); this.all = 0;
+      this.newest = at;
+    }
     this.newest = Math.max(this.newest, at);
-    if (at < this.newest - WINDOW_MS) return; // already outside the window
     this.work.push({ address, work, at });
     this.totals.set(address, (this.totals.get(address) ?? 0) + work);
     this.all += work;
@@ -296,6 +302,13 @@ export class Pool {
 
   private payOut(now: number): boolean {
     if (this.d.ready && !this.d.ready()) return false; // what's owed is kept, and paid once it can be
+    // Paying without being able to write it down (a full disk) would pay everyone again after a restart.
+    if (Object.values(this.state.owed).some((o) => o >= PAYOUT_MIN)) {
+      try { this.save(); } catch (e: any) {
+        this.d.log?.(`Pool payouts wait until ${this.d.file} can be saved: ${e?.message ?? e}`);
+        return false;
+      }
+    }
     let changed = false;
     let sent = 0;
     const unconfirmed = new Set(this.state.payouts.filter((p) => p.status === 'sent').map((p) => p.to));

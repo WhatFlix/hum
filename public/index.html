@@ -397,6 +397,10 @@
     <div class="txt"><b>Your coins aren't backed up yet</b><span id="bannerSub">Write down your 24-word recovery phrase. It takes 2 minutes and gets every coin back if this PC is lost, broken or wiped.</span></div>
     <button class="btn primary pc-only" type="button" data-backup="phrase">Back up now</button>
   </div>
+  <div class="backup-banner" id="clockBanner" hidden>
+    <div class="ico">⏰</div>
+    <div class="txt"><b id="clockTitle"></b><span>Blocks this PC mines may not count until its clock is right. On Windows: Settings → Time &amp; language → Date &amp; time → turn on "Set time automatically", then Sync now.</span></div>
+  </div>
   <div class="backup-banner" id="lockBanner" hidden>
     <div class="ico">🔒</div>
     <div class="txt"><b>Your wallet is locked</b><span id="lockSub">Mining and incoming payments carry on. Enter your password to send coins, or to pay phones in the pool.</span></div>
@@ -1226,6 +1230,8 @@ function newBlock(b) {
 
 function renderStats() {
   const i = S.info;
+  $('clockBanner').hidden = !i.clockAhead;
+  if (i.clockAhead) $('clockTitle').textContent = `This PC's clock looks ${dur(Math.abs(i.clockAhead))} ${i.clockAhead > 0 ? 'fast' : 'slow'}, compared with the other PCs it's connected to`;
   const minerRate = i.miners.reduce((s, m) => s + m.hashrate, 0);
   const paused = i.miningPower === 0;
   reactor.rate = paused ? 0 : minerRate;

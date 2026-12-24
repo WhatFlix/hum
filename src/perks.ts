@@ -10,6 +10,7 @@
 // Everything is public, like every payment on the chain.
 import type { Block } from './block.ts';
 import type { Chain } from './chain.ts';
+import { Follower } from './follow.ts';
 import { COIN } from './config.ts';
 import { addressFromPublicKey } from './crypto.ts';
 import { COINBASE, txId, type Tx } from './tx.ts';
@@ -63,33 +64,27 @@ function parseUnits(s: string): number {
   return Number(w) * COIN + Number(f.padEnd(8, '0'));
 }
 
-/** Every perk on the chain, kept in step with the tip (rebuilt after a reorg). */
+/** Every perk on the chain, kept in step with the tip (see follow.ts). */
 export class PerkIndex {
   private perks = new Map<string, Perk>(); // by id
   private stamps = new Map<string, number>(); // `${id} ${customer}` -> stamps held now
   private paidShops = new Map<string, Set<string>>(); // customer -> shops they have paid since a perk began
   private uses: PerkUse[] = [];
-  private hashes: string[] = [];
   private readonly chain: Chain;
+  private readonly follower: Follower<{ perks: Map<string, Perk>; stamps: Map<string, number>; paidShops: Map<string, Set<string>>; uses: PerkUse[] }>;
 
   constructor(chain: Chain) {
     this.chain = chain;
+    this.follower = new Follower(chain, {
+      fresh: () => ({ perks: new Map(), stamps: new Map(), paidShops: new Map(), uses: [] }),
+      get: () => ({ perks: this.perks, stamps: this.stamps, paidShops: this.paidShops, uses: this.uses }),
+      set: (s) => { this.perks = s.perks; this.stamps = s.stamps; this.paidShops = s.paidShops; this.uses = s.uses; },
+      apply: (b) => this.apply(b),
+    });
   }
 
   private sync() {
-    const blocks = this.chain.blocks;
-    const h = this.hashes.length - 1;
-    if (h >= 0 && blocks[h]?.hash !== this.hashes[h]) {
-      this.perks.clear();
-      this.stamps.clear();
-      this.paidShops.clear();
-      this.uses = [];
-      this.hashes = [];
-    }
-    for (let i = this.hashes.length; i < blocks.length; i++) {
-      this.apply(blocks[i]);
-      this.hashes.push(blocks[i].hash);
-    }
+    this.follower.sync();
   }
 
   private active(shop: string): Perk[] {

@@ -158,15 +158,19 @@ async function main() {
 
   // The graphics card needs its program compiled first (from a few seconds to about a minute); the
   // processor mines meanwhile.
+  let gpuError: string | undefined;
   const startGpu = (retry = false) => {
-    console.log(retry ? 'Trying the graphics card again...' : 'Preparing the graphics card...');
+    if (!gpuError) console.log(retry ? 'Trying the graphics card again...' : 'Preparing the graphics card...');
     GpuMiner.open().then(({ gpu: g, error }) => {
       if (!g) {
-        console.log(`Graphics card not used: ${error}`);
-        if (retry) setTimeout(() => startGpu(true), 5 * 60_000);
+        if (error !== gpuError) console.log(`Graphics card not used: ${error}`);
+        gpuError = error;
+        // It may just not be ready yet (at login), or be busy with a game. Without its package it never will be.
+        if (!/not installed/.test(error ?? '')) setTimeout(() => startGpu(true), 5 * 60_000);
         return;
       }
       gpu = g;
+      gpuError = undefined;
       console.log(`Graphics card ready: ${g.name} (${g.lanes} guesses at a time)`);
       plan();
       dispatch();

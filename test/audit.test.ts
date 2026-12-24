@@ -1,15 +1,20 @@
 // Problems found by the December 2026 audit: each of these failed before it was fixed.
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer as httpServer } from 'node:http';
 import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { BURN_ADDRESS } from '../src/crypto.ts';
 import { P2P } from '../src/p2p.ts';
+import { claimMemo, NAME_PRICE, NameIndex } from '../src/social.ts';
 import { Wallet } from '../src/wallet.ts';
-import { add, cleanupAll, makeBlock, pay, tempChain, tempDir, who } from './helpers.ts';
+import { Chain } from '../src/chain.ts';
+import { Pool } from '../src/pool.ts';
+import { recentSales } from '../src/sales.ts';
+import { add, cleanupAll, grow, makeBlock, pay, tempChain, tempDir, who } from './helpers.ts';
 
 const nodes: ChildProcess[] = [];
 const servers: { close(): void }[] = [];
@@ -170,4 +175,191 @@ test('a phone password with nothing to compare lets nobody in', async () => {
   writeFileSync(join(dir, 'phone-password.txt'), 'abcd-efgh-jkmn');
   const { call, phone } = await startNode(dir);
   assert.equal((await call('/login', { password: 'abcd-efgh-jkmn' }, phone)).status, 200);
+});
+
+test('a till on a PC whose clock runs fast still sees the payment', async () => {
+  const dir = tempDir();
+  const shop = new Wallet(join(dir, 'wallet.json')).main.address;
+  const customer = who();
+  const c = tempChain(dir);
+  // The newest block is an hour old by this PC's clock, as if that clock were an hour fast.
+  add(c, makeBlock(c, customer.addr, [], { time: now() - 3600 }));
+  const { call, p2p } = await startNode(dir);
+  const r = (await call('/api/shop/request', { amount: '0.01' })).body;
+  const tx = pay(customer, shop, 1_000_000, 0, { memo: r.memo });
+  await call('/p2p/tx', { tx }, p2p);
+  assert.equal((await call('/api/mining/template?address=' + shop)).body.txCount, 2);
+  const watch = `/api/shop/watch?ref=${r.ref}&amount=${r.amount}&since=${r.since}`;
+  assert.equal((await call(watch)).body.status, 'arriving');
+});
+
+test('a shop that mines still sees all of today\'s sales', () => {
+  const [shop, customer] = [who().addr, who()];
+  const c = new Chain(tempDir(), { checkpoints: [] });
+  add(c, makeBlock(c, customer.addr));
+  add(c, makeBlock(c, customer.addr, [pay(customer, shop, 1_000_000, 0)]));
+  grow(c, shop, 5_100, 1);
+  const r = recentSales(c, shop, 0);
+  assert.deepEqual([r.count, r.total, r.newest.length], [1, 1_000_000, 1]);
+});
+
+describe('the chain file', () => {
+  /** A 53-block chain in `dir` and a heavier branch that splits from it after block 50. */
+  function forked(dir: string) {
+    const c = tempChain(dir), other = tempChain();
+    for (const b of grow(c, who().addr, 50)) assert.equal(add(other, b), null);
+    grow(c, who().addr, 3);
+    return { c, branch: grow(other, who().addr, 6), other };
+  }
+
+  test('one that is briefly locked during a switch loses nothing', () => {
+    const dir = tempDir();
+    const { c, branch } = forked(dir);
+    const real = (c as any).truncateFile.bind(c);
+    let locked = 1;
+    (c as any).truncateFile = (n: number) => { if (locked-- > 0) throw Object.assign(new Error('EBUSY'), { code: 'EBUSY' }); real(n); };
+    const [tip, supply] = [c.tip.hash, c.supply];
+    assert.equal(c.tryReorg(branch, true).later, true);
+    assert.deepEqual([c.height, c.tip.hash, c.supply], [53, tip, supply], 'nothing changed');
+    assert.equal(c.tryReorg(branch, true).error, undefined);
+    grow(c, who().addr, 10);
+    const again = tempChain(dir);
+    assert.equal(again.tip.hash, c.tip.hash);
+    assert.ok(!readdirSync(dir).some((f) => /damaged/.test(f)));
+  });
+
+  test('old undo records are let go of, and a switch as deep as allowed still works exactly', () => {
+    const c = new Chain(tempDir(), { checkpoints: [], maxReorgDepth: 20 });
+    const other = new Chain(tempDir(), { checkpoints: [], maxReorgDepth: 20 });
+    for (const b of grow(c, who().addr, 100)) assert.equal(add(other, b), null);
+    grow(c, who().addr, 20);
+    const kept = (c as any).undo.filter(Boolean).length;
+    assert.ok(kept <= 21, `${kept} kept`);
+    const branch = grow(other, who().addr, 60); // longer than the limit: every record is needed until it has all been checked
+    const before = [c.tip.hash, c.supply, JSON.stringify([...c.accounts].sort())];
+    const bad = structuredClone(branch);
+    bad[59].txs[0].amount += 1;
+    assert.equal(c.tryReorg(bad, true).invalid, true);
+    assert.deepEqual([c.tip.hash, c.supply, JSON.stringify([...c.accounts].sort())], before, 'put back exactly');
+    assert.equal(c.tryReorg(branch, true).disconnected, 20);
+    assert.equal(JSON.stringify([...c.accounts].sort()), JSON.stringify([...other.accounts].sort()));
+  });
+});
+
+describe('the pool', () => {
+  const pool = (c: Chain, file: string, paid: string[]) => new Pool({
+    chain: c, file, address: () => who().addr, pay: (to: string) => { paid.push(to); return 'ab'.repeat(32); },
+  } as any);
+
+  test('pays nobody while it cannot write down who was paid', () => {
+    const dir = tempDir(), file = join(dir, 'pool.json');
+    const paid: string[] = [];
+    const p = pool(tempChain(), file, paid);
+    (p as any).state.owed[who().addr] = 100_000_000;
+    mkdirSync(`${file}.tmp`); // nothing can be saved
+    (p as any).payOut(Date.now());
+    assert.equal(paid.length, 0);
+    rmSync(`${file}.tmp`, { recursive: true });
+    (p as any).payOut(Date.now());
+    assert.equal(paid.length, 1);
+    assert.ok(existsSync(file));
+  });
+
+  test('counts new work after the clock was put back', () => {
+    const p = pool(tempChain(), join(tempDir(), 'pool.json'), []);
+    const [a, b] = [who().addr, who().addr];
+    p.credit(a, 100, Date.now() + 7_200_000);
+    p.credit(b, 100);
+    assert.equal(p.shares().get(b), 1);
+  });
+});
+
+test('a clock that is minutes wrong is noticed; a second or two is not', () => {
+  const p2p = new P2P(tempChain(), { port: 0, host: '127.0.0.1', dataDir: tempDir(), seeds: [] });
+  const seen = (...clocks: number[]) => {
+    p2p.peers.clear();
+    clocks.forEach((clock, i) => p2p.peers.set(`p${i}`, { address: `p${i}`, lastSeen: Date.now(), clock } as any));
+    return p2p.clockAhead();
+  };
+  assert.equal(seen(), 0);
+  assert.equal(seen(-2, 3), 0);
+  assert.equal(seen(-300), 300, 'ours is fast');
+  assert.equal(seen(300, 299, 0), -299, 'ours is slow');
+  assert.equal(seen(0, 1, 9000), 0, 'one odd peer proves nothing');
+});
+
+describe('nodes are not set against each other', () => {
+  /** A node answering over HTTP, with its peers list and what it blames people for. */
+  async function node(c: Chain) {
+    const p2p = new P2P(c, { port: 0, host: '127.0.0.1', dataDir: tempDir(), seeds: [] });
+    const blamed: number[] = [];
+    (p2p.bans as any).punish = (_ip: string, n: number) => { if (n) blamed.push(n); return false; };
+    let open = 0, most = 0;
+    const srv = httpServer((req, res) => { most = Math.max(most, ++open); res.once('close', () => open--); void (p2p as any).handle(req, res); });
+    servers.push(srv);
+    await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+    return { p2p, blamed, address: `127.0.0.1:${(srv.address() as AddressInfo).port}`, most: () => most };
+  }
+  /** Two nodes on the same chain; the first relays to the second. */
+  async function pair() {
+    const rich = who();
+    const [ca, cb] = [tempChain(), tempChain()];
+    add(cb, (add(ca, makeBlock(ca, rich.addr)), ca.tip));
+    const [a, b] = [await node(ca), await node(cb)];
+    Object.defineProperty(a.p2p, 'enabled', { value: true });
+    a.p2p.addPeer(b.address, { source: 'manual' });
+    return { a, b, ca, cb, rich, peer: a.p2p.peers.get(b.address)! };
+  }
+
+  test('a burst of payments is passed on a few at a time, and all arrive', async () => {
+    const { a, b, ca, cb, rich, peer } = await pair();
+    const txs = Array.from({ length: 20 }, (_, i) => pay(rich, who().addr, 1000, i));
+    for (const tx of txs) { assert.ok('txid' in ca.submitTx(tx)); a.p2p.broadcastTx(tx); }
+    for (let i = 0; i < 100 && cb.mempool.size < 20; i++) await new Promise((r) => setTimeout(r, 50));
+    assert.equal(cb.mempool.size, 20);
+    assert.ok(b.most() <= 1, `${b.most()} at once`);
+    assert.equal(peer.failures, 0);
+  });
+
+  test('payments that clash cost neither side anything', async () => {
+    const { a, b, ca, cb, rich, peer } = await pair();
+    for (let i = 0; i < 8; i++) {
+      ca.submitTx(pay(rich, who().addr, 1000, i));
+      cb.submitTx(pay(rich, who().addr, 2000, i));
+    }
+    for (const tx of ca.mempool.values()) a.p2p.broadcastTx(tx);
+    await new Promise((r) => setTimeout(r, 800));
+    assert.deepEqual([b.blamed, peer.failures], [[], 0]);
+  });
+
+  test('a web page cannot get its visitor banned, or send blocks', async () => {
+    const { b } = await pair();
+    const send = (path: string, headers = {}) => fetch(`http://${b.address}${path}`, { method: 'POST', headers, body: '{}' }).then((r) => r.status);
+    assert.equal(await send('/p2p/tx', { origin: 'https://example.com' }), 400);
+    assert.equal(await send('/p2p/block', { origin: 'https://example.com' }), 403);
+    assert.deepEqual(b.blamed, []);
+    assert.equal(await send('/p2p/tx'), 400);
+    assert.deepEqual(b.blamed, [50], 'a node that sends junk still pays for it');
+  });
+});
+
+test('after a fork, names go back only as far as they must, and end up the same as from scratch', () => {
+  const [ann, bob] = [who(), who()];
+  const [c, other] = [new Chain(tempDir(), { checkpoints: [] }), new Chain(tempDir(), { checkpoints: [] })];
+  const both = (b: any) => { assert.equal(add(c, b), null); assert.equal(add(other, b), null); };
+  for (const p of [ann, ann, ann, ann, ann, bob, bob, bob]) both(makeBlock(c, p.addr));
+  both(makeBlock(c, ann.addr, [pay(ann, BURN_ADDRESS, NAME_PRICE, 0, { memo: claimMemo('ann', '🙂') })]));
+  for (const b of grow(c, who().addr, 1200)) assert.equal(add(other, b), null);
+  add(c, makeBlock(c, bob.addr, [pay(bob, BURN_ADDRESS, NAME_PRICE, 0, { memo: claimMemo('bob', '🙂') })]));
+  const names = new NameIndex(c);
+  assert.deepEqual(names.all().map((n) => n.name), ['ann', 'bob']);
+  let read = 0;
+  const apply = (names as any).apply.bind(names);
+  (names as any).apply = (b: any) => { read = Math.max(read, c.height - b.height); apply(b); };
+  assert.equal(add(other, makeBlock(other, ann.addr, [pay(ann, BURN_ADDRESS, NAME_PRICE, 1, { memo: claimMemo('anna', '🙂') })])), null);
+  const branch = [other.tip, ...grow(other, who().addr, 2)];
+  assert.equal(c.tryReorg(branch, true).disconnected, 1);
+  assert.deepEqual(names.all().map((n) => n.name), ['anna']);
+  assert.ok(read < 500, `went back ${read} blocks`);
+  assert.deepEqual(names.all(), new NameIndex(c).all());
 });

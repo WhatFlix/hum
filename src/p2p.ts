@@ -47,6 +47,8 @@ export interface PeerState {
   manual: boolean;
   /** the height its next rules start at, as it reported (null: it runs a version from before the upgrade) */
   upgradeHeight?: number | null;
+  /** seconds its clock is ahead of ours (negative: behind), from its last answer */
+  clock?: number;
 }
 
 interface Options {
@@ -77,6 +79,11 @@ const BLOCKS_PACE = 700;
 /** A peer that says "slow down" is asked again after a second or so, up to this many times in a row. */
 const BUSY_RETRIES = 10;
 const PER_IP_CONNECTIONS = 8;
+const PER_NET_CONNECTIONS = 24;
+/** Requests one sender may have open at once. Visitors through the tunnel all share its connections, so they're counted here. */
+const PER_IP_REQUESTS = 16;
+/** Blocks taken from a competing branch whose headers can't be checked first (a peer from before 1.0). */
+const MAX_BLIND_BLOCKS = 500;
 /** A block that doesn't build on our tip must be at most this many times easier than our tip to make us look at its branch. */
 const STRAY_BLOCK_EASE = 64n;
 /** Request body caps by route: everything but a block is small. */
@@ -102,7 +109,12 @@ export function normalizePeer(address: unknown): string | null {
   return host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
 }
 
+/** Payments waiting to be passed on to a peer. */
+interface Line { busy: boolean; waiting: unknown[] }
+
 export class P2P {
+  private readonly lines = new Map<string, Line>();
+  private readonly active = new Map<string, number>(); // requests being answered, per sender
   readonly nodeId = randomBytes(8).toString('hex');
   readonly peers = new Map<string, PeerState>();
   readonly bans = new BanList();
@@ -205,17 +217,22 @@ export class P2P {
     this.server = createServer({ connectionsCheckingInterval: 2_000, headersTimeout: 10_000, requestTimeout: 60_000, keepAliveTimeout: 5_000 }, (req, res) => this.handle(req, res).catch((e) => reply(res, 500, { error: String(e?.message ?? e) })));
     // Slow or idle connections are dropped instead of piling up.
     this.server.maxConnections = 128;
+    this.server.setTimeout(30_000); // nothing moving either way, such as a reply nobody reads
     // One sender can't take most of the connection slots, and in "home only" mode strangers are dropped
     // before they can even send headers.
     const open = new Map<string, number>();
+    const near = new Map<string, number>(); // the same per network (/24, or /48 for IPv6), which one person can own
     this.server.on('connection', (socket) => {
       const ip = cleanIp(socket.remoteAddress ?? '');
       if (!this.allowInternet && isPublicIp(ip)) { socket.destroy(); return; }
       const key = senderKey(ip);
-      const n = (open.get(key) ?? 0) + 1;
-      if (n > PER_IP_CONNECTIONS && !isLoopback(ip)) { socket.destroy(); return; }
+      const net = subnetKey(ip);
+      const n = (open.get(key) ?? 0) + 1, k = (near.get(net) ?? 0) + 1;
+      if (!isLoopback(ip) && (n > PER_IP_CONNECTIONS || (isPublicIp(ip) && k > PER_NET_CONNECTIONS))) { socket.destroy(); return; }
       open.set(key, n);
-      socket.once('close', () => { const m = (open.get(key) ?? 1) - 1; if (m > 0) open.set(key, m); else open.delete(key); });
+      near.set(net, k);
+      const less = (map: Map<string, number>, id: string) => { const m = (map.get(id) ?? 1) - 1; if (m > 0) map.set(id, m); else map.delete(id); };
+      socket.once('close', () => { less(open, key); less(near, net); });
     });
     let host = this.opts.host;
     const listen = () => this.server!.listen(this.opts.port, host);
@@ -308,6 +325,9 @@ export class P2P {
       redirect: 'error',
       signal: AbortSignal.timeout(path.startsWith('/p2p/blocks') ? 30_000 : path.startsWith('/p2p/headers') ? 15_000 : 5_000),
     });
+    const said = Date.parse(res.headers.get('date') ?? '');
+    const known = this.peers.get(address);
+    if (known && said) known.clock = (said - Date.now()) / 1000;
     // Never trust a peer to send a sensible amount of data.
     const json: any = await readCapped(res, path.startsWith('/p2p/blocks') ? REPLY_LIMIT.blocks : REPLY_LIMIT.other);
     if (res.status === 409 && json?.error === 'self') {
@@ -329,6 +349,13 @@ export class P2P {
         await new Promise((r) => setTimeout(r, 1_500));
       }
     }
+  }
+
+  /** Seconds our clock is ahead of the PCs we're connected to (their middle answer; negative = behind), or 0 if it's near enough. */
+  clockAhead(): number {
+    const off = [...this.peers.values()].filter((p) => p.clock !== undefined && Date.now() - p.lastSeen < 60_000).map((p) => -p.clock!).sort((a, b) => a - b);
+    const mid = off.length ? off[Math.floor((off.length - 1) / 2)] : 0;
+    return Math.abs(mid) > 60 ? Math.round(mid) : 0;
   }
 
   private usable(p: PeerState) {
@@ -369,8 +396,43 @@ export class P2P {
     if (!this.enabled) return;
     for (const p of this.peers.values()) {
       if (p.address === except || !this.usable(p)) continue;
-      this.request(p.address, path, body).then(() => (p.lastSeen = Date.now())).catch(() => this.markFailure(p));
+      if (path === '/p2p/block') void this.send(p, path, body); // at once: a late block is a wasted one
+      else {
+        const line = this.lines.get(p.address) ?? { busy: false, waiting: [] };
+        this.lines.set(p.address, line);
+        if (line.waiting.length < 500) line.waiting.push(body); // far behind already: it hears of the rest in blocks
+        void this.pump(p, line);
+      }
     }
+  }
+
+  private async send(p: PeerState, path: string, body: unknown): Promise<'taken' | 'busy' | 'refused' | 'lost'> {
+    try {
+      await this.request(p.address, path, body);
+      p.lastSeen = Date.now();
+      return 'taken';
+    } catch (e: any) {
+      if (e?.status) { p.lastSeen = Date.now(); return e.status === 429 ? 'busy' : 'refused'; } // it's there, and may know better
+      if (this.usable(p)) this.markFailure(p); // several lost at once count as one failure
+      return 'lost';
+    }
+  }
+
+  /**
+   * Passes payments on one at a time: a wallet's payments only fit in the order they were made, and a peer drops the
+   * connections of anyone who opens many at once.
+   */
+  private async pump(p: PeerState, line: Line) {
+    if (line.busy) return;
+    line.busy = true;
+    for (let tries = 0; line.waiting.length;) {
+      const r = await this.send(p, '/p2p/tx', line.waiting[0]);
+      if (r === 'lost') break;
+      if (r === 'busy' && ++tries < 10) { await new Promise((f) => setTimeout(f, 1_500)); continue; }
+      tries = 0;
+      line.waiting.shift();
+    }
+    this.lines.delete(p.address);
   }
 
   private remember(id: string) {
@@ -523,6 +585,8 @@ export class P2P {
       // A branch that would undo our blocks is weighed from its headers first: cheap to fetch, and every header's
       // difficulty is checked exactly against the rules, so a lighter branch is turned away before we download
       // its blocks or spend a moment checking their proof of work.
+      let blind = false;
+      const ours = this.chain.blocks[fork + 1]?.hash;
       if (fork < this.chain.height) {
         const weighed = await this.weighBranch(p, fork, st.height);
         if (typeof weighed === 'object' && 'work' in weighed) {
@@ -539,7 +603,7 @@ export class P2P {
           this.punishPeer(p, 100, weighed.invalid);
           return;
         }
-        // 'heavier', or 'unknown' (an older node without headers): download the blocks.
+        blind = weighed === 'unknown'; // an older node without headers
       }
       const blocks: any[] = [];
       let prevHash = this.chain.blocks[fork].hash;
@@ -596,6 +660,11 @@ export class P2P {
           this.punishPeer(p, 100, `sent an invalid block while syncing (${checked.problem})`);
           return;
         }
+        if (!blocks.length && ours && checked.blocks[0]?.hash === ours) {
+          this.punishPeer(p, 20, 'sent our own blocks as its branch'); // it said we split before them
+          this.markFailure(p);
+          return;
+        }
         for (const b of checked.blocks) {
           blocks.push(b);
           branchWork += workForBits(b.header.bits);
@@ -603,6 +672,11 @@ export class P2P {
         bytes += checked.bytes;
         prevHash = Chain.hashOf(blocks.at(-1))!;
         from += checked.blocks.length;
+        if (blind && !heavier() && blocks.length >= MAX_BLIND_BLOCKS) {
+          this.punishPeer(p, 20, 'has a long competing branch but no headers to check it by');
+          this.markFailure(p);
+          return;
+        }
       }
       if (later && !heavier()) {
         this.markFailure(p); // its newest blocks are dated ahead of our clock: try again shortly, no blame
@@ -617,9 +691,12 @@ export class P2P {
       if (!heavier()) {
         if (fair(branchWork)) return;
         if (from > st.height) this.punishPeer(p, 20, 'claimed more work than it delivered');
-        else {
+        else if (blocks.length >= MAX_BRANCH_BLOCKS || bytes >= MAX_SYNC_BYTES) {
+          this.log(`${p.address} has a competing branch too big to compare in one go (${blocks.length} blocks); not switching`);
+          this.markFailure(p); // our own limits stopped it: no blame
+        } else {
           this.log(`${p.address} has a competing branch too long to compare in one go (${blocks.length} blocks); not switching`);
-          if (blocks.length < MAX_BRANCH_BLOCKS && bytes < MAX_SYNC_BYTES) this.punishPeer(p, 20, 'sent a long branch that never outweighed ours'); // otherwise our own limits stopped it
+          this.punishPeer(p, 20, 'sent a long branch that never outweighed ours');
           this.markFailure(p);
         }
         return;
@@ -680,7 +757,16 @@ export class P2P {
       }
       res.setHeader('access-control-allow-origin', '*');
     }
-    if (this.opts.pages?.handle(req, res, url, { punish: (points, reason) => { this.bans.punish(ip, points, reason); } })) return;
+    const busy = (this.active.get(ip) ?? 0) + 1;
+    if (busy > PER_IP_REQUESTS) return reply(res, 429, { error: 'slow down' }, true);
+    this.active.set(ip, busy);
+    res.once('close', () => { const n = (this.active.get(ip) ?? 1) - 1; if (n > 0) this.active.set(ip, n); else this.active.delete(ip); });
+    // A web page can make its visitor's browser send things here. Whoever shares that visitor's address (perhaps a node)
+    // mustn't be banned for it, so browsers get no points; they pay in speed instead, and can't hand over blocks.
+    const browser = req.headers.origin !== undefined || req.headers['sec-fetch-site'] !== undefined;
+    const blame = (points: number, reason: string) => { if (browser) this.limiter.charge(ip, points); else this.bans.punish(ip, points, reason); };
+    if (browser && (url.pathname === '/p2p/block' || url.pathname === '/p2p/locate')) return reply(res, 403, { error: 'for nodes only' }, true);
+    if (this.opts.pages?.handle(req, res, url, { punish: blame })) return;
     if (req.headers['x-groat-node'] === this.nodeId) return reply(res, 409, { error: 'self' });
     // Old nodes don't send x-groat-chain; anything else must match.
     const chainHeader = req.headers['x-groat-chain'];
@@ -692,7 +778,7 @@ export class P2P {
       if (!limit) return reply(res, 404, { error: 'not found' }, true);
       body = await readJson(req, limit).catch(() => null);
       if (body === null) {
-        this.bans.punish(ip, 20, 'oversized or malformed request');
+        blame(20, 'oversized or malformed request');
         return reply(res, 400, { error: 'bad request' }, true);
       }
     }
@@ -805,7 +891,7 @@ export class P2P {
         let id = '';
         try { id = body?.tx ? txId(body.tx) : ''; } catch { /* malformed */ }
         if (!id) {
-          this.bans.punish(ip, 50, 'malformed transaction');
+          blame(50, 'malformed transaction');
           return reply(res, 400, { error: 'malformed transaction' });
         }
         // One we took and later dropped (its coins were spent elsewhere) may be good again, so it's looked at afresh.
@@ -816,8 +902,9 @@ export class P2P {
         // signature sent first must not make us ignore the real payment.
         if (!('error' in r)) this.remember(id);
         if ('error' in r) {
-          // Bad signatures are deliberate; "already spent" or "mempool full" happen to honest nodes too.
-          if (!dropped) this.bans.punish(ip, /signature|malformed|invalid|public key/i.test(r.error) ? 50 : 2, `bad transaction: ${r.error}`);
+          // Bad signatures are deliberate; "already spent" or "mempool full" happen to honest nodes too, and anyone could
+          // set two nodes against each other by sending them payments that clash.
+          if (!dropped) blame(/signature|malformed|invalid|public key/i.test(r.error) ? 50 : 0, `bad transaction: ${r.error}`);
           return reply(res, 400, r);
         }
         this.broadcastTx(chain.mempool.get(r.txid)!, sender);
