@@ -253,7 +253,21 @@ function wholeSeconds(v: unknown): number {
   if (!Number.isSafeInteger(n) || n < 1) throw new HttpError(400, 'choose how long to wait');
   return n;
 }
-const sendStep = (from: ReturnType<typeof ownKey>, step: Step, amount = 0, memo = '', keep?: (txid: string) => void) => sendFrom(from, from.address, amount, STEP_COST, memo, true, keep, step);
+function sendStep(from: ReturnType<typeof ownKey>, step: Step, amount = 0, memo = '', keep?: (txid: string) => void) {
+  try { return sendFrom(from, from.address, amount, STEP_COST, memo, true, keep, step); } catch (e: any) {
+    if (e?.message !== OVER_LIMIT) throw e;
+    const a = chain.accounts.get(from.address), { limit, wait } = rulesOf(a);
+    const minutes = Math.ceil((a?.safe ? waitLeft(a.safe.from, chain.nextMoment(), wait) : 0) / 60);
+    throw new HttpError(400, `this account may only send ${formatCoins(limit)} ${TICKER} at once, and has ${formatCoins(canGo(from.address))} left for now.${minutes ? ` The rest comes back in about ${minutes} minute${minutes === 1 ? '' : 's'}.` : ''} To put more in, raise its limit first`);
+  }
+}
+/** What can go right now, its fee taken off and what already waits for a block too. */
+function canGo(address: string): number {
+  const a = chain.accounts.get(address), key = wallet.get(address);
+  let out = 0;
+  for (const t of chain.mempool.values()) if (t.from === key?.publicKey) out += t.amount + t.fee;
+  return Math.max(0, Math.min(roomLeft(a, chain.nextMoment()), (a?.balance ?? 0) - maturingOf(address)) - out - STEP_COST);
+}
 
 /** What this computer asked for itself. Anything else waiting to leave one of its accounts was asked for by somebody else. */
 const askedFile = join(args.data!, 'asked.json');
@@ -278,7 +292,7 @@ if (STEPS) setInterval(finishAsked, 5_000).unref();
 const askedView = (a: Asked, own: boolean) => ({ id: a.id, to: a.to ?? null, amount: a.amount ?? null, rules: a.rules ?? null, left: waitLeft(a.at, chain.nextMoment(), a.wait), strange: own && !askedHere.has(a.id) });
 function safeView(address: string) {
   const a = chain.accounts.get(address), now = chain.nextMoment(), rules = rulesOf(a);
-  return { rules, isDefault: !a?.safe?.rules, unused: !a?.nonce && !chain.pendingNonce(address), room: roomLeft(a, now), leaving: leaving(a), asked: (a?.safe?.asked ?? []).map((x) => askedView(x, true)),
+  return { rules, isDefault: !a?.safe?.rules, unused: !a?.nonce && !chain.pendingNonce(address), canGo: canGo(address), leaving: leaving(a), asked: (a?.safe?.asked ?? []).map((x) => askedView(x, true)),
     heirIn: rules.heir ? waitLeft(a!.safe!.seen!, now, rules.heirAfter) : null };
 }
 /** Other people's accounts that one of ours is a guard or the heir of. */
@@ -361,7 +375,10 @@ const retryEarly = () => {
     try {
       const r = chain.submitTx(tx);
       if ('txid' in r) p2p.broadcastTx(chain.mempool.get(r.txid)!);
-      if ('txid' in r || !/nonce|funds/i.test(r.error)) return false;
+      if ('txid' in r) return false;
+      // What it stops or finishes isn't back yet either, or its wait isn't over again (test chain).
+      if (STEPS && /not waiting|wait is not over/.test(r.error)) return process.uptime() < 3600;
+      if (!/nonce|funds/i.test(r.error)) return false;
       const { from, nonce } = tx as Tx;
       return nonce >= chain.pendingNonce(addressFromPublicKey(from)) && process.uptime() < 3600; // a used nonce never fits again
     } catch { return false; } // damaged
@@ -371,6 +388,7 @@ const retryEarly = () => {
   const { value } = readJsonSafe<unknown>(waitingFile, []);
   if (Array.isArray(value)) early = value;
   retryEarly();
+  if (STEPS) retryEarly(); // a stop may have been saved ahead of what it stops
 }
 let savedWaiting: string | null = null, retriedAt = chain.tip.hash;
 const saveWaiting = () => {
@@ -436,6 +454,13 @@ setInterval(() => {
 
 // ---- view helpers --------------------------------------------------------------
 
+/** What a step did: to whose account, whose balance changed by how much, and for `stop` and `finish`, what had been asked for. */
+function stepView(tx: Tx, id: string) {
+  const step = parseStep(tx.step!) as any;
+  const at = step.id ? chain.txIndex.get(step.id) : undefined;
+  const asked = step.do === 'ask' ? step : at ? parseStep(chain.txAt(at.height, at.index)!.step!) as any : null;
+  return { step: step.do, of: step.of ?? null, sum: asked?.amount ?? null, whom: asked?.to ?? null, moves: chain.moves.get(id) ?? null };
+}
 function txView(tx: Tx, location?: { height: number; index: number }) {
   return {
     txid: txId(tx),
@@ -445,7 +470,7 @@ function txView(tx: Tx, location?: { height: number; index: number }) {
     fee: tx.fee,
     nonce: tx.nonce,
     memo: tx.memo,
-    ...(tx.step === undefined ? {} : { step: (parseStep(tx.step) as Step).do }),
+    ...(tx.step === undefined ? {} : stepView(tx, txId(tx))),
     signature: tx.from === COINBASE ? null : { scheme: SIGNATURE_SCHEME, bytes: SIGNATURE_BYTES },
     height: location?.height ?? null,
     confirmations: location ? chain.height - location.height + 1 : 0,
@@ -848,7 +873,7 @@ const routes: Record<string, Handler> = {
     'GET /api/steps': () => ({
       me: wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), safe: safeView(k.address) })),
       height: chain.height, locked: wallet.locked,
-      waiting: [...chain.mempool.values()].filter((t) => t.step !== undefined && wallet.keys.some((k) => k.publicKey === t.from)).map((t) => { const s: any = parseStep(t.step); return { do: s.do, on: s.pot ?? s.of ?? addressFromPublicKey(t.from) }; }), lookingAfter: lookingAfter(), pots: potsToShow().map(([id, p]) => potView(id, p)),
+      waiting: [...chain.mempool.values()].filter((t) => t.step !== undefined && wallet.keys.some((k) => k.publicKey === t.from)).map((t) => { const s: any = parseStep(t.step); return { do: s.do, id: s.id, on: s.pot ?? s.of ?? addressFromPublicKey(t.from) }; }), lookingAfter: lookingAfter(), pots: potsToShow().map(([id, p]) => potView(id, p)),
     }),
     'POST /api/safe/rules': (body: any) => {
       const from = ownKey(body?.from);
@@ -876,6 +901,8 @@ const routes: Record<string, Handler> = {
       // Everything that waits there, or only the one named.
       const asked = (chain.accounts.get(of)?.safe?.asked ?? []).filter((a) => !body?.id || a.id === body.id);
       if (!asked.length) throw new HttpError(400, 'nothing is waiting there any more');
+      const on = new Set([...chain.mempool.values()].filter((t) => t.step !== undefined).map((t) => parseStep(t.step) as any).filter((s) => s.do === 'stop').map((s) => s.id));
+      if (asked.every((a) => on.has(a.id))) return { already: true };
       let txid, problem;
       for (const a of asked) try { txid = sendStep(from, { do: 'stop', of, id: a.id }); } catch (e) { problem = e; }
       if (!txid) throw problem;
