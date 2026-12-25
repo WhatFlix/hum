@@ -24,7 +24,23 @@ export const PROGRAM_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 /** Versions before 0.6 kept their data here, inside the program folder. */
 export const LEGACY_DATA_DIR = join(PROGRAM_DIR, 'data');
 
-export const DEFAULT_DATA_DIR = process.env.GROAT_DATA?.trim() || join(homedir(), TEST_CHAIN ? 'Groat Test Data' : 'Groat Data');
+export const DEFAULT_DATA_DIR = TEST_CHAIN ? process.env.GROAT_TEST_DATA?.trim() || join(homedir(), 'Groat Test Data') : process.env.GROAT_DATA?.trim() || join(homedir(), 'Groat Data');
+
+const TEST_MARK = 'THIS IS THE TEST CHAIN.txt';
+/**
+ * Stops before anything is read or written in a folder of the other chain. The test chain would take a real chain file
+ * for a damaged one and empty it. A folder with a wallet or a chain but no mark is a real one.
+ */
+export function refuseOtherChain(dir: string, test = TEST_CHAIN): void {
+  const marked = existsSync(join(dir, TEST_MARK));
+  const used = ['wallet.json', 'wallet.json.bak', 'blocks.jsonl', 'backups', 'daemon.json'].some((f) => existsSync(join(dir, f)));
+  if (test && used && !marked) throw new Error(`${dir} holds a real Groat wallet or chain, so the test chain won't touch it. Nothing was changed`);
+  if (!test && marked) throw new Error(`${dir} belongs to the test chain, so the real Groat won't use it. Nothing was changed`);
+  if (test && !marked) {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, TEST_MARK), 'This folder belongs to the Groat test chain. The coins in it are play coins.\nYour real Groat is in another folder.\n');
+  }
+}
 
 const README = `This folder holds your Groat wallet and your copy of the Groat blockchain.
 
@@ -77,6 +93,7 @@ const WALLET_FILES = ['wallet.json', 'wallet.json.bak', 'phone-password.txt', 'p
  */
 export function prepareDataDir(dir: string, log: (m: string) => void = console.log): void {
   // Only the default folder takes over an older wallet; a folder named with --data or GROAT_DATA is left as it is.
+  refuseOtherChain(dir);
   const adopt = dir === join(homedir(), 'Groat Data');
   mkdirSync(dir, { recursive: true });
   const has = (d: string) => ['wallet.json', 'wallet.json.bak'].some((f) => existsSync(join(d, f)));

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Pots · Groat test chain</title>
+<title>Safe & Pots · Groat test chain</title>
 <style>
   :root { --bg: #06070b; --panel: #12141d; --line: rgba(255,255,255,.12); --text: #eeedf3; --muted: #a3a2b1; --accent: #ff7a45; --good: #4ade80; --bad: #fb7185; }
   * { box-sizing: border-box; }
@@ -34,25 +34,40 @@
   .sum { font-weight: 700; }
   ul { margin: 10px 0 0; padding-left: 20px; } li { margin: 3px 0; }
   .alert { color: #ffb38a; font-weight: 600; } .bad { color: var(--bad); } .good { color: var(--good); }
+  .alarm { background: rgba(251,113,133,.14); border: 2px solid var(--bad); border-radius: 12px; padding: 14px 16px; margin-top: 12px; overflow-wrap: anywhere; }
+  .pick { max-width: 340px; } summary { cursor: pointer; font-weight: 600; } details form { margin-top: 14px; }
   #say { min-height: 24px; margin-top: 10px; }
 </style>
 </head>
 <body>
 <main>
   <p><a href="/">← Back to Groat</a></p>
-  <h1>Pots</h1>
-  <p>Coins that obey rules. You choose the rules when you open a pot, and nobody can change them afterwards.</p>
-  <p class="test"><b>This is the test chain.</b> These are play coins, kept apart from your real Groat.</p>
+  <h1>Safe &amp; Pots</h1>
+  <p class="test"><b>This is the test chain.</b> These are play coins, kept apart from your real Groat. Waits are short here so you can try things; the real ones would be about a day.</p>
+  <div id="alarms" role="alert"></div>
 
   <h2>Who's playing</h2>
-  <p class="muted">Pots need more than one person. To try them alone, make some pretend friends: they're extra addresses in this test wallet.</p>
+  <p class="muted">To try this alone, make some pretend friends. They're extra addresses in this test wallet.</p>
   <div id="people"></div>
-  <div class="row"><button id="friends" type="button">Make 3 pretend friends</button><button id="share" type="button">Give each friend 1 coin</button></div>
+  <div class="row"><button id="friends" type="button">Make 3 pretend friends</button><button id="share" type="button">Give each friend 3 coins</button></div>
+  <p id="say" role="status"></p>
+
+  <h2>Your safe account</h2>
+  <p>Every account is protected from the start. Small payments go at once. Bigger ones wait first, and can be stopped until they leave.</p>
+  <label class="pick">Account <select id="acct"></select></label>
+  <div class="card" id="safe"></div>
+  <div class="card">
+    <h3>Send coins</h3>
+    <div class="row"><input id="sendN" inputmode="decimal" placeholder="Coins" aria-label="Coins to send" style="width:120px"><select id="sendTo" aria-label="Who to" style="width:auto"></select><button id="send" type="button" class="main">Send</button><button id="thief" type="button">Send as a thief</button></div>
+    <p class="muted">"Send as a thief" pretends somebody stole this account's key and is emptying it from another computer.</p>
+  </div>
+  <details class="card" id="rulesBox"><summary>Change how it's protected</summary><form id="rules"></form></details>
+  <div id="after"></div>
 
   <h2>Open a pot</h2>
+  <p>A pot holds coins between people. Its rules are fixed when it opens, and nobody can change them.</p>
   <div class="kinds" id="kinds"></div>
   <form class="card" id="form" hidden></form>
-  <p id="say" role="status"></p>
 
   <h2>Pots on this chain</h2>
   <div id="pots"></div>
