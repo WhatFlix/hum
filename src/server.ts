@@ -5,7 +5,7 @@ import { copyDurable, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { ADDRESS_PREFIX, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { ADDRESS_PREFIX, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, MAX_PENDING_PER_SENDER, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { blockReward, Chain } from './chain.ts';
 import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
@@ -21,7 +21,7 @@ import { execFile } from 'node:child_process';
 import { DEFAULT_DATA_DIR, findOldHumData, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
 import { Pool } from './pool.ts';
-import { cleanSealText, findSeal, parseSealCode, sealCode, SealBook, sealedAt, sealMark, SEAL_TEXT_MAX, textFingerprint } from './seal.ts';
+import { cleanSealText, findSeal, parseSealCode, sealCode, SealBook, sealedAt, sealMark, sealName, SEAL_SETTLE, SEAL_TEXT_MAX, textFingerprint } from './seal.ts';
 import { Watch } from './watch.ts';
 import { counterSign, inviteSheet } from './kit.ts';
 import { checkOffer, confirmationsFor, endMemo, offerMemo, PerkIndex } from './perks.ts';
@@ -697,9 +697,11 @@ const routes: Record<string, Handler> = {
   // Seals (seal.ts): the page sends a file's fingerprint, never the file
   'GET /api/seals': () => ({
     seals: seals.seals.map(({ secret, ...s }) => ({
-      ...s, code: sealCode(s.txid, secret), ...(sealedAt(chain, s.txid) ?? { height: null, time: null }), waiting: chain.mempool.has(s.txid),
+      ...s, code: sealCode(s.txid, secret), ...(sealedAt(chain, s.txid) ?? { height: null, time: null, settled: false }), waiting: chain.mempool.has(s.txid),
     })).reverse(),
     checkAt: p2p.publicNode()?.address ?? null,
+    problem: seals.problem,
+    settle: SEAL_SETTLE,
   }),
   'POST /api/seals': (body) => {
     const text = body?.text === undefined ? undefined : cleanSealText(String(body.text));
@@ -707,11 +709,29 @@ const routes: Record<string, Handler> = {
     const sha256 = text === undefined ? String(body?.sha256 ?? '') : textFingerprint(text);
     if (!/^[0-9a-f]{64}$/.test(sha256)) throw new HttpError(400, 'choose a file, or write something to seal');
     const fee = parseCoins('0.0001')!;
-    const spendable = (a: string) => (chain.accounts.get(a)?.balance ?? 0) - maturingOf(a);
-    const from = [wallet.main, ...wallet.keys].find((k) => spendable(k.address) >= fee + 1) ?? wallet.main;
-    const name = text === undefined ? (cleanMotto(String(body?.name ?? '').slice(0, 300)) || 'File') : 'Message';
-    const s = seals.make({ sha256, name, ...(text === undefined ? {} : { text }) }, (memo, keep) => { sendFrom(from, from.address, 1, fee, memo, true, keep); });
+    /** Can this address pay for it, after what it already has waiting? */
+    const canPay = (k: { address: string; publicKey: string }) => {
+      const waiting = [...chain.mempool.values()].filter((t) => t.from === k.publicKey);
+      return waiting.length < MAX_PENDING_PER_SENDER
+        && (chain.accounts.get(k.address)?.balance ?? 0) - maturingOf(k.address) - waiting.reduce((sum, t) => sum + t.amount + t.fee, 0) >= fee + 1;
+    };
+    const from = [wallet.main, ...wallet.keys].find(canPay) ?? wallet.main;
+    const name = text === undefined ? sealName(body?.name) : 'Message';
+    let s;
+    try {
+      s = seals.make({ sha256, name, ...(text === undefined ? {} : { text }) }, (memo, keep) => { sendFrom(from, from.address, 1, fee, memo, true, keep); });
+    } catch (e: any) {
+      if (e instanceof HttpError || e instanceof LockedError) throw e;
+      throw new HttpError(500, `not sealed: ${e?.message ?? e}`);
+    }
+    saveWaiting(); // now, not in a few seconds: a proof may be saved from this at once
     return { txid: s.txid, code: sealCode(s.txid, s.secret) };
+  },
+  'POST /api/seals/remove': (body) => {
+    const txid = String(body?.txid ?? '');
+    if (chain.txIndex.has(txid) || chain.mempool.has(txid)) throw new HttpError(400, 'this seal is in the chain, so its code is kept');
+    seals.remove(txid);
+    return { ok: true };
   },
   'POST /api/seals/check': (body) => {
     const code = parseSealCode(body?.code);

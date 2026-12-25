@@ -20,6 +20,7 @@
 
   $('go').addEventListener('click', async () => {
     const mine = ++run, tell = (...a) => { if (mine === run) say(...a); };
+    if (!window.Seal) return tell('bad', 'This browser is too old for this page', 'Try a newer phone or computer.');
     const code = Seal.parse($('code').value);
     if (!code) return tell('bad', "That isn't a seal code", 'It is 97 characters long: letters a to f, numbers and one dot. Check that all of it was copied.');
     if (!file && !$('text').value.trim()) return tell('bad', 'Add the file or the message too', 'The code alone only says that something was sealed.');
@@ -32,9 +33,11 @@
       if (!res.ok) return tell('bad', "This node doesn't know that seal", 'It may be too new to have arrived here, or the code is wrong.');
       if (Seal.mark(sha, code.secret) !== s.mark) return tell('bad', 'Not the same', `This ${file ? 'file' : 'message'} is not what was sealed, not exactly. Even one changed letter, or a photo saved again by an app, makes it different.`);
       if (s.height === null) return tell('', "It matches, but it isn't in a block yet", 'That usually takes a few seconds. Check again shortly.');
-      tell('ok', 'It matches', `This exact ${file ? 'file' : 'message'} already existed on ${new Date(s.time * 1000).toLocaleString(undefined, { dateStyle: 'long', timeStyle: 'short' })}.`,
-        `Sealed in block ${s.height.toLocaleString()}, with ${(s.confirmations - 1).toLocaleString()} blocks on top of it, by ${s.by}`,
-        s.confirmations < 100 ? "It's very recent, so it could still be undone. Give it ten minutes." : '');
-    } catch (e) { tell('bad', "That didn't work", file && e?.name === 'NotReadableError' ? 'The file could not be read. Choose it again.' : 'Check your connection and try again.'); }
+      const place = `Sealed in block ${s.height.toLocaleString()}, with ${(s.confirmations - 1).toLocaleString()} blocks on top of it, from the address ${s.by}`;
+      if (!s.settled) return tell('', "It matches, but its date isn't settled yet", 'That takes 100 more blocks, about ten minutes. Check again then.', place);
+      const at = new Date(s.time * 1000).toLocaleString(undefined, { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+      tell('ok', 'It matches', `This exact ${file ? 'file' : 'message'} already existed on ${at}.`, place,
+        "This doesn't show who made it, that it isn't older, or that nothing else was sealed: someone can seal several predictions and show only the one that came true.");
+    } catch (e) { tell('bad', "That didn't work", file && ['NotReadableError', 'NotFoundError'].includes(e?.name) ? 'The file could not be read. Choose it again.' : 'Check your connection and try again.'); }
   });
 })();

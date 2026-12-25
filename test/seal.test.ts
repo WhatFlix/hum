@@ -2,14 +2,14 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { Chain } from '../src/chain.ts';
-import { cleanSealText, findSeal, parseSealCode, sealCode, SealBook, sealedAt, sealMark, sealMemo, textFingerprint } from '../src/seal.ts';
+import { cleanSealText, findSeal, parseSealCode, sealCode, SealBook, sealedAt, sealMark, sealMemo, sealName, textFingerprint } from '../src/seal.ts';
 import { txId } from '../src/tx.ts';
 import { Wallet } from '../src/wallet.ts';
 import { add, cleanupAll, grow, makeBlock, mustEnd, pay, tempChain, tempDir, who } from './helpers.ts';
@@ -37,10 +37,10 @@ describe('a seal', () => {
     const tx = pay(a, a.addr, 1, 0, { memo: sealMemo(sealMark(FILE, SECRET)) });
     assert.equal(findSeal(c, txId(tx)), null);
     assert.ok('txid' in c.submitTx(tx));
-    assert.deepEqual(findSeal(c, txId(tx)), { mark: sealMark(FILE, SECRET), by: a.addr, height: null, time: null, confirmations: 0 });
+    assert.deepEqual(findSeal(c, txId(tx)), { mark: sealMark(FILE, SECRET), by: a.addr, height: null, time: null, settled: false, confirmations: 0 });
     assert.equal(add(c, makeBlock(c, a.addr, [tx])), null);
     grow(c, a.addr, 1);
-    assert.deepEqual(findSeal(c, txId(tx)), { mark: sealMark(FILE, SECRET), by: a.addr, height: 4, time: c.blocks[4].header.time, confirmations: 2 });
+    assert.deepEqual(findSeal(c, txId(tx)), { mark: sealMark(FILE, SECRET), by: a.addr, height: 4, time: c.blocks[5].header.time, settled: false, confirmations: 2 });
     assert.equal(c.tryReorg(structuredClone(grow(other, who().addr, 3)), true).error, undefined);
     assert.equal(findSeal(c, txId(tx))!.height, null, 'waiting again');
   });
@@ -64,7 +64,23 @@ describe('a seal', () => {
     const tx = pay(a, a.addr, 1, 0, { memo: sealMemo(sealMark(FILE, SECRET)) });
     const early = c.blocks[27].header.time;
     assert.equal(add(c, makeBlock(c, a.addr, [tx], { time: early })), null, 'the rules before block 500,000 allow an early time');
-    assert.deepEqual(sealedAt(c, txId(tx)), { height: 31, time: before });
+    assert.deepEqual(sealedAt(c, txId(tx)), { height: 31, time: before, settled: false });
+  });
+
+  test('made after days without mining is not dated to when the mining stopped', () => {
+    const c = tempChain(), a = who();
+    grow(c, a.addr, 20);
+    const stopped = c.tip.header.time;
+    const tx = pay(a, a.addr, 1, 0, { memo: sealMemo(sealMark(FILE, SECRET)) });
+    assert.equal(add(c, makeBlock(c, a.addr, [tx], { time: stopped + 1 })), null, 'the rules allow it');
+    grow(c, a.addr, 98, 1);
+    assert.equal(add(c, makeBlock(c, a.addr, [], { time: stopped + 86_400 })), null); // the 99th after it, by someone honest
+    assert.equal(findSeal(c, txId(tx))!.settled, false);
+    grow(c, a.addr, 1);
+    const s = findSeal(c, txId(tx))!;
+    assert.deepEqual([s.settled, s.time >= stopped + 86_400], [true, true]);
+    grow(c, a.addr, 3, 5000);
+    assert.equal(findSeal(c, txId(tx))!.time, s.time, 'and it stays the same from then on');
   });
 
   test('says nothing about what was sealed, even to someone who guesses it', () => {
@@ -122,6 +138,38 @@ describe("the owner's list of seals", () => {
     assert.deepEqual(new SealBook(at).seals.map((s) => s.txid), ['ab'.repeat(32)]);
   });
 
+  test('is never replaced while it cannot be read, and is back as soon as it can', () => {
+    const at = join(tempDir(), 'seals.json');
+    for (const id of ['ab', 'cd']) new SealBook(at).make(what, (_m, keep) => keep(id.repeat(32)));
+    const good = readFileSync(at);
+    rmSync(at);
+    mkdirSync(at); // reading it fails, but it is there: like a file another program holds
+    const book = new SealBook(at);
+    assert.deepEqual([book.seals.length, /can't be read/.test(book.problem!)], [0, true]);
+    assert.throws(() => book.make(what, () => assert.fail('must not pay')), /can't be read/);
+    assert.throws(() => book.remove('ab'.repeat(32)), /can't be read/);
+    rmdirSync(at);
+    writeFileSync(at, good);
+    assert.deepEqual([book.seals.length, book.problem], [2, null]);
+  });
+
+  test('keeps a damaged file for rescue, and names whole', () => {
+    const dir = tempDir(), at = join(dir, 'seals.json');
+    for (const id of ['ab', 'cd']) new SealBook(at).make(what, (_m, keep) => keep(id.repeat(32)));
+    writeFileSync(at, 'broken');
+    const book = new SealBook(at);
+    assert.deepEqual([book.seals.length, /backup/.test(book.problem!)], [1, true]);
+    book.make(what, (_m, keep) => keep('ef'.repeat(32)));
+    book.make(what, (_m, keep) => keep('01'.repeat(32)));
+    assert.deepEqual(new SealBook(at).seals.map((s) => s.txid.slice(0, 2)), ['ab', 'ef', '01']);
+    assert.ok(readdirSync(dir).some((f) => f.startsWith('seals.json.damaged-') && readFileSync(join(dir, f), 'utf8') === 'broken'));
+    const long = 'Contract between Anna Example and Bob Sample for the house at 12 High Street signed.pdf';
+    assert.equal(sealName(long), long);
+    const cut = sealName('x'.repeat(300) + ' signed.pdf');
+    assert.ok([...cut].length === 200 && cut.includes('…') && cut.endsWith(' signed.pdf'));
+    assert.equal(sealName('\u202e\n '), 'File');
+  });
+
   test('comes back from its backup when the file is damaged', () => {
     const at = join(tempDir(), 'seals.json');
     const book = new SealBook(at);
@@ -164,6 +212,8 @@ describe('through the programs', () => {
     assert.equal(said.status, 200);
     for (const bad of [{}, { sha256: 'x' }, { text: '  ' }, { text: 'x'.repeat(2001) }, { sha256: [FILE.slice(1)] }]) assert.equal((await call('/api/seals', bad)).status, 400, JSON.stringify(bad).slice(0, 40));
 
+    assert.equal(JSON.parse(readFileSync(join(dir, 'waiting.json'), 'utf8')).length, 2, 'on the disk already');
+    assert.equal((await call('/api/seals/remove', { txid: made.body.txid })).status, 400);
     const { seals } = (await call('/api/seals')).body;
     assert.deepEqual(seals.map((s: any) => [s.name, s.text, s.waiting, s.height, s.code]), [['Message', 'It will snow.', true, null, said.body.code], ['my song.mp3', undefined, true, null, made.body.code]]);
     const check = async (code: string, sha256: string) => (await call('/api/seals/check', { code, sha256 }));

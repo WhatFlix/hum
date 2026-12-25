@@ -76,7 +76,7 @@
   .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 18px; }
   .c4 { grid-column: span 4; } .c5 { grid-column: span 5; } .c6 { grid-column: span 6; } .c7 { grid-column: span 7; } .c8 { grid-column: span 8; } .c12 { grid-column: span 12; }
   @media (max-width: 1000px) { .grid > * { grid-column: span 12 !important; } }
-  @media (max-width: 1360px) { header { flex-wrap: wrap; gap: 12px; } .search { width: 100%; order: 9; } }
+  @media (max-width: 1620px) { header { flex-wrap: wrap; gap: 12px; } .search { width: 100%; order: 9; } }
 
   .card {
     position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 20px;
@@ -138,6 +138,7 @@
     nav button.on { background: rgba(var(--acc),.16); color: var(--accent2); }
     main { padding: 16px 16px 110px; }
     .grid { gap: 14px; }
+    @media (max-width: 375px) { nav { left: 4px; right: 4px; padding: 5px 3px; } nav button { font-size: 11px; padding: 10px 1px; } }
     .stats { gap: 14px; }
     .card { padding: 16px; }
     .bal-big { font-size: 34px; }
@@ -632,7 +633,7 @@
         <form id="sealForm">
           <label>A file</label>
           <div class="drop" id="sealDrop"><input type="file" id="sealFile" aria-label="File to seal"><div class="muted hint-drop" id="sealPicked">or drop it here</div></div>
-          <label>Or a message<textarea class="phrase plain" id="sealText" maxlength="2000" placeholder="e.g. I predict that…"></textarea></label>
+          <label>Or a message<textarea class="phrase plain" id="sealText" placeholder="e.g. I predict that…"></textarea></label>
           <button class="btn primary" id="sealBtn">🔏 Seal it</button>
           <div class="msg" id="sealMsg">It costs a fee of 0.0001 GROAT, and can never be erased.</div>
         </form>
@@ -651,7 +652,7 @@
       <div class="card c12">
         <h2>Your seals</h2>
         <div id="seals"></div>
-        <p class="hint" style="margin:12px 0 0">Keep the original file, unchanged, and its proof somewhere safe. Without both, a seal proves nothing. A seal shows that something existed by then, not who made it. Its date is as trustworthy as the Groat network, which is still small.</p>
+        <p class="hint" style="margin:12px 0 0">Keep the original file, unchanged, and its proof somewhere safe. Without both, a seal proves nothing. Keep a seal's code to yourself until you want to show the original, because anyone who has it can test guesses. A seal shows that something existed by then. It doesn't show who made it, or that nothing else was sealed. Its date is as trustworthy as the Groat network, which is still small.</p>
       </div>
     </div>
   </section>
@@ -2203,14 +2204,15 @@ function sealSource(fileId, dropId, pickedId, textId, changed) {
   $(textId).addEventListener('input', () => { if (file && $(textId).value) { $(fileId).value = ''; pick(null); } else changed(); });
   $(dropId).addEventListener('dragover', (e) => { e.preventDefault(); $(dropId).classList.add('over'); });
   $(dropId).addEventListener('dragleave', () => $(dropId).classList.remove('over'));
-  $(dropId).addEventListener('drop', (e) => { e.preventDefault(); $(dropId).classList.remove('over'); if (e.dataTransfer.files[0]) { $(fileId).value = ''; pick(e.dataTransfer.files[0]); } });
+  $(dropId).addEventListener('drop', (e) => { e.preventDefault(); $(dropId).classList.remove('over'); if (!$(fileId).disabled && e.dataTransfer.files[0]) { $(fileId).value = ''; pick(e.dataTransfer.files[0]); } });
   return { file: () => file, clear() { $(fileId).value = ''; $(textId).value = ''; pick(null); } };
 }
 // A file dropped beside the box would otherwise open in place of the dashboard.
 for (const t of ['dragover', 'drop']) addEventListener(t, (e) => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
 const fileProblem = (e) => (e?.name === 'NotReadableError' || e?.name === 'NotFoundError' ? 'That file could not be read. Choose it again.' : e.message);
 const reading = (msg) => (p) => { msg.textContent = `Reading the file… ${Math.floor(p * 100)}%`; };
-let SEALS = [], checkRun = 0;
+let SEALS = [], checkRun = 0, sealsLoaded = false;
+const sealDate = (t) => new Date(t * 1000).toLocaleString(undefined, { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
 const toSeal = sealSource('sealFile', 'sealDrop', 'sealPicked', 'sealText', () => {});
 const toCheck = sealSource('ckFile', 'ckDrop', 'ckPicked', 'ckText', () => { checkRun++; $('ckMsg').className = 'msg'; $('ckMsg').textContent = ''; });
 $('ckCode').addEventListener('input', () => { checkRun++; $('ckMsg').className = 'msg'; $('ckMsg').textContent = ''; });
@@ -2218,13 +2220,17 @@ $('ckCode').addEventListener('input', () => { checkRun++; $('ckMsg').className =
 $('sealForm').addEventListener('submit', (e) => { e.preventDefault(); once(e.target, async () => {
   const msg = $('sealMsg'), file = toSeal.file();
   msg.className = 'msg';
+  // Whatever is chosen or typed meanwhile would be mistaken for what is being sealed.
+  const inputs = [$('sealFile'), $('sealText')];
+  for (const x of inputs) x.disabled = true;
   try {
+    if (file && !file.size) throw new Error('That file is empty.');
     const body = file ? { sha256: await Seal.ofFile(file, reading(msg)), name: file.name } : { text: $('sealText').value };
     await api('/api/seals', body);
-    msg.className = 'msg ok'; msg.textContent = 'Sealed. Now save its proof below, and keep it with the original.';
+    msg.className = 'msg ok'; msg.textContent = `Sent: ${file ? file.name : 'your message'}. It's sealed once it's in a block, and its date settles about ten minutes later. Then save its proof below.`;
     toSeal.clear(); sound.play('send');
     await loadSeals(); loadProfile();
-  } catch (err) { msg.className = 'msg err'; msg.textContent = fileProblem(err); }
+  } catch (err) { msg.className = 'msg err'; msg.textContent = fileProblem(err); } finally { for (const x of inputs) x.disabled = false; }
 }); });
 
 $('checkForm').addEventListener('submit', async (e) => {
@@ -2237,39 +2243,47 @@ $('checkForm').addEventListener('submit', async (e) => {
     const r = await api('/api/seals/check', { code: $('ckCode').value, sha256 });
     if (!r.matches) return say('err', `✗ Not the same. This ${what} is not exactly what was sealed. Even one changed letter, or a photo saved again by an app, makes it different.`);
     if (r.height === null) return say('ok', "✓ It matches, but it isn't in a block yet. Check again in a few seconds.");
-    say('ok', `✓ It matches. This exact ${what} already existed on ${when(r.time)}. Sealed in block #${r.height.toLocaleString()} by ${r.mine ? 'you' : r.name ? '@' + r.name : r.by}.${r.confirmations < 100 ? " It's very recent, so it could still be undone. Give it ten minutes." : ''}`);
+    const place = `Sealed in block #${r.height.toLocaleString()} from ${r.mine ? 'your address' : r.name ? "@" + r.name + "'s address" : r.by}.`;
+    if (!r.settled) return say('ok', `✓ It matches, but its date isn't settled yet. Check again in about ten minutes. ${place}`);
+    say('ok', `✓ It matches. This exact ${what} already existed on ${sealDate(r.time)}. ${place}`);
   } catch (err) { say('err', fileProblem(err)); }
 });
 
 let sealAt = null;
 async function loadSeals() {
   const r = await api('/api/seals');
-  SEALS = r.seals; sealAt = r.checkAt;
-  $('seals').innerHTML = SEALS.length ? SEALS.map((s, i) => `<div class="seal">
+  SEALS = r.seals; sealAt = r.checkAt; sealsLoaded = true;
+  $('seals').innerHTML = (r.problem ? `<div class="msg err">${esc(r.problem)}</div>` : '') + (SEALS.length ? SEALS.map((s, i) => `<div class="seal">
       <div><b>${s.text === undefined ? '📄' : '💬'} ${esc(s.text === undefined ? s.name : s.text.length > 90 ? s.text.slice(0, 90) + '…' : s.text)}</b>
-      <small>${s.height !== null ? `Sealed ${when(s.time)} · <a data-block="${s.height}">block #${s.height.toLocaleString()}</a>` : s.waiting ? 'Waiting for the next block…' : "Not in your node's chain. If it stays like this, seal it again."}</small></div>
+      <small>${s.height !== null ? `${s.settled ? `Sealed ${sealDate(s.time)}` : 'Sealed. Its date is settling, about ten minutes'} · <a data-block="${s.height}">block #${s.height.toLocaleString()}</a>` : s.waiting ? 'Waiting for the next block…' : "Not in your node's chain. If it stays like this, seal it again."}</small></div>
+      ${s.height === null && !s.waiting ? `<button class="btn ghost sm" type="button" data-unseal="${s.txid}">Remove</button>` : ''}
       <button class="btn ghost sm" type="button" data-copy="${esc(s.code)}">Copy code</button>
       <button class="btn ghost sm" type="button" data-proof="${i}">Save proof</button></div>`).join('')
-    : '<div class="empty">Nothing sealed yet</div>';
+    : '<div class="empty">Nothing sealed yet</div>');
 }
+const showSeals = () => loadSeals().catch(() => { if (!sealsLoaded) $('seals').innerHTML = '<div class="empty">Can\'t reach your node. Your seals will show when it\'s back.</div>'; });
 /** Everything somebody needs to check it, as a small text file to keep with the original. */
 $('seals').addEventListener('click', (e) => {
+  const gone = e.target.dataset?.unseal;
+  if (gone) return void (confirm('Remove this seal and its code from your list?') && api('/api/seals/remove', { txid: gone }).catch((err) => toast('Not removed', err.message)).then(showSeals));
   const s = SEALS[e.target.dataset?.proof];
   if (!s) return;
   const lines = ['GROAT SEAL', '', s.text === undefined ? `What was sealed: ${s.name}` : `What was sealed, between the lines:\n----------\n${s.text}\n----------`,
-    '', `Seal code: ${s.code}`, ...(s.height !== null ? ['', `Sealed ${when(s.time)}, in block ${s.height}.`] : []),
+    '', `Seal code: ${s.code}`, '', s.settled ? `Sealed by ${new Date(s.time * 1000).toUTCString()}, in block ${s.height}.`
+      : s.height !== null ? `In block ${s.height}. Its date had not settled when this file was saved.` : 'NOT IN THE CHAIN YET when this file was saved. Check in Groat that it got there.',
     '', 'To check it: open Groat, go to the Seal tab, and give it this code and the ' + (s.text === undefined ? 'original file, unchanged.' : 'message.'),
     ...(sealAt ? ['Without Groat, if this node runs version 1.6 or newer:', `http://${sealAt}/check#${s.code}`] : []),
-    '', 'Whoever has this code and the original can check the seal. The code alone does not show what was sealed.', ''];
+    '', 'Keep the code to yourself until you want to show the original: anyone who has it can test guesses about what was sealed.',
+    "A seal shows that something existed by its date. It doesn't show who made it, that it isn't older, or that nothing else was sealed.", ''];
   const a = document.createElement('a');
   a.href = URL.createObjectURL(new Blob([lines.join('\r\n').replace(/\r?\n/g, '\r\n')], { type: 'text/plain' }));
   a.download = `Groat seal - ${(s.text === undefined ? s.name : 'message').replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 60)}.txt`;
   a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
 });
 const sealsShown = () => $('v-seal').classList.contains('on');
-document.querySelector('#nav button[data-view="seal"]').addEventListener('click', () => loadSeals().catch(() => {}));
-if (location.hash === '#seal') loadSeals().catch(() => {});
-setInterval(() => { if (sealsShown() && SEALS.some((s) => s.height === null)) loadSeals().catch(() => {}); }, 3000);
+document.querySelector('#nav button[data-view="seal"]').addEventListener('click', showSeals);
+if (location.hash === '#seal') showSeals();
+setInterval(() => { if (sealsShown() && (!sealsLoaded || SEALS.some((s) => !s.settled && (s.height !== null || s.waiting)))) showSeals(); }, 3000);
 
 loadNames().then(loadProfile);
 poll(); pollHistory();

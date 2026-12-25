@@ -67,7 +67,7 @@
     clean,
     mark: (sha256, secret) => ofText(`groat-seal-1:${secret}:${sha256}`),
     parse(raw) {
-      const m = /(?<![0-9a-f])([0-9a-f]{64})\.([0-9a-f]{32})(?![0-9a-f])/i.exec(raw);
+      const m = /(?:^|[^0-9a-f])([0-9a-f]{64})\.([0-9a-f]{32})(?![0-9a-f])/i.exec(raw);
       return m && { txid: m[1].toLowerCase(), secret: m[2].toLowerCase() };
     },
   };

@@ -12,7 +12,7 @@
 //
 // (Not AppData or Documents: on Windows those can be redirected to OneDrive, which would upload your
 // keys, or hidden away from you.) Set GROAT_DATA, or start with --data, to use another folder.
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -32,6 +32,7 @@ KEEP IT. Deleting it deletes your wallet. Updating or reinstalling Groat never t
 - wallet.json          your keys: anyone with this file can spend your coins, unless you set a password on it
 - backups\\             automatic copies of your wallet and chain
 - blocks.jsonl         the blockchain (other nodes can give it back to you)
+- seals.json           the codes of what you sealed: your 24 words can't bring these back
 
 If you lose this folder, you can still get your coins back with your 24-word
 recovery phrase (Wallet tab > Backup & restore), as long as the blockchain still
@@ -94,6 +95,11 @@ export function prepareDataDir(dir: string, log: (m: string) => void = console.l
     for (const other of old.slice(1)) log(`Another older Hum wallet is in ${other}: add it with Wallet -> Backup & restore -> Restore a wallet (choose its wallet.json)`);
   }
   const readme = join(dir, 'READ ME - keep this folder.txt');
-  if (!existsSync(readme)) writeFileSync(readme, README.replace(/\n/g, process.platform === 'win32' ? '\r\n' : '\n'));
+  const native = (s: string) => s.replace(/\n/g, process.platform === 'win32' ? '\r\n' : '\n');
+  if (!existsSync(readme)) writeFileSync(readme, native(README));
+  else try {
+    // Written before there were seals: add to it, in case the owner has put notes of their own in it.
+    if (!readFileSync(readme, 'utf8').includes('seals.json')) appendFileSync(readme, native("\nAlso in this folder: seals.json, the codes of what you sealed. Your 24 words can't bring these back.\n"));
+  } catch { /* only a note */ }
   mkdirSync(join(dir, 'backups'), { recursive: true });
 }

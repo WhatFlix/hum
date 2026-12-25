@@ -109,14 +109,18 @@ The **Seal** tab puts a fingerprint of a file or a message into the chain. Later
 contract or prediction already existed by that date.
 
 - **Nobody can see what you sealed.** The file never leaves your computer. The fingerprint is mixed with a secret, so
-  nobody can test guesses against the chain either. (They can see that your address sealed something, and when.)
+  nobody can test guesses against the chain. (They can see that your address sealed something, and when.)
 - **Keep two things:** the original, unchanged, and its proof (**Save proof**, a small text file with the seal code).
-  Groat also keeps your codes in `Groat Data/seals.json`, but your 24 words can't bring them back.
+  Groat also keeps your codes in `Groat Data/seals.json`, but your 24 words can't bring them back. Keep a
+  code to yourself until you want to show the original: anyone who has it can test guesses.
 - **To check one,** give the code and the original to the Seal tab of any Groat. Someone without Groat can open
   `http://<a public node>:7778/check`; the file stays on their device, but they're trusting whoever runs that node.
-- **What it doesn't prove:** who made the thing, or that it didn't exist earlier. The date is about right to within a few
-  minutes while honest people do most of the mining, and it's only as trustworthy as Groat's small network. Don't use it
-  where you'd need a solicitor or a notary.
+- **What it doesn't prove:** who made the thing, that it didn't exist earlier, or that nothing else was sealed. Someone
+  can seal several predictions and show only the one that came true.
+- **How far to trust the date:** Groat uses the latest time among the seal's block, the 1,000 before it and the 100 after
+  it, so it's normally up to about ten minutes late, never early, and settles after those 100 blocks. Someone who mines all
+  of those 100 alone could still make a seal look older, back to the last block anyone else mined. On a small network
+  that's possible, above all when nobody else is mining. Don't use a seal where you'd need a solicitor or a notary.
 
 It costs 0.0001 GROAT, paid to whoever mines the block. See [src/seal.ts](src/seal.ts).
 
