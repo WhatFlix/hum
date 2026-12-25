@@ -4,11 +4,19 @@ const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.crea
 const COIN = 1e8;
 const coins = (n) => (n / COIN).toFixed(8).replace(/\.?0+$/, '');
 const short = (a) => `${a.slice(0, 12)}…${a.slice(-4)}`;
-let me = [], pots = [], after = [], kind = null;
+let me = [], pots = [], after = [], waiting = [], kind = null;
 const SENT = 'Sent. It counts once it\'s in a block, in a few seconds.';
 const nameOf = (a) => me.find((m) => m.address === a)?.label ?? short(a);
 const list = (v) => (v === 'anyone' ? 'Anyone' : v.map(nameOf).join(' or '));
-const span = (s) => { s = Math.ceil(s); return s < 90 ? `${s} seconds` : s < 5400 ? `${Math.round(s / 60)} minutes` : s < 172800 ? `${Math.round(s / 3600)} hours` : `${Math.round(s / 86400)} days`; };
+const plural = (n, what) => `${n} ${what}${n === 1 ? '' : 's'}`;
+/** Exact enough to agree to: two units at most, and nothing rounded that would make a rule look different. */
+const span = (n) => {
+  n = Math.ceil(n);
+  if (n >= 3600) n = Math.ceil(n / 60) * 60;
+  if (n >= 172800) n = Math.ceil(n / 3600) * 3600;
+  const parts = [[86400, 'day'], [3600, 'hour'], [60, 'minute'], [1, 'second']].map(([u, name]) => { const k = Math.floor(n / u); n -= k * u; return k ? plural(k, name) : ''; });
+  return parts.filter(Boolean).slice(0, 2).join(' ') || '0 seconds';
+};
 
 async function api(path, body) {
   const r = await fetch(path, body ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) } : {});
@@ -16,7 +24,13 @@ async function api(path, body) {
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
 }
-function say(text, bad = false) { $('say').textContent = text; $('say').className = bad ? 'bad' : 'good'; }
+let hush = 0;
+function say(text, bad = false) {
+  $('say').textContent = text;
+  $('say').className = bad ? 'bad' : 'good';
+  clearTimeout(hush);
+  hush = setTimeout(() => { $('say').textContent = ''; }, 12000);
+}
 async function run(button, work, done) {
   button.disabled = true;
   try { await work(); say(typeof done === 'function' ? done() : done); await refresh(); } catch (e) { say(e.message[0].toUpperCase() + e.message.slice(1), true); }
@@ -91,32 +105,38 @@ function describe(p, w) {
   if (w.wait) s += `, ${span(w.wait)} after it opened`;
   return `${s}.`;
 }
+/** What the buttons being made are about: a pot or an account. While a step on it waits for a block, they're off. */
+let scope = '';
 function button(label, work, done = SENT, main = false) {
-  const b = el('button', { type: 'button', className: main ? 'main' : '' }, label);
+  const b = el('button', { type: 'button', className: main ? 'main' : '', id: `b-${scope}-${label}`, disabled: waiting.some((w) => w.on === scope) }, label);
   b.onclick = () => run(b, work, done);
   return b;
 }
 function potCard(p) {
+  scope = p.id;
   const c = el('div', { className: 'card' + (p.closed ? ' done' : '') });
   c.append(el('div', { className: 'top' }, el('h3', {}, (KINDS[p.kind]?.[0] ?? p.kind) + (p.note ? `: ${p.note}` : '')),
     el('span', { className: 'sum' }, p.closed ? 'Finished' : `${coins(p.balance)}${p.goal ? ` of ${coins(p.goal)}` : ''} TEST`)));
   if (p.given.length) c.append(el('p', { className: 'muted' }, 'Paid in: ' + p.given.map(([a, n]) => `${nameOf(a)} ${coins(n)}`).join(', ')));
   if (p.closed) { c.append(el('p', {}, `The coins went ${destination(p.ways[p.closed.way].to)}.`)); return c; }
+  if (waiting.some((w) => w.on === p.id)) c.append(el('p', { className: 'alert' }, 'Your last step is waiting for a block. A few seconds…'));
   const full = p.goal && p.balance >= p.goal;
   if (p.late && !full) c.append(el('p', { className: 'alert' }, 'Too late to put more coins in.'));
   else if (p.joinLeft && !full) c.append(el('p', { className: 'alert' }, `About ${span(p.joinLeft)} left to put coins in.`));
   c.append(el('ul', {}, ...p.ways.map((w) => el('li', {}, describe(p, w), w.wait && w.left ? el('span', { className: 'muted' }, ` About ${span(w.left)} to go.`) : null))));
   const row = el('div', { className: 'row' });
+  const named = new Set(p.ways.filter((w) => w.by !== 'anyone' && w.canTake.length).map((w) => w.to));
   p.ways.forEach((w, way) => {
-    // What anyone may do needs only one button.
-    for (const a of w.by === 'anyone' ? w.canTake.slice(0, 1) : w.canTake) row.append(button(`${w.by === 'anyone' ? 'Send' : `${nameOf(a)}: send`} the coins ${destination(w.to)}`, () => api('/api/pots/step', { pot: p.id, from: a, do: 'take', way })));
+    // What anyone may do needs only one button, or none if there's one that does the same.
+    const payer = me.find((m) => w.canTake.includes(m.address) && m.balance - m.maturing > 10000)?.address;
+    for (const a of w.by !== 'anyone' ? w.canTake : payer && !named.has(w.to) ? [payer] : []) row.append(button(`${w.by === 'anyone' ? 'Send' : `${nameOf(a)}: send`} the coins ${destination(w.to)}`, () => api('/api/pots/step', { pot: p.id, from: a, do: 'take', way })));
   });
   if (row.childElementCount) c.append(row);
   if (p.canPut.length) {
     const who = el('select', { ariaLabel: 'Who puts coins in', style: 'width:auto', id: `w-${p.id}` });
     who.append(...p.canPut.map((a) => el('option', { value: a }, nameOf(a))));
     const n = el('input', { value: p.even ? coins(p.least) : '', readOnly: p.even, placeholder: 'Coins', inputMode: 'decimal', ariaLabel: 'Coins to put in', style: 'width:130px', id: `p-${p.id}` });
-    c.append(el('div', { className: 'row' }, who, n, button('Put coins in', () => api('/api/pots/step', { pot: p.id, from: who.value, do: 'put', amount: n.value }))));
+    c.append(el('div', { className: 'row' }, who, n, button('Put coins in', async () => { await api('/api/pots/step', { pot: p.id, from: who.value, do: 'put', amount: n.value }); if (!n.readOnly) $(n.id).value = ''; })));
   }
   return c;
 }
@@ -131,6 +151,7 @@ const account = () => me.find((m) => m.address === $('acct').value) ?? me[0];
 const whatFor = (x) => (x.rules ? 'change this account\'s protection' : `send ${coins(x.amount)} TEST to ${nameOf(x.to)}`);
 const act = (from, what, of) => () => api('/api/safe/act', { from, do: what, of });
 function safeCard(m) {
+  scope = m.address;
   const { safe: s } = m, r = s.rules;
   const out = [el('p', {}, el('b', {}, `${coins(Math.min(s.room, m.balance - m.maturing))} TEST`), ` can go right now. Anything bigger waits ${span(r.wait)}.`)];
   out.push(el('ul', {},
@@ -147,11 +168,13 @@ function safeCard(m) {
 function alarms() {
   const out = [];
   for (const m of me) for (const x of m.safe.asked.filter((x) => x.strange)) {
+    scope = m.address;
     out.push(el('div', { className: 'alarm' }, el('b', {}, `Was this you? Somebody asked to ${whatFor(x)} from ${m.label}.`),
       el('p', {}, `This computer didn't ask for it. ${x.left ? `It can leave in about ${span(x.left)}.` : 'It can leave now.'} If it wasn't you, your key has been stolen: stop it, and ask your guard to move everything to your safe place.`),
       el('div', { className: 'row' }, button('Stop it', act(m.address, 'stop', m.address), SENT, true))));
   }
   for (const g of after) if (g.guard && g.asked.length) {
+    scope = g.address;
     out.push(el('div', { className: 'alarm' }, el('b', {}, `${nameOf(g.guard)} guards ${nameOf(g.address)}, which has something waiting:`),
       ...g.asked.map((x) => el('p', {}, `${whatFor(x)[0].toUpperCase()}${whatFor(x).slice(1)}. ${x.left ? `About ${span(x.left)} to go.` : 'It can leave now.'}`)),
       el('p', {}, `Ask ${nameOf(g.address)}, by phone or in person, whether it's really them.`),
@@ -160,11 +183,11 @@ function alarms() {
   return out;
 }
 function afterCards() {
-  return after.map((g) => el('div', { className: 'card' }, el('h3', {}, `Looking after ${nameOf(g.address)}`),
+  return after.map((g) => { scope = g.address; return el('div', { className: 'card' }, el('h3', {}, `Looking after ${nameOf(g.address)}`),
     g.guard ? el('p', {}, `${nameOf(g.guard)} is a guard. Everything can be moved to ${nameOf(g.refuge)}, and nowhere else.`) : null,
     g.heir ? el('p', {}, `${nameOf(g.heir)} is the heir. ${g.heirIn ? `They can take over in about ${span(g.heirIn)}, unless the owner uses the account.` : 'They can take over now.'}`) : null,
     el('div', { className: 'row' }, g.guard && g.balance ? button(`${nameOf(g.guard)}: move everything to the safe place`, act(g.guard, 'rescue', g.address)) : null,
-      g.heir && !g.heirIn && g.balance ? button(`${nameOf(g.heir)}: take over`, act(g.heir, 'inherit', g.address)) : null)));
+      g.heir && !g.heirIn && g.balance ? button(`${nameOf(g.heir)}: take over`, act(g.heir, 'inherit', g.address)) : null)); });
 }
 function fillRules() {
   const f = $('rules'), m = account(), r = m.safe.rules;
@@ -192,17 +215,21 @@ $('send').onclick = () => run($('send'), async () => {
 $('thief').onclick = () => run($('thief'), () => api('/api/safe/ask', { from: account().address, to: $('sendTo').value, amount: $('sendN').value, strange: true }), 'The thief has asked. Watch the top of this page in a few seconds.');
 let sentNote = '';
 
-let shown = '';
+let shown = '', focused = 0;
+document.addEventListener('focusin', () => { focused = Date.now(); });
+document.addEventListener('change', (e) => { if (e.target.tagName === 'SELECT' && $('pots').contains(e.target)) e.target.blur(); });
 async function refresh() {
   const r = await api('/api/steps');
-  me = r.me; pots = r.pots; after = r.lookingAfter;
-  // What's being typed or chosen must survive the redraw.
-  const kept = [...$('pots').querySelectorAll('input[id], select[id]')].map((e) => [e.id, e.value]);
-  const focus = document.activeElement?.id;
-  if (document.activeElement?.tagName === 'SELECT' && $('pots').contains(document.activeElement)) return; // a list may be open
-  const now = JSON.stringify([me, pots, after]);
+  me = r.me; pots = r.pots; after = r.lookingAfter; waiting = r.waiting;
+  // A list may be open: redrawing would shut it. But not for long, or an alarm could stay hidden behind one left open.
+  const active = document.activeElement;
+  if (active?.tagName === 'SELECT' && $('pots').contains(active) && Date.now() - focused < 15000) return;
+  const now = JSON.stringify([me, pots, after, waiting]);
   if (now === shown) return;
   shown = now;
+  // What's being typed or chosen, and where, must survive the redraw.
+  const kept = [...$('pots').querySelectorAll('input[id], select[id]')].map((e) => [e.id, e.value]);
+  const focus = active?.id, caret = active?.tagName === 'INPUT' && active.type !== 'number' ? [active.selectionStart, active.selectionEnd] : null;
   $('people').replaceChildren(...me.map((m) => el('p', {}, el('b', {}, m.label), ` ${coins(m.balance)} TEST`, m.maturing ? el('span', { className: 'muted' }, ` (${coins(m.maturing)} just mined, ready in under a minute)`) : null, el('span', { className: 'muted' }, ` ${short(m.address)}`))));
   for (const id of ['acct', 'sendTo']) {
     if (document.activeElement === $(id)) continue;
@@ -219,12 +246,17 @@ async function refresh() {
   $('share').hidden = me.length < 2;
   $('pots').replaceChildren(...(pots.length ? pots.map(potCard) : [el('p', { className: 'muted' }, 'None yet. Open the first one above.')]));
   for (const [id, v] of kept) if ($(id) && !$(id).readOnly) $(id).value = v;
-  if (focus && $('pots').contains($(focus))) $(focus).focus();
+  if (focus && $(focus) && document.activeElement !== $(focus)) { $(focus).focus({ preventScroll: true }); if (caret && $(focus).setSelectionRange) $(focus).setSelectionRange(...caret); }
   if (kind) for (const s of $('form').querySelectorAll('select')) for (const o of s.options) { const m = me.find((x) => x.address === o.value); if (m) o.textContent = `${m.label} (${coins(m.balance - m.maturing)})`; }
 }
 $('friends').onclick = () => run($('friends'), async () => {
   for (const label of ['Alice', 'Bob', 'Carol']) if (!me.some((m) => m.label === label)) await api('/api/wallet/new', { label });
-}, 'Made Alice, Bob and Carol. Now give them some coins.').then(() => { if (kind) choose(kind); });
+}, 'Made Alice, Bob and Carol. Now give them some coins.').then(() => {
+  if (!kind) return;
+  const typed = [...$('form').elements].filter((e) => e.name).map((e) => [e.name, e.value]);
+  choose(kind);
+  for (const [n, v] of typed) if (v) $('form').elements[n].value = v;
+});
 $('share').onclick = () => run($('share'), async () => {
   for (const m of me.slice(1)) await api('/api/wallet/send', { from: me[0].address, to: m.address, amount: '3', fee: '0.0001', memo: '' });
 }, 'Sent. They have it once it\'s in a block, in a few seconds.');

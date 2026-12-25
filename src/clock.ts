@@ -6,8 +6,12 @@ export interface Moment { height: number; time: number }
 /** The block a step would be in. `work(h)`: all the mining work in the chain up to block h (h is below `height`). */
 export interface Now extends Moment { work(h: number): bigint }
 
-/** What counts as the usual amount of work per block: the average over this many blocks (a day) before the wait began. */
-export const USUAL_OVER = 17_280;
+/**
+ * What counts as the usual work per block: the highest of the averages over the ten minutes, hour and day of blocks before
+ * the wait began. The day alone would lag behind a network that is growing fast, and somebody could bring the short ones
+ * down by mining easy blocks first.
+ */
+const USUAL_OVER = [120, 720, 17_280];
 /** A wait needs at least this part of the work the network would usually do in that time. */
 const WORK_PART = 4n;
 
@@ -31,9 +35,15 @@ const workSince = (from: Moment, now: Now) => (now.height > from.height ? now.wo
 
 function workNeeded(from: Moment, now: Now, seconds: number): bigint {
   const last = from.height - 1;
-  const first = Math.max(0, last - USUAL_OVER);
-  if (last <= first) return 0n;
-  return ((now.work(last) - now.work(first)) * BigInt(Math.floor(seconds / TARGET_BLOCK_TIME))) / (BigInt(last - first) * WORK_PART);
+  const blocks = BigInt(Math.floor(seconds / TARGET_BLOCK_TIME));
+  let most = 0n;
+  for (const n of USUAL_OVER) {
+    const first = Math.max(0, last - n);
+    if (last <= first) break;
+    const need = ((now.work(last) - now.work(first)) * blocks) / (BigInt(last - first) * WORK_PART);
+    if (need > most) most = need;
+  }
+  return most;
 }
 
 /** About how many seconds are left, for showing. 0 once it's over. */

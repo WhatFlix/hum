@@ -1368,6 +1368,7 @@ async function loadWallet() {
   const seen = new Map();
   for (const v of views) for (const t of [...v.pending, ...v.history]) seen.set(t.txid, t);
   S.activity = [...seen.values()].map((t) => {
+    if (t.step) return { ...t, delta: -(t.amount + t.fee), kind: t.step }; // coins in a pot have left the balance
     const inc = S.my.has(t.to) ? t.amount : 0;
     const out = S.my.has(t.from) ? t.amount + t.fee : 0;
     const kind = t.from === 'coinbase' ? (t.height === 0 ? 'carry' : 'mint') : inc && out ? 'self' : inc ? 'recv' : 'send';
@@ -1386,7 +1387,7 @@ async function loadWallet() {
 }
 
 function renderFeed() {
-  const titles = { mint: 'Block reward', carry: 'Carried over to the new chain', recv: 'Received', send: 'Sent', self: 'Moved between your addresses' };
+  const titles = { mint: 'Block reward', carry: 'Carried over to the new chain', recv: 'Received', send: 'Sent', self: 'Moved between your addresses', open: 'Opened a pot', put: 'Put into a pot', take: 'Settled a pot', rules: 'Changed the protection', ask: 'Asked to send more than the limit', finish: 'Big payment left', stop: 'Stopped a payment', rescue: 'Moved to the safe place', inherit: 'Took over an account', here: 'Said you\'re still here' };
   const icons = { carry: '⇪', mint: '⬢', recv: '↓', send: '↑', self: '⇄' };
   const items = S.activity.slice(0, 60);
   const st = S.stats;
@@ -1396,9 +1397,9 @@ function renderFeed() {
       <div class="v num in">+${coins(st.earned24h, 2)}<small>today</small></div></div>` : '';
   $('feed').innerHTML = summary + (items.length ? items.map((t) => `
     <div class="item" data-tx="${t.txid}">
-      <div class="ico ${t.kind === 'carry' ? 'self' : t.kind}">${icons[t.kind]}</div>
+      <div class="ico ${t.step || t.kind === 'carry' ? 'self' : t.kind}">${icons[t.kind] ?? '◈'}</div>
       <div><div class="t">${titles[t.kind]}${t.height === null ? '<span class="tag c">PENDING</span>' : ''}</div>
-        <div class="d">${t.kind === 'carry' ? 'same coins, fresh chain' : t.kind === 'mint' ? `block #${t.height}` : t.kind === 'send' ? 'to ' + esc(who(t.to, 8)) : t.kind === 'recv' ? 'from ' + esc(who(t.from, 8)) : 'fee only'}${t.memo ? ' · “' + esc(t.memo) + '”' : ''}</div></div>
+        <div class="d">${t.kind === 'carry' ? 'same coins, fresh chain' : t.kind === 'mint' ? `block #${t.height}` : t.kind === 'send' ? 'to ' + esc(who(t.to, 8)) : t.kind === 'recv' ? 'from ' + esc(who(t.from, 8)) : t.step && t.amount ? 'waits in the pot' : 'fee only'}${t.memo ? ' · “' + esc(t.memo) + '”' : ''}</div></div>
       <div class="v num ${t.delta >= 0 ? 'in' : 'out'}">${t.delta >= 0 ? '+' : '−'}${coins(Math.abs(t.delta), 4)}<small>${t.time ? ago(t.time) : 'waiting for a block'}</small></div>
     </div>`).join('') : (summary ? '' : '<div class="empty">No activity yet — start mining!</div>'));
 }

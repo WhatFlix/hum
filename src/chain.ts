@@ -790,7 +790,7 @@ export class Chain {
     }
     this.refill(pending);
     if (old.length > 0) {
-      const reversed = old.flatMap((o) => o.txs.slice(1).map((tx) => ({ tx, height: o.height })))
+      const reversed = old.flatMap((o) => o.txs.slice(1).filter((tx) => tx.step === undefined).map((tx) => ({ tx, height: o.height })))
         .filter(({ tx }) => { const id = txId(tx); return !this.txIndex.has(id) && !this.mempool.has(id); });
       try { this.onReorg({ fork, depth: old.length, reversed }); } catch (e: any) { console.error(`Reorg report failed: ${e?.message ?? e}`); }
     }
