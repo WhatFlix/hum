@@ -76,7 +76,7 @@
   .grid { display: grid; grid-template-columns: repeat(12, 1fr); gap: 18px; }
   .c4 { grid-column: span 4; } .c5 { grid-column: span 5; } .c6 { grid-column: span 6; } .c7 { grid-column: span 7; } .c8 { grid-column: span 8; } .c12 { grid-column: span 12; }
   @media (max-width: 1000px) { .grid > * { grid-column: span 12 !important; } }
-  @media (max-width: 1240px) { header { flex-wrap: wrap; gap: 12px; } .search { width: 100%; order: 9; } }
+  @media (max-width: 1620px) { header { flex-wrap: wrap; gap: 12px; } .search { width: 100%; order: 9; } }
 
   .card {
     position: relative; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 20px;
@@ -138,6 +138,7 @@
     nav button.on { background: rgba(var(--acc),.16); color: var(--accent2); }
     main { padding: 16px 16px 110px; }
     .grid { gap: 14px; }
+    @media (max-width: 375px) { nav { left: 4px; right: 4px; padding: 5px 3px; } nav button { font-size: 11px; padding: 10px 1px; } }
     .stats { gap: 14px; }
     .card { padding: 16px; }
     .bal-big { font-size: 34px; }
@@ -366,6 +367,11 @@
   .words div::before { content: counter(w) "."; color: var(--dim); font-weight: 500; margin-right: 6px; display: inline-block; min-width: 22px; }
   .warnbox { padding: 12px 14px; border-radius: 12px; background: rgba(251,113,133,.08); border: 1px solid rgba(251,113,133,.3); font-size: 13px; margin: 10px 0 14px; }
   .quiz label { display: block; margin: 10px 0; } .quiz input { width: 100%; }
+  textarea.phrase.plain { font-family: inherit; color: inherit; margin-bottom: 12px; }
+  .drop { border: 2px dashed var(--line2); border-radius: 12px; padding: 16px; text-align: center; margin: 4px 0 14px; } .drop.over { border-color: rgb(var(--acc)); }
+  .drop input { width: 100%; min-width: 0; } @media (hover: none) { .drop .hint-drop { display: none; } }
+  .seal { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; padding: 12px 4px; border-bottom: 1px solid var(--line); }
+  .seal > div:first-child { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; } .seal small { display: block; color: var(--muted); }
   textarea.phrase { width: 100%; min-height: 110px; resize: vertical; padding: 12px; border-radius: 12px; background: var(--raise); border: 1px solid var(--line2); font: 14px/1.6 var(--mono); }
   .tag.safe { background: rgba(74,222,128,.12); color: var(--good); } .tag.old { background: rgba(251,113,133,.12); color: var(--bad); }
 </style>
@@ -377,6 +383,7 @@
     <button data-view="dash" class="on"><span class="full">Dashboard</span><span class="short">Home</span></button>
     <button data-view="wallet">Wallet</button>
     <button data-view="shop">Shop</button>
+    <button data-view="seal">Seal</button>
     <button data-view="explorer">Explorer</button>
     <button data-view="network">Network</button>
     <button data-view="me">Me</button>
@@ -617,6 +624,39 @@
     </div>
   </section>
 
+  <!-- ============ SEAL ============ -->
+  <section class="view" id="v-seal">
+    <div class="grid">
+      <div class="card c7">
+        <h2>Seal something</h2>
+        <p class="muted" style="margin:0 0 14px">Prove later that a photo, song, contract or prediction already existed today, without showing it to anyone. The file stays on this device. Only a fingerprint nobody can read goes into the chain.</p>
+        <form id="sealForm">
+          <label>A file</label>
+          <div class="drop" id="sealDrop"><input type="file" id="sealFile" aria-label="File to seal"><div class="muted hint-drop" id="sealPicked">or drop it here</div></div>
+          <label>Or a message<textarea class="phrase plain" id="sealText" placeholder="e.g. I predict that…"></textarea></label>
+          <button class="btn primary" id="sealBtn">🔏 Seal it</button>
+          <div class="msg" id="sealMsg">It costs a fee of 0.0001 GROAT, and can never be erased.</div>
+        </form>
+      </div>
+      <div class="card c5">
+        <h2>Check a seal</h2>
+        <form id="checkForm">
+          <label>Seal code<textarea class="phrase plain" id="ckCode" spellcheck="false" autocomplete="off" style="min-height:74px" placeholder="Paste the code, or the whole message it came in"></textarea></label>
+          <label>The file</label>
+          <div class="drop" id="ckDrop"><input type="file" id="ckFile" aria-label="File to check"><div class="muted hint-drop" id="ckPicked">or drop it here</div></div>
+          <label>Or the message, exactly as it was sealed<textarea class="phrase plain" id="ckText" style="min-height:74px"></textarea></label>
+          <button class="btn ghost" id="ckBtn">Check</button>
+          <div class="msg" id="ckMsg" role="status"></div>
+        </form>
+      </div>
+      <div class="card c12">
+        <h2>Your seals</h2>
+        <div id="seals"></div>
+        <p class="hint" style="margin:12px 0 0">Keep the original file, unchanged, and its proof somewhere safe. Without both, a seal proves nothing. Keep a seal's code to yourself until you want to show the original, because anyone who has it can test guesses. A seal shows that something existed by then. It doesn't show who made it, or that nothing else was sealed. Its date is as trustworthy as the Groat network, which is still small.</p>
+      </div>
+    </div>
+  </section>
+
   <!-- ============ EXPLORER ============ -->
   <section class="view" id="v-explorer">
     <div class="grid">
@@ -729,6 +769,7 @@
 <div id="toasts"></div>
 <div class="tip-box" id="tipBox"></div>
 
+<script src="/seal.js"></script>
 <script>
 const $ = (id) => document.getElementById(id);
 const COIN = 1e8;
@@ -871,6 +912,14 @@ function dur(s) {
 }
 const now = () => Date.now() / 1000;
 const ago = (t) => dur(now() - t) + ' ago';
+/** Phones reach the dashboard over plain http, where browsers offer no clipboard: there the old way still works. */
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { /* the old way */ }
+  const t = document.createElement('textarea');
+  t.value = text; t.readOnly = true; t.style.cssText = 'position:fixed;top:0;left:0;opacity:0';
+  document.body.append(t); t.select();
+  try { return document.execCommand('copy'); } catch { return false; } finally { t.remove(); }
+}
 const when = (t) => new Date(t * 1000).toLocaleString();
 
 async function api(path, body) {
@@ -891,7 +940,7 @@ function show(view) {
 document.querySelectorAll('#nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
 addEventListener('hashchange', () => {
   const v = location.hash.slice(1);
-  if (['dash', 'wallet', 'shop', 'explorer', 'network', 'me'].includes(v)) show(v);
+  if (['dash', 'wallet', 'shop', 'seal', 'explorer', 'network', 'me'].includes(v)) show(v);
 });
 
 // ---------- count-up numbers ----------
@@ -1551,7 +1600,7 @@ document.addEventListener('click', async (e) => {
   }
   if (d.nav) return show(d.nav);
   if (d.close !== undefined) return $('modal').classList.remove('on');
-  if (d.copy) { navigator.clipboard.writeText(d.copy); const t = el.textContent; el.textContent = 'Copied'; setTimeout(() => (el.textContent = t), 1200); return; }
+  if (d.copy) { const t = el.textContent; el.textContent = await copyText(d.copy) ? 'Copied' : "Couldn't copy"; setTimeout(() => (el.textContent = t), 1200); return; }
   if (d.unpeer) { await api('/api/peers/remove', { address: d.unpeer }); S.peers = await api('/api/peers'); return renderNetworkSide(); }
   if (d.go) return showAddress(d.go);
   if (d.block) return showBlock(d.block);
@@ -1646,7 +1695,7 @@ $('installBtn').addEventListener('click', async () => {
 addEventListener('appinstalled', () => { $('installBtn').hidden = true; toast('App installed', 'Open it from your Start menu or home screen', 'recv', '✓'); });
 if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
-show(['dash', 'wallet', 'shop', 'explorer', 'network', 'me'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dash');
+show(['dash', 'wallet', 'shop', 'seal', 'explorer', 'network', 'me'].includes(location.hash.slice(1)) ? location.hash.slice(1) : 'dash');
 // ================= BACKUP & RESTORE =================
 const units = (n) => `${Math.floor(n / 1e8)}.${String(n % 1e8).padStart(8, '0')}`;
 const FEE = 10000; // 0.0001 GROAT
@@ -2145,6 +2194,96 @@ async function loadProfile() {
   if (firstLoad && p.name) { $('cName').value = p.name; pickAvatar(p.avatar); nameHint(); }
   celebrate(p);
 }
+
+// ================= SEALS =================
+// The file is read here, in the browser; the node only ever gets its fingerprint.
+function sealSource(fileId, dropId, pickedId, textId, changed) {
+  let file = null;
+  const pick = (f) => { file = f ?? null; $(pickedId).textContent = !file ? 'or drop it here' : $(fileId).files[0] ? '' : file.name; if (file) $(textId).value = ''; changed(); };
+  $(fileId).addEventListener('change', () => pick($(fileId).files[0]));
+  $(textId).addEventListener('input', () => { if (file && $(textId).value) { $(fileId).value = ''; pick(null); } else changed(); });
+  $(dropId).addEventListener('dragover', (e) => { e.preventDefault(); $(dropId).classList.add('over'); });
+  $(dropId).addEventListener('dragleave', () => $(dropId).classList.remove('over'));
+  $(dropId).addEventListener('drop', (e) => { e.preventDefault(); $(dropId).classList.remove('over'); if (!$(fileId).disabled && e.dataTransfer.files[0]) { $(fileId).value = ''; pick(e.dataTransfer.files[0]); } });
+  return { file: () => file, clear() { $(fileId).value = ''; $(textId).value = ''; pick(null); } };
+}
+// A file dropped beside the box would otherwise open in place of the dashboard.
+for (const t of ['dragover', 'drop']) addEventListener(t, (e) => { if (e.dataTransfer?.types.includes('Files')) e.preventDefault(); });
+const fileProblem = (e) => (e?.name === 'NotReadableError' || e?.name === 'NotFoundError' ? 'That file could not be read. Choose it again.' : e.message);
+const reading = (msg) => (p) => { msg.textContent = `Reading the file… ${Math.floor(p * 100)}%`; };
+let SEALS = [], checkRun = 0, sealsLoaded = false;
+const sealDate = (t) => new Date(t * 1000).toLocaleString(undefined, { day: 'numeric', month: 'long', year: 'numeric', hour: '2-digit', minute: '2-digit', timeZoneName: 'short' });
+const toSeal = sealSource('sealFile', 'sealDrop', 'sealPicked', 'sealText', () => {});
+const toCheck = sealSource('ckFile', 'ckDrop', 'ckPicked', 'ckText', () => { checkRun++; $('ckMsg').className = 'msg'; $('ckMsg').textContent = ''; });
+$('ckCode').addEventListener('input', () => { checkRun++; $('ckMsg').className = 'msg'; $('ckMsg').textContent = ''; });
+
+$('sealForm').addEventListener('submit', (e) => { e.preventDefault(); once(e.target, async () => {
+  const msg = $('sealMsg'), file = toSeal.file();
+  msg.className = 'msg';
+  // Whatever is chosen or typed meanwhile would be mistaken for what is being sealed.
+  const inputs = [$('sealFile'), $('sealText')];
+  for (const x of inputs) x.disabled = true;
+  try {
+    if (file && !file.size) throw new Error('That file is empty.');
+    const body = file ? { sha256: await Seal.ofFile(file, reading(msg)), name: file.name } : { text: $('sealText').value };
+    await api('/api/seals', body);
+    msg.className = 'msg ok'; msg.textContent = `Sent: ${file ? file.name : 'your message'}. It's sealed once it's in a block, and its date settles about ten minutes later. Then save its proof below.`;
+    toSeal.clear(); sound.play('send');
+    await loadSeals(); loadProfile();
+  } catch (err) { msg.className = 'msg err'; msg.textContent = fileProblem(err); } finally { for (const x of inputs) x.disabled = false; }
+}); });
+
+$('checkForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const run = ++checkRun, msg = $('ckMsg'), file = toCheck.file(), what = file ? 'file' : 'message';
+  const say = (cls, text) => { if (run === checkRun) { msg.className = 'msg ' + cls; msg.textContent = text; } };
+  try {
+    if (!file && !$('ckText').value.trim()) throw new Error('Add the file or the message too: the code alone only says that something was sealed.');
+    const sha256 = file ? await Seal.ofFile(file, (p) => say('', `Reading the file… ${Math.floor(p * 100)}%`)) : Seal.ofText($('ckText').value);
+    const r = await api('/api/seals/check', { code: $('ckCode').value, sha256 });
+    if (!r.matches) return say('err', `✗ Not the same. This ${what} is not exactly what was sealed. Even one changed letter, or a photo saved again by an app, makes it different.`);
+    if (r.height === null) return say('ok', "✓ It matches, but it isn't in a block yet. Check again in a few seconds.");
+    const place = `Sealed in block #${r.height.toLocaleString()} from ${r.mine ? 'your address' : r.name ? "@" + r.name + "'s address" : r.by}.`;
+    if (!r.settled) return say('ok', `✓ It matches, but its date isn't settled yet. Check again in about ten minutes. ${place}`);
+    say('ok', `✓ It matches. This exact ${what} already existed on ${sealDate(r.time)}. ${place}`);
+  } catch (err) { say('err', fileProblem(err)); }
+});
+
+let sealAt = null;
+async function loadSeals() {
+  const r = await api('/api/seals');
+  SEALS = r.seals; sealAt = r.checkAt; sealsLoaded = true;
+  $('seals').innerHTML = (r.problem ? `<div class="msg err">${esc(r.problem)}</div>` : '') + (SEALS.length ? SEALS.map((s, i) => `<div class="seal">
+      <div><b>${s.text === undefined ? '📄' : '💬'} ${esc(s.text === undefined ? s.name : s.text.length > 90 ? s.text.slice(0, 90) + '…' : s.text)}</b>
+      <small>${s.height !== null ? `${s.settled ? `Sealed ${sealDate(s.time)}` : 'Sealed. Its date is settling, about ten minutes'} · <a data-block="${s.height}">block #${s.height.toLocaleString()}</a>` : s.waiting ? 'Waiting for the next block…' : "Not in your node's chain. If it stays like this, seal it again."}</small></div>
+      ${s.height === null && !s.waiting ? `<button class="btn ghost sm" type="button" data-unseal="${s.txid}">Remove</button>` : ''}
+      <button class="btn ghost sm" type="button" data-copy="${esc(s.code)}">Copy code</button>
+      <button class="btn ghost sm" type="button" data-proof="${i}">Save proof</button></div>`).join('')
+    : '<div class="empty">Nothing sealed yet</div>');
+}
+const showSeals = () => loadSeals().catch(() => { if (!sealsLoaded) $('seals').innerHTML = '<div class="empty">Can\'t reach your node. Your seals will show when it\'s back.</div>'; });
+/** Everything somebody needs to check it, as a small text file to keep with the original. */
+$('seals').addEventListener('click', (e) => {
+  const gone = e.target.dataset?.unseal;
+  if (gone) return void (confirm('Remove this seal and its code from your list?') && api('/api/seals/remove', { txid: gone }).catch((err) => toast('Not removed', err.message)).then(showSeals));
+  const s = SEALS[e.target.dataset?.proof];
+  if (!s) return;
+  const lines = ['GROAT SEAL', '', s.text === undefined ? `What was sealed: ${s.name}` : `What was sealed, between the lines:\n----------\n${s.text}\n----------`,
+    '', `Seal code: ${s.code}`, '', s.settled ? `Sealed by ${new Date(s.time * 1000).toUTCString()}, in block ${s.height}.`
+      : s.height !== null ? `In block ${s.height}. Its date had not settled when this file was saved.` : 'NOT IN THE CHAIN YET when this file was saved. Check in Groat that it got there.',
+    '', 'To check it: open Groat, go to the Seal tab, and give it this code and the ' + (s.text === undefined ? 'original file, unchanged.' : 'message.'),
+    ...(sealAt ? ['Without Groat, if this node runs version 1.6 or newer:', `http://${sealAt}/check#${s.code}`] : []),
+    '', 'Keep the code to yourself until you want to show the original: anyone who has it can test guesses about what was sealed.',
+    "A seal shows that something existed by its date. It doesn't show who made it, that it isn't older, or that nothing else was sealed.", ''];
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([lines.join('\r\n').replace(/\r?\n/g, '\r\n')], { type: 'text/plain' }));
+  a.download = `Groat seal - ${(s.text === undefined ? s.name : 'message').replace(/[^\p{L}\p{N} ._-]/gu, '').slice(0, 60)}.txt`;
+  a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
+});
+const sealsShown = () => $('v-seal').classList.contains('on');
+document.querySelector('#nav button[data-view="seal"]').addEventListener('click', showSeals);
+if (location.hash === '#seal') showSeals();
+setInterval(() => { if (sealsShown() && (!sealsLoaded || SEALS.some((s) => !s.settled && (s.height !== null || s.waiting)))) showSeals(); }, 3000);
 
 loadNames().then(loadProfile);
 poll(); pollHistory();

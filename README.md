@@ -96,12 +96,33 @@ Other commands: `npm test` (the automated checks of Groat's rules: payments, for
 
 - **@names:** claim one on the **Me** tab (3-15 letters, numbers or _, plus an emoji avatar). A claim is a 1 GROAT
   payment to the burn address with the memo `@name 🦊`, so names live on the chain: first claim wins, every node
-  agrees, and people can pay `@name` instead of a 75-character address. Claiming again changes your avatar.
+  agrees, and people can pay `@name` instead of a 77-character address. Claiming again changes your avatar.
   The coins are burned (nobody can spend them), so nobody can grab every name for free. See [src/social.ts](src/social.ts).
 - **Levels and XP:** 10 XP per block mined, 25 per payment sent, 100 per achievement.
-- **Achievements:** 13 to unlock (first block, 10 in a row, night owl, whale, ...). Unlocks pop up with confetti.
+- **Achievements:** 14 to unlock (first block, 10 in a row, night owl, whale, ...). Unlocks pop up with confetti.
 - **Style:** five colour themes and optional sounds, including a soft "mining hum", on the Me tab. These are saved
   per device.
+
+## Seals: prove something existed, without showing it
+
+The **Seal** tab puts a fingerprint of a file or a message into the chain. Later you can prove that a photo, song,
+contract or prediction already existed by that date.
+
+- **Nobody can see what you sealed.** The file never leaves your computer. The fingerprint is mixed with a secret, so
+  nobody can test guesses against the chain. (They can see that your address sealed something, and when.)
+- **Keep two things:** the original, unchanged, and its proof (**Save proof**, a small text file with the seal code).
+  Groat also keeps your codes in `Groat Data/seals.json`, but your 24 words can't bring them back. Keep a
+  code to yourself until you want to show the original: anyone who has it can test guesses.
+- **To check one,** give the code and the original to the Seal tab of any Groat. Someone without Groat can open
+  `http://<a public node>:7778/check`; the file stays on their device, but they're trusting whoever runs that node.
+- **What it doesn't prove:** who made the thing, that it didn't exist earlier, or that nothing else was sealed. Someone
+  can seal several predictions and show only the one that came true.
+- **How far to trust the date:** Groat uses the latest time among the seal's block, the 1,000 before it and the 100 after
+  it, so it's normally up to about ten minutes late, never early, and settles after those 100 blocks. Someone who mines all
+  of those 100 alone could still make a seal look older, back to the last block anyone else mined. On a small network
+  that's possible, above all when nobody else is mining. Don't use a seal where you'd need a solicitor or a notary.
+
+It costs 0.0001 GROAT, paid to whoever mines the block. See [src/seal.ts](src/seal.ts).
 
 ## Mining (memory-hard proof of work)
 

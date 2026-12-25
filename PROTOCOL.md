@@ -1,6 +1,6 @@
 # Groat protocol description
 
-This document describes the rules of the Groat chain, chain id `groat-1`, as implemented in version 1.5.1 of the code. It is meant to be complete enough to write an independent checker without reading that code. If this document and the code disagree, tell the project: one of them is wrong.
+This document describes the rules of the Groat chain, chain id `groat-1`, as implemented in version 1.6.0 of the code. It is meant to be complete enough to write an independent checker without reading that code. If this document and the code disagree, tell the project: one of them is wrong.
 
 Contents:
 
@@ -569,6 +569,7 @@ These give some memos a meaning. They never make a block invalid. This is only a
 
 - **Names.** A payment of at least 1 GROAT to the burn address with the memo `@name` or `@name EMOJI` claims a name. A name has 3 to 15 characters from `a-z`, `0-9` and `_`. There is exactly one space before the emoji. If the text there is not a single emoji, the name still counts, with a standard emoji. The first claim in chain order wins. Each address holds one name at a time. Claiming a new one frees the old one, and anyone may then claim it. Claiming your own name again only changes its emoji.
 - **Stamp cards.** A shop pays itself with the memo `perk new STAMPS MINIMUM REWARD` to start a card, or `perk end ID` to stop one. A customer pays the shop with `perk use ID` to use a full card. ID is the first 12 hex digits of the txid of the offer. A stamp is a payment to the shop by someone else, after the offer, of at least MINIMUM GROAT and at least 0.01 GROAT, whose memo does not start with `perk `. A shop can have 5 cards running.
+- **Seals.** A payment by anyone, of any amount and to any address, with the memo `seal MARK`, where MARK is 64 lower case hex digits. MARK is the SHA-256, in hex, of the ASCII text `groat-seal-1:SECRET:FILE`. SECRET is 32 lower case hex digits, chosen at random. FILE is the SHA-256 of the file in 64 lower case hex digits. A sealed message counts as a file: its UTF-8 bytes, after every CR LF or CR becomes LF, spaces and line breaks at both ends are removed (as ECMAScript `trim` does) and the text is put in Unicode form NFC. The owner proves it with the code `TXID.SECRET` and the file. The program gives as its date the latest header time among the seal's block, the 1,000 before it and the 100 after it, once those 100 exist. Taking the seal's own block is not safe: the rules allow a miner to put an old time on it (section 10).
 - **Mottoes.** The memo of a mining reward may carry a short text by the miner. The program writes at most 60 characters.
 
 Memos and mottoes come from strangers. Clean them before showing them on a screen.
