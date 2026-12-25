@@ -20,7 +20,7 @@ Groat is an experiment in starting from where things are now: post-quantum signa
 Groat uses an **account model**, as Ethereum does, rather than Bitcoin's unspent outputs. Each address has a balance and a nonce.
 
 - **Keys.** A wallet key pair is ML-DSA-65 (FIPS 204). Public keys are 1,952 bytes and signatures 3,309 bytes.
-- **Addresses.** An address is `groat` followed by the hex of SHA-256(public key) and a 4-byte checksum: 75 characters. The checksum catches typing mistakes. Coins can be sent to an address before its public key has ever appeared on the chain.
+- **Addresses.** An address is `groat` followed by the hex of SHA-256(public key) and a 4-byte checksum: 77 characters. The checksum catches typing mistakes. Coins can be sent to an address before its public key has ever appeared on the chain.
 - **Payments.** A payment names the sender's public key, the recipient address, the amount and fee in base units (1 GROAT = 100,000,000 units), the sender's nonce, and an optional memo of up to 80 characters. The signature covers all of these plus the chain id, so a payment cannot be replayed on another Groat chain.
 - **Replay protection.** A payment is valid only if its nonce equals the number of payments the sender has already made. The same signed payment can therefore be included at most once.
 - **Transaction id.** The id is SHA-256 of the signed fields, not of the signature, so nobody can change a payment's id by tweaking its signature.
@@ -104,7 +104,7 @@ Nodes talk to each other over HTTP with JSON messages, by default on port 7778. 
 
 ## 8. Names and mottoes
 
-Anyone can claim a name like `@nova` by paying at least 1 GROAT to a burn address that nobody holds a key for, with the name in the memo. The first valid claim in the chain wins, and the burned coins are gone forever, which makes hoarding names expensive. Names are 3 to 15 characters from `a–z`, `0–9` and `_`. Wallets then let people pay `@nova` instead of a 75-character address.
+Anyone can claim a name like `@nova` by paying at least 1 GROAT to a burn address that nobody holds a key for, with the name in the memo. The first valid claim in the chain wins, and the burned coins are gone forever, which makes hoarding names expensive. Names are 3 to 15 characters from `a–z`, `0–9` and `_`. Wallets then let people pay `@nova` instead of a 77-character address.
 
 A miner can also strike a motto of up to 60 characters into the blocks they find, as old coins carried words around the edge. It sits in the memo of the block's reward, which the rules have always allowed, costs nothing, and can't be erased.
 

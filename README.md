@@ -9,6 +9,7 @@ no pre-mine, no sale. Every GROAT that will ever exist is mined, 0.5 per block, 
 did not carry over.
 
 How it works, the numbers behind it and its known limits: [the Groat whitepaper](WHITEPAPER.md).
+The exact rules, enough to write your own checker: [the protocol description](PROTOCOL.md).
 
 **Get it:** on Windows, download **Groat-Windows.zip** from the [latest release](https://github.com/WhatFlix/hum/releases/latest),
 unzip it and double-click **Start Groat**. Nothing else to install: Node.js comes built in. On Mac and Linux, install
