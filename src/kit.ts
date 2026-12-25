@@ -4,7 +4,7 @@
 // Print them from the browser (Ctrl+P), or "Save as PDF" to send.
 import { COIN, COIN_NAME, TICKER } from './config.ts';
 
-export const DOWNLOAD_URL = 'https://github.com/WhatFlix/hum/releases/latest/download/Groat.zip';
+export const DOWNLOAD_URL = 'https://github.com/WhatFlix/groat/releases/latest/download/Groat.zip';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 const coins = (u: number) => (u / COIN).toFixed(8).replace(/\.?0+$/, '');

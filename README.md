@@ -11,10 +11,10 @@ did not carry over.
 How it works, the numbers behind it and its known limits: [the Groat whitepaper](WHITEPAPER.md).
 The exact rules, enough to write your own checker: [the protocol description](PROTOCOL.md).
 
-**Get it:** on Windows, download **Groat-Windows.zip** from the [latest release](https://github.com/WhatFlix/hum/releases/latest),
+**Get it:** on Windows, download **Groat-Windows.zip** from the [latest release](https://github.com/WhatFlix/groat/releases/latest),
 unzip it and double-click **Start Groat**. Nothing else to install: Node.js comes built in. On Mac and Linux, install
 [Node.js](https://nodejs.org) 24.7 or newer, download **Groat.zip** and double-click **Start Groat.command**.
-Just want a wallet on your phone? Open **https://whatflix.github.io/hum/** and connect it to a friend's node.
+Just want a wallet on your phone? Open **https://whatflix.github.io/groat/** and connect it to a friend's node.
 
 **Check your download.** Every release lists the SHA-256 fingerprint of each zip. Compare it with yours before
 unzipping: in PowerShell `Get-FileHash .\Groat-Windows.zip`, on a Mac `shasum -a 256 Groat.zip`. If they
@@ -251,14 +251,17 @@ lives on the phone: its keys are made in the phone's browser and never leave it.
 
 A browser keeps a web wallet with the exact address it was opened from. A tunnel's link changes whenever the PC
 restarts, so a wallet opened from the tunnel itself would seem to vanish after every power cut. So the pocket
-wallet also lives at one address that never changes, **https://whatflix.github.io/hum/** (a static copy built by
+wallet also lives at one address that never changes, **https://whatflix.github.io/groat/** (a static copy built by
 `npm run pocket-site` into `docs/` and served by GitHub Pages), and talks to your node from there:
 
-- The dashboard's code opens `https://whatflix.github.io/hum/#node=<your tunnel link>`: the home connects to
+- The dashboard's code opens `https://whatflix.github.io/groat/#node=<your tunnel link>`: the home connects to
   your node and remembers it. Keys are saved with the home's address, on the phone, and never move.
 - **Link changed?** Scan the dashboard's new code, or in the wallet tap ⚙ → Node → Change node → 📷 Scan the
   node's code (do this inside the Home Screen app on an iPhone, since it keeps its own storage). Same wallet,
   no 24 words needed.
+- **The old address**, `https://whatflix.github.io/hum/` (Groat's earlier name), still opens the same wallet. A copy
+  stays there for Home Screen icons and for links made by 1.3.0 and earlier. Don't create a repository called
+  `hum`: that would stop GitHub forwarding old project and download links here.
 - The home is only code: it can't see your keys' secrets or your coins, and a node only shows balances and passes
   on payments you sign. It only connects to https nodes of this chain, and asks before switching to another node.
 - Nodes let any web page read the public wallet API and hand over signed payments (`/wallet/api/*`,
