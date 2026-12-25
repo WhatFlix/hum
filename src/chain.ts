@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BLOCK_VERSION, CHECKPOINTS, COINBASE_MATURITY, EMA_HALFLIFE, EMA_MAX_GAP, MAX_REORG_DEPTH, UPGRADE_HEIGHT,
   CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, TICKER, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
-  MAX_MEMO_LENGTH, MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME,
+  MAX_MEMO_LENGTH, MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME, TEST_CHAIN,
 } from './config.ts';
 import { addressFromPublicKey, BURN_ADDRESS, isValidAddress } from './crypto.ts';
 import {
@@ -13,6 +13,7 @@ import {
   type Block, type BlockHeader,
 } from './block.ts';
 import { BlockStore, IdIndex, LocList, OldBlock, type Loc } from './compact.ts';
+import { applyPot, parseStep, type Moment, type Pot } from './pots.ts';
 import { checkTx, COINBASE, normalizeTx, txId, type Tx } from './tx.ts';
 
 export interface Account {
@@ -20,7 +21,14 @@ export interface Account {
   nonce: number;
 }
 
-type Overlay = Map<string, Account>;
+/** Accounts and pots as they are after some transactions that aren't in the chain yet. */
+class Overlay extends Map<string, Account> {
+  readonly pots = new Map<string, Pot>();
+}
+/** What a block changed, as it was before (null: wasn't there). */
+class Undo extends Map<string, Account | null> {
+  readonly pots = new Map<string, Pot | null>();
+}
 
 export const MAX_BITS = targetToBits(MAX_TARGET);
 /** Difficulty of the genesis block and the first retarget window. */
@@ -53,7 +61,7 @@ export interface GenesisSpec {
 export const GENESIS_FILE = join(dirname(fileURLToPath(import.meta.url)), '..', 'genesis.json');
 
 function loadGenesisSpec(): GenesisSpec {
-  if (!existsSync(GENESIS_FILE)) return { chainId: CHAIN_ID, time: GENESIS_TIME, message: GENESIS_MESSAGE, allocations: [] };
+  if (TEST_CHAIN || !existsSync(GENESIS_FILE)) return { chainId: CHAIN_ID, time: GENESIS_TIME, message: GENESIS_MESSAGE, allocations: [] };
   const spec = JSON.parse(readFileSync(GENESIS_FILE, 'utf8')) as GenesisSpec;
   if (spec.chainId !== CHAIN_ID) throw new Error(`genesis.json is for chain "${spec.chainId}", but this code runs "${CHAIN_ID}"`);
   if (!isU32(spec.time) || typeof spec.message !== 'string' || !Array.isArray(spec.allocations)) throw new Error('genesis.json is malformed');
@@ -68,7 +76,7 @@ function makeGenesis(spec: GenesisSpec): { block: Block; overlay: Overlay } {
     { from: COINBASE, to: BURN_ADDRESS, amount: 0, fee: 0, nonce: 0, memo: spec.message, sig: '' },
     ...spec.allocations.map((a, i) => ({ from: COINBASE, to: a.to, amount: a.amount, fee: 0, nonce: i + 1, memo: a.memo ?? '', sig: '' })),
   ];
-  const overlay: Overlay = new Map();
+  const overlay: Overlay = new Overlay();
   for (const tx of txs.slice(1)) {
     const prev = overlay.get(tx.to)?.balance ?? 0;
     overlay.set(tx.to, { balance: prev + tx.amount, nonce: 0 });
@@ -175,6 +183,8 @@ export class Chain {
   readonly blocks: Block[] = [];
   private readonly store = new BlockStore({ blocks: this.blocks, bodyFromDisk: (h) => this.readBody(this.fileEnd[h - 1], this.fileEnd[h], this.store.hash(h)) });
   readonly accounts = new Map<string, Account>();
+  /** pot id (the transaction that opened it) → the pot */
+  readonly pots = new Map<string, Pot>();
   readonly mempool = new Map<string, Tx>();
   /** txid → where it was mined */
   readonly txIndex = new IdIndex<Loc>((l) => l, (l) => l, (l) => (this.blocks[l.height] instanceof OldBlock ? this.store.idAt(l) : txId(this.txAt(l.height, l.index)!)));
@@ -185,7 +195,7 @@ export class Chain {
   /** cumulative expected hashes up to each height; the chain with the most work wins */
   readonly work: bigint[] = [];
   /** per block: the accounts it changed and their values before it, so it can be undone */
-  private readonly undo: (Map<string, Account | null> | undefined)[] = [];
+  private readonly undo: (Undo | undefined)[] = [];
   /** Undo records below this height are freed: we never go back further than maxReorgDepth. */
   private undoFrom = 0;
   /** Blocks below this height, which can never be undone any more, are kept in compact form (see compact.ts). */
@@ -358,8 +368,13 @@ export class Chain {
     return overlay.get(address) ?? this.accounts.get(address) ?? { balance: 0, nonce: 0 };
   }
 
+  /** When a transaction accepted now would count as happening: in the next block. */
+  private nextMoment(): Moment {
+    return { height: this.height + 1, time: Math.max(now(), this.earliestTime()) };
+  }
+
   /** Applies a normal (non-coinbase) tx to the overlay. Returns an error or null. */
-  private applyTx(tx: Tx, overlay: Overlay): string | null {
+  private applyTx(tx: Tx, overlay: Overlay, at: Moment = this.nextMoment()): string | null {
     if (tx.from === COINBASE) return 'coinbase not allowed here';
     if (!this.verified.has(tx)) {
       const err = checkTx(tx);
@@ -367,17 +382,30 @@ export class Chain {
       this.verified.add(tx);
     }
     const fromAddr = addressFromPublicKey(tx.from);
+    if (tx.pot !== undefined && tx.to !== fromAddr) return 'a pot step must be addressed to its sender';
     const sender = { ...this.account(fromAddr, overlay) };
     if (tx.nonce !== sender.nonce) return `bad nonce (expected ${sender.nonce}, got ${tx.nonce})`;
     const cost = tx.amount + tx.fee;
     if (!Number.isSafeInteger(cost) || sender.balance < cost) return 'insufficient funds';
     if (sender.balance - this.maturing(fromAddr) < cost) return `freshly mined coins can't be spent for ${COINBASE_MATURITY} blocks (about ${Math.round(COINBASE_MATURITY * TARGET_BLOCK_TIME / 60)} minutes)`;
+    let paid: [string, number][] = [[tx.to, tx.amount]];
+    if (tx.pot !== undefined) {
+      const step = parseStep(tx.pot);
+      if (typeof step === 'string') return step;
+      const id = step.do === 'open' ? txId(tx) : step.pot;
+      const done = applyPot(step, fromAddr, tx.amount, overlay.pots.get(id) ?? this.pots.get(id), at);
+      if (typeof done === 'string') return done;
+      overlay.pots.set(id, done.pot);
+      paid = done.pay;
+    }
     sender.balance -= cost;
     sender.nonce += 1;
     overlay.set(fromAddr, sender);
-    const recipient = { ...this.account(tx.to, overlay) };
-    recipient.balance += tx.amount;
-    overlay.set(tx.to, recipient);
+    for (const [to, amount] of paid) {
+      const recipient = { ...this.account(to, overlay) };
+      recipient.balance += amount;
+      overlay.set(to, recipient);
+    }
     return null;
   }
 
@@ -412,10 +440,10 @@ export class Chain {
     if (coinbase.from !== COINBASE || checkTx(coinbase)) return 'first transaction must be a valid coinbase';
     if (coinbase.nonce !== height) return 'coinbase nonce must equal block height';
 
-    const overlay: Overlay = new Map();
+    const overlay: Overlay = new Overlay();
     let fees = 0;
     for (const [i, tx] of rest.entries()) {
-      const err = this.applyTx(tx, overlay);
+      const err = this.applyTx(tx, overlay, { height, time: header.time });
       if (err) return `transaction ${i + 1}: ${err}`;
       fees += tx.fee;
     }
@@ -455,10 +483,14 @@ export class Chain {
 
   /** `saved`: how many bytes the block takes in blocks.jsonl (0 for genesis and while loading). */
   private commit(block: Block, overlay: Overlay, saved: number) {
-    const undo = new Map<string, Account | null>();
+    const undo = new Undo();
     for (const [address, account] of overlay) {
       undo.set(address, this.accounts.get(address) ?? null);
       this.accounts.set(address, account);
+    }
+    for (const [id, pot] of overlay.pots) {
+      undo.pots.set(id, this.pots.get(id) ?? null);
+      this.pots.set(id, pot);
     }
     this.undo.push(undo);
     this.freeUndo();
@@ -636,6 +668,10 @@ export class Chain {
       if (previous) this.accounts.set(address, previous);
       else this.accounts.delete(address);
     }
+    for (const [id, previous] of undo.pots) {
+      if (previous) this.pots.set(id, previous);
+      else this.pots.delete(id);
+    }
     this.supply -= blockReward(block.height);
     for (const tx of block.txs) {
       this.txIndex.delete(txId(tx));
@@ -765,7 +801,7 @@ export class Chain {
 
   /** Drops mempool txs that no longer apply (spent nonce, not enough funds). */
   private pruneMempool() {
-    const overlay: Overlay = new Map();
+    const overlay: Overlay = new Overlay();
     for (const [id, tx] of this.mempool) {
       if (this.applyTx(tx, overlay)) this.mempool.delete(id);
     }
@@ -800,7 +836,7 @@ export class Chain {
         return { error: `too many unconfirmed payments from this address (${MAX_PENDING_PER_SENDER}); wait for the next block` };
       }
     }
-    const overlay: Overlay = new Map();
+    const overlay: Overlay = new Overlay();
     for (const pending of this.mempool.values()) this.applyTx(pending, overlay);
     const err = this.applyTx(tx, overlay);
     if (err) return { error: err };
@@ -820,7 +856,7 @@ export class Chain {
 
   /** Next nonce to use for `address`, counting its transactions already waiting in the mempool. */
   pendingNonce(address: string): number {
-    let nonce = this.account(address, new Map()).nonce;
+    let nonce = this.account(address, new Overlay()).nonce;
     for (const tx of this.mempool.values()) if (addressFromPublicKey(tx.from) === address) nonce++;
     return nonce;
   }
@@ -831,7 +867,7 @@ export class Chain {
   createTemplate(minerAddress: string, forPhone = false, motto = ''): MiningTemplate | { error: string } {
     if (!isValidAddress(minerAddress)) return { error: 'invalid miner address' };
     const height = this.height + 1;
-    const overlay: Overlay = new Map();
+    const overlay: Overlay = new Overlay();
     const included: Tx[] = [];
     let fees = 0;
     // Each sender's payments must go in nonce order, so pick the best-paying next payment among senders.
