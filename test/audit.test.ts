@@ -17,13 +17,14 @@ import { Pool } from '../src/pool.ts';
 import { recentSales } from '../src/sales.ts';
 import { meetsTarget, powHashBytes, serializeHeader } from '../src/block.ts';
 import { Follower } from '../src/follow.ts';
-import { add, cleanupAll, grow, makeBlock, pay, tempChain, tempDir, who } from './helpers.ts';
+import { add, cleanupAll, grow, makeBlock, mustEnd, pay, tempChain, tempDir, who } from './helpers.ts';
 
 const nodes: ChildProcess[] = [];
-const servers: { close(): void }[] = [];
+const servers: { close(): void; closeAllConnections(): void }[] = [];
 after(async () => {
-  for (const s of servers) s.close();
-  await Promise.all(nodes.map((n) => n.exitCode !== null ? null : new Promise((r) => { n.once('exit', r); n.kill(); })));
+  mustEnd(() => nodes.filter((n) => n.exitCode === null && n.signalCode === null).map((n) => `node ${n.pid}`));
+  for (const s of servers) { s.close(); s.closeAllConnections(); } // a node waiting for the next block holds its connection
+  await Promise.all(nodes.map((n) => n.exitCode !== null || n.signalCode !== null ? null : new Promise((r) => { n.once('exit', r); n.kill(); })));
   cleanupAll();
 });
 const read = (f: string) => readFileSync(fileURLToPath(new URL(`../${f}`, import.meta.url)), 'utf8');

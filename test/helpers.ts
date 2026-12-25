@@ -22,6 +22,17 @@ export function cleanupAll() {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 }
 
+/**
+ * For a file's `after`: if something still keeps the file from ending a minute later, fails and says what it is,
+ * rather than leaving the whole run to hit its time limit without a word. Never keeps the file open itself.
+ */
+export function mustEnd(alive: () => string[] = () => []) {
+  setTimeout(() => {
+    console.error(`still open a minute after the last test: ${[...process.getActiveResourcesInfo(), ...alive()].join(', ')}`);
+    process.exit(1);
+  }, 60_000).unref();
+}
+
 export function tempChain(dir = tempDir()): Chain {
   return new Chain(dir);
 }
