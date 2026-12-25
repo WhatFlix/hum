@@ -5,6 +5,7 @@
 // It keeps the chain and passes blocks and payments on, on one public port (7778). It has no wallet, no miner, no
 // dashboard and no settings: there is nothing on it to steal, and anyone breaking in could at worst switch it off.
 // server/setup.sh installs it on a new Ubuntu or Debian server.
+import { refuseOtherChain } from './paths.ts';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { homedir } from 'node:os';
@@ -26,6 +27,7 @@ const { values: args } = parseArgs({
   },
 });
 const dir = resolve(args.data!);
+refuseOtherChain(dir);
 // Two programs writing one chain file would damage it, and a wallet has no business on a public server.
 if (['wallet.json', 'wallet.json.bak'].some((f) => existsSync(join(dir, f)))) {
   console.error(`${dir} holds a wallet. A public node needs a folder of its own: choose another with --data.`);

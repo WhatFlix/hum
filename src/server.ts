@@ -5,7 +5,7 @@ import { copyDurable, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { ADDRESS_PREFIX, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, MAX_PENDING_PER_SENDER, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { ADDRESS_PREFIX, STEPS, TEST_CHAIN, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, MAX_PENDING_PER_SENDER, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { blockReward, Chain } from './chain.ts';
 import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
@@ -26,6 +26,9 @@ import { Watch } from './watch.ts';
 import { counterSign, inviteSheet } from './kit.ts';
 import { checkOffer, confirmationsFor, endMemo, offerMemo, PerkIndex } from './perks.ts';
 import { isSale, recentSales } from './sales.ts';
+import { waitLeft } from './clock.ts';
+import { betTerms, dealTerms, groupTerms, parseStep, tooLate, wayBlocked, type Pot, type Step } from './pots.ts';
+import { checkRules, DEFAULT_RULES, leaving, OVER_LIMIT, roomLeft, rulesOf, settles as endsAsked, STOP_FEE, type Asked } from './safe.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({
@@ -204,9 +207,9 @@ function shopView(tx: Tx, height?: number) {
   return { txid: txId(tx), height: height ?? null, time: height === undefined ? null : chain.blocks[height].header.time, from, fromName: names.nameOf(from)?.name ?? null, amount: tx.amount, memo: tx.memo };
 }
 
-function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}) {
+function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}, step?: Step) {
   if (wallet.locked) throw new LockedError();
-  const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
+  const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: step && endsAsked(step) ? 0 : chain.pendingNonce(key.address), memo, ...(step ? { step: JSON.stringify(step) } : {}) }, key);
   keep(txId(tx)); // before it's sent: see SealBook.make
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
@@ -226,6 +229,105 @@ function loadSeeds(): string[] {
   } catch {
     return [];
   }
+}
+/** Browsers share cookies between ports, so signing in to one chain would sign a phone out of the other. */
+const SESSION_COOKIE = TEST_CHAIN ? 'clc_session_test' : 'clc_session';
+
+// ---- protected accounts and pots (test chain only: safe.ts, pots.ts) ----
+const STEP_COST = STOP_FEE; // 0.0001
+function ownKey(address: unknown) {
+  const k = wallet.get(String(address ?? ''));
+  if (!k) throw new HttpError(400, 'choose one of your own addresses');
+  return k;
+}
+const PEOPLE: Record<string, string> = { other: 'the other person', referee: 'the referee', guard: 'the guard', refuge: 'the safe place', heir: 'the heir', of: 'the account', to: 'where the coins go' };
+function someone(v: unknown, what: string): string {
+  const s = String(v ?? '').trim();
+  // Only with the @: a plain "Bob" must never quietly become a stranger who has claimed that name.
+  const a = isValidAddress(s) ? s : s.startsWith('@') ? names.lookup(s)?.address : undefined;
+  if (!a) throw new HttpError(400, `${PEOPLE[what]}: choose somebody, or paste a full address or an @name`);
+  return a;
+}
+function wholeSeconds(v: unknown): number {
+  const n = Number(v);
+  if (!Number.isSafeInteger(n) || n < 1) throw new HttpError(400, 'choose how long to wait');
+  return n;
+}
+function sendStep(from: ReturnType<typeof ownKey>, step: Step, amount = 0, memo = '', keep?: (txid: string) => void) {
+  try { return sendFrom(from, from.address, amount, STEP_COST, memo, true, keep, step); } catch (e: any) {
+    if (e?.message !== OVER_LIMIT) throw e;
+    const a = chain.accounts.get(from.address), { limit, wait } = rulesOf(a);
+    const minutes = Math.ceil((a?.safe ? waitLeft(a.safe.from, chain.nextMoment(), wait) : 0) / 60);
+    throw new HttpError(400, `this account may only send ${formatCoins(limit)} ${TICKER} at once, and has ${formatCoins(canGo(from.address))} left for now.${minutes ? ` The rest comes back in about ${minutes} minute${minutes === 1 ? '' : 's'}.` : ''} To put more in, raise its limit first`);
+  }
+}
+/** What can go right now, its fee taken off and what already waits for a block too. */
+function canGo(address: string): number {
+  const a = chain.accounts.get(address), key = wallet.get(address);
+  let out = 0;
+  for (const t of chain.mempool.values()) if (t.from === key?.publicKey) out += t.amount + t.fee;
+  return Math.max(0, Math.min(roomLeft(a, chain.nextMoment()), (a?.balance ?? 0) - maturingOf(address)) - out - STEP_COST);
+}
+
+/** What this computer asked for itself. Anything else waiting to leave one of its accounts was asked for by somebody else. */
+const askedFile = join(args.data!, 'asked.json');
+let askedHere = new Set<string>(STEPS ? readJsonSafe<string[]>(askedFile, []).value : []);
+function ours(id: string) {
+  askedHere = new Set([...askedHere].slice(-500)).add(id);
+  writeFileAtomic(askedFile, JSON.stringify([...askedHere]));
+}
+/** Noted before it's sent: what isn't noted would raise an alarm, and not leave by itself. */
+const askFrom = (key: ReturnType<typeof ownKey>, step: Step, o: { strange?: boolean; memo?: string } = {}) => sendStep(key, step, 0, o.memo, o.strange ? undefined : ours);
+/** What was asked for here and has waited long enough goes out by itself. */
+function finishAsked() {
+  if (wallet.locked) return;
+  const now = chain.nextMoment();
+  for (const k of wallet.keys) for (const a of chain.accounts.get(k.address)?.safe?.asked ?? []) {
+    if (!askedHere.has(a.id) || waitLeft(a.at, now, a.wait)) continue;
+    try { sendStep(k, { do: 'finish', of: k.address, id: a.id }); } catch { /* already on its way */ }
+  }
+}
+if (STEPS) setInterval(finishAsked, 5_000).unref();
+
+const askedView = (a: Asked, own: boolean) => ({ id: a.id, to: a.to ?? null, amount: a.amount ?? null, rules: a.rules ?? null, left: waitLeft(a.at, chain.nextMoment(), a.wait), strange: own && !askedHere.has(a.id) });
+function safeView(address: string) {
+  const a = chain.accounts.get(address), now = chain.nextMoment(), rules = rulesOf(a);
+  return { rules, isDefault: !a?.safe?.rules, unused: !a?.nonce && !chain.pendingNonce(address), canGo: canGo(address), leaving: leaving(a), asked: (a?.safe?.asked ?? []).map((x) => askedView(x, true)),
+    heirIn: rules.heir ? waitLeft(a!.safe!.seen!, now, rules.heirAfter) : null };
+}
+/** Other people's accounts that one of ours is a guard or the heir of. */
+function lookingAfter() {
+  const now = chain.nextMoment(), out = [];
+  for (const [address, a] of chain.accounts) {
+    const r = a.safe?.rules;
+    if (!r) continue;
+    const guard = r.guards.find((g) => wallet.get(g)), heir = wallet.get(r.heir)?.address;
+    if (guard || heir) out.push({ address, guard: guard ?? null, heir: heir ?? null, refuge: r.refuge, balance: a.balance + leaving(a), asked: a.safe!.asked.map((x) => askedView(x, false)), heirIn: heir ? waitLeft(a.safe!.seen!, now, r.heirAfter) : null });
+  }
+  return out;
+}
+/** Every open pot one of our addresses has a part in, then the newest others. */
+function potsToShow(): [string, Pot][] {
+  const mine = wallet.keys.map((k) => k.address);
+  const ours: [string, Pot][] = [], rest: [string, Pot][] = [];
+  for (const e of [...chain.pots].reverse()) {
+    const [, { terms: t, closed, given }] = e;
+    const named = mine.some((a) => given.some(([g]) => g === a) || (t.from !== 'anyone' && t.from.includes(a)) || t.ways.some((w) => w.to === a || (w.by !== 'anyone' && w.by.includes(a))));
+    if (named && !closed) ours.push(e);
+    else if (rest.length < 100) rest.push(e);
+  }
+  return [...ours, ...rest];
+}
+function potView(id: string, p: Pot) {
+  const now = chain.nextMoment();
+  const mine = wallet.keys.map((k) => k.address);
+  const t = p.terms, late = tooLate(p, now);
+  return {
+    id, kind: t.kind, note: t.note, balance: p.balance, least: t.least, even: !!t.even, goal: t.goal ?? null, given: p.given,
+    closed: p.closed ? { way: p.closed.way } : null, late, joinLeft: t.until === undefined || late ? null : waitLeft(p.opened, now, t.until),
+    canPut: p.closed || late || (t.even && p.given.length === t.from.length) ? [] : mine.filter((a) => (t.from === 'anyone' || t.from.includes(a)) && !(t.even && p.given.some(([g]) => g === a))),
+    ways: t.ways.map((w, i) => ({ ...w, left: w.wait === undefined ? 0 : waitLeft(p.opened, now, w.wait), canTake: mine.filter((a) => !wayBlocked(p, i, a, now)) })),
+  };
 }
 const perks = new PerkIndex(chain);
 const seals = new SealBook(join(args.data!, 'seals.json'));
@@ -273,7 +375,10 @@ const retryEarly = () => {
     try {
       const r = chain.submitTx(tx);
       if ('txid' in r) p2p.broadcastTx(chain.mempool.get(r.txid)!);
-      if ('txid' in r || !/nonce|funds/i.test(r.error)) return false;
+      if ('txid' in r) return false;
+      // What it stops or finishes isn't back yet either, or its wait isn't over again (test chain).
+      if (STEPS && /not waiting|wait is not over/.test(r.error)) return process.uptime() < 3600;
+      if (!/nonce|funds/i.test(r.error)) return false;
       const { from, nonce } = tx as Tx;
       return nonce >= chain.pendingNonce(addressFromPublicKey(from)) && process.uptime() < 3600; // a used nonce never fits again
     } catch { return false; } // damaged
@@ -283,6 +388,7 @@ const retryEarly = () => {
   const { value } = readJsonSafe<unknown>(waitingFile, []);
   if (Array.isArray(value)) early = value;
   retryEarly();
+  if (STEPS) retryEarly(); // a stop may have been saved ahead of what it stops
 }
 let savedWaiting: string | null = null, retriedAt = chain.tip.hash;
 const saveWaiting = () => {
@@ -301,8 +407,8 @@ p2p.start();
 // Settings changed from the dashboard (kept in data/settings.json).
 const settingsFile = join(args.data!, 'settings.json');
 const settings = {
-  miningPower: 100, // % of the time the miner works: 0 = paused
-  miningDevice: 'gpu' as 'cpu' | 'gpu' | 'both', // what mines: the processor, the graphics card (if there is one), or both
+  miningPower: TEST_CHAIN ? 25 : 100, // % of the time the miner works: 0 = paused
+  miningDevice: (TEST_CHAIN ? 'cpu' : 'gpu') as 'cpu' | 'gpu' | 'both', // what mines: the processor, the graphics card (if there is one), or both. The test chain stays out of the real one's way
   openToInternet: false, // ask the router (UPnP) to forward the P2P port so internet peers can connect
   motto: '', // struck into every block this node's miners find
   upnpPermanent: false, // the router made a forward that never expires: remove it if we start up closed
@@ -348,6 +454,13 @@ setInterval(() => {
 
 // ---- view helpers --------------------------------------------------------------
 
+/** What a step did: to whose account, whose balance changed by how much, and for `stop` and `finish`, what had been asked for. */
+function stepView(tx: Tx, id: string) {
+  const step = parseStep(tx.step!) as any;
+  const at = step.id ? chain.txIndex.get(step.id) : undefined;
+  const asked = step.do === 'ask' ? step : at ? parseStep(chain.txAt(at.height, at.index)!.step!) as any : null;
+  return { step: step.do, of: step.of ?? null, sum: asked?.amount ?? null, whom: asked?.to ?? null, moves: chain.moves.get(id) ?? null };
+}
 function txView(tx: Tx, location?: { height: number; index: number }) {
   return {
     txid: txId(tx),
@@ -357,6 +470,7 @@ function txView(tx: Tx, location?: { height: number; index: number }) {
     fee: tx.fee,
     nonce: tx.nonce,
     memo: tx.memo,
+    ...(tx.step === undefined ? {} : stepView(tx, txId(tx))),
     signature: tx.from === COINBASE ? null : { scheme: SIGNATURE_SCHEME, bytes: SIGNATURE_BYTES },
     height: location?.height ?? null,
     confirmations: location ? chain.height - location.height + 1 : 0,
@@ -441,6 +555,7 @@ const routes: Record<string, Handler> = {
       signatureScheme: SIGNATURE_SCHEME,
       proofOfWork: `${POW.algorithm} · ${POW.memoryKiB / 1024} MiB per guess`,
       addressPrefix: ADDRESS_PREFIX,
+      steps: STEPS,
       miningPower: settings.miningPower,
       joiningUntil: joiningUntil(),
       clockAhead: p2p.clockAhead(),
@@ -548,7 +663,7 @@ const routes: Record<string, Handler> = {
 
   // Built-in wallet
   'GET /api/wallet': () =>
-    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), otherWords: (k.phrase ?? 0) > 0, recoverable: covered(k), main: k === wallet.main })),
+    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), ...(STEPS ? { leaving: leaving(chain.accounts.get(k.address)), strange: safeView(k.address).asked.filter((a) => a.strange).length } : {}), otherWords: (k.phrase ?? 0) > 0, recoverable: covered(k), main: k === wallet.main })),
 
   // Backup status is safe for phones too; the phrase and backup files are PC-only (see handle()).
   'GET /api/backup': () => {
@@ -583,7 +698,17 @@ const routes: Record<string, Handler> = {
     const fee = parseCoins(body?.fee ?? '0.0001');
     if (amount === null || amount <= 0) throw new HttpError(400, 'enter an amount like 1.5');
     if (fee === null) throw new HttpError(400, 'enter a fee like 0.0001');
-    const txid = sendFrom(key, to, amount, fee, String(body?.memo ?? ''));
+    let txid;
+    try { txid = sendFrom(key, to, amount, fee, String(body?.memo ?? '')); } catch (e: any) {
+      // More than the account may send at once: it's asked for instead, and leaves by itself after the wait.
+      if (!STEPS || e?.message !== OVER_LIMIT) throw e;
+      // It costs the fee now, and the same again when it leaves or is stopped. "Everything" has to leave room for both.
+      const spendable = (chain.accounts.get(key.address)?.balance ?? 0) - maturingOf(key.address);
+      const most = spendable - STEP_COST - STOP_FEE;
+      const sum = amount + fee <= spendable && amount > most && most > 0 ? most : amount;
+      txid = askFrom(key, { do: 'ask', to, amount: sum }, { memo: String(body?.memo ?? '') });
+      return { txid, amount: formatCoins(sum), fee: formatCoins(STEP_COST + STOP_FEE), to, wait: rulesOf(chain.accounts.get(key.address)).wait };
+    }
     return { txid, amount: formatCoins(amount), fee: formatCoins(fee), to };
   },
 
@@ -742,6 +867,89 @@ const routes: Record<string, Handler> = {
     if (!found) throw new HttpError(404, 'your node does not have that seal. It may be too new, or the code is wrong');
     return { ...found, matches: sealMark(sha256, code.secret) === found.mark, name: names.nameOf(found.by)?.name ?? null, mine: !!wallet.get(found.by) };
   },
+
+  // Protected accounts (safe.ts) and pots (pots.ts): test chain only
+  ...(STEPS ? {
+    'GET /api/steps': () => ({
+      me: wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), safe: safeView(k.address) })),
+      height: chain.height, locked: wallet.locked,
+      waiting: [...chain.mempool.values()].filter((t) => t.step !== undefined && wallet.keys.some((k) => k.publicKey === t.from)).map((t) => { const s: any = parseStep(t.step); return { do: s.do, id: s.id, on: s.pot ?? s.of ?? addressFromPublicKey(t.from) }; }), lookingAfter: lookingAfter(), pots: potsToShow().map(([id, p]) => potView(id, p)),
+    }),
+    'POST /api/safe/rules': (body: any) => {
+      const from = ownKey(body?.from);
+      const maybe = (k: string) => (String(body?.[k] ?? '').trim() ? someone(body[k], k) : '');
+      const limit = parseCoins(body?.limit), guard = maybe('guard'), refuge = maybe('refuge'), heir = maybe('heir');
+      if (!limit) throw new HttpError(400, 'enter how much may be spent without waiting');
+      if (!guard !== !refuge) throw new HttpError(400, 'a guard and a safe place go together: fill in both, or neither');
+      const rules = { limit, wait: wholeSeconds(body?.wait), guards: guard ? [guard] : [], refuge, heir, heirAfter: heir ? wholeSeconds(body?.heirAfter) : 0 };
+      const bad = checkRules(rules, from.address);
+      if (bad) throw new HttpError(400, bad);
+      return { txid: askFrom(from, { do: 'rules', rules }), now: !chain.accounts.get(from.address)?.nonce && chain.pendingNonce(from.address) === 1 };
+    },
+    // `strange`: asks the way a thief on another computer would, to see what happens then.
+    'POST /api/safe/ask': (body: any) => {
+      const from = ownKey(body?.from), amount = parseCoins(body?.amount);
+      if (!amount) throw new HttpError(400, 'enter how many coins');
+      return { txid: askFrom(from, { do: 'ask', to: someone(body?.to, 'to'), amount }, { strange: body?.strange === true }) };
+    },
+    'POST /api/safe/act': (body: any) => {
+      const from = ownKey(body?.from), act = body?.do;
+      if (act === 'here') return { txid: sendStep(from, { do: 'here' }) };
+      const of = someone(body?.of, 'of');
+      if (act === 'rescue' || act === 'inherit') return { txid: sendStep(from, { do: act, of }) };
+      if (act !== 'stop') throw new HttpError(400, 'unknown step');
+      // Everything that waits there, or only the one named.
+      const asked = (chain.accounts.get(of)?.safe?.asked ?? []).filter((a) => !body?.id || a.id === body.id);
+      if (!asked.length) throw new HttpError(400, 'nothing is waiting there any more');
+      const on = new Set([...chain.mempool.values()].filter((t) => t.step !== undefined).map((t) => parseStep(t.step) as any).filter((s) => s.do === 'stop').map((s) => s.id));
+      if (asked.every((a) => on.has(a.id))) return { already: true };
+      let txid, problem;
+      for (const a of asked) try { txid = sendStep(from, { do: 'stop', of, id: a.id }); } catch (e) { problem = e; }
+      if (!txid) throw problem;
+      return { txid };
+    },
+    /** "Yes, this was me": after asked.json was lost, or with the same wallet on another computer. */
+    'POST /api/safe/mine': (body: any) => {
+      const id = String(body?.id ?? '');
+      if (!wallet.keys.some((k) => chain.accounts.get(k.address)?.safe?.asked.some((a) => a.id === id))) throw new HttpError(400, 'that is not waiting any more');
+      ours(id);
+      return { ok: true };
+    },
+    'POST /api/pots/open': (body: any) => {
+      const from = ownKey(body?.from), note = String(body?.note ?? '').trim().slice(0, 80);
+      const who = (k: string) => someone(body?.[k], k);
+      const amount = parseCoins(body?.amount);
+      if (!amount) throw new HttpError(400, 'enter how many coins');
+      const different = (...a: string[]) => {
+        if (new Set(a).size !== a.length) throw new HttpError(400, 'these need to be different people');
+      };
+      const end = wholeSeconds(body?.end);
+      let terms;
+      if (body.kind === 'bet') {
+        const b = who('other'), referee = who('referee'), join = wholeSeconds(body?.join);
+        different(from.address, b, referee);
+        if (join >= end) throw new HttpError(400, 'the time to join must be shorter than the time to decide');
+        terms = betTerms({ a: from.address, b, referee, stake: amount, join, end, note });
+      } else if (body.kind === 'deal') {
+        const seller = who('other'), referee = String(body?.referee ?? '').trim() ? who('referee') : undefined;
+        different(from.address, seller, ...(referee ? [referee] : []));
+        terms = dealTerms({ buyer: from.address, seller, referee, end, note });
+      } else if (body.kind === 'group') {
+        const goal = parseCoins(body?.goal);
+        if (!goal) throw new HttpError(400, 'enter the goal');
+        terms = groupTerms({ to: who('other'), goal, end, note });
+        if (amount < terms.least) throw new HttpError(400, `your own share must be at least ${formatCoins(terms.least)}`);
+      } else throw new HttpError(400, 'choose what kind of pot');
+      return { txid: sendStep(from, { do: 'open', terms }, amount) };
+    },
+    'POST /api/pots/step': (body: any) => {
+      const from = ownKey(body?.from), pot = String(body?.pot ?? '');
+      if (body?.do === 'take') return { txid: sendStep(from, { do: 'take', pot, way: Number(body?.way) }) };
+      const amount = parseCoins(body?.amount);
+      if (body?.do !== 'put' || !amount) throw new HttpError(400, 'enter how many coins');
+      return { txid: sendStep(from, { do: 'put', pot }, amount) };
+    },
+  } : {}),
 
   // The phone pool
   'GET /api/pool': () => {
@@ -918,6 +1126,11 @@ const manifest = () => ({
 
 /** Serves the app's public files. Returns false if `path` isn't one of them. */
 function serveStatic(path: string, res: ServerResponse): boolean {
+  if (STEPS && (path === '/pots' || path === '/pots.js')) {
+    res.writeHead(200, { 'content-type': path === '/pots' ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+    res.end(readFileSync(join(root, 'public', path === '/pots' ? 'pots.html' : 'pots.js')));
+    return true;
+  }
   if (path === '/manifest.webmanifest') {
     res.writeHead(200, { 'content-type': 'application/manifest+json', 'cache-control': 'no-cache' });
     res.end(JSON.stringify(manifest()));
@@ -1003,13 +1216,13 @@ function newSession(): string {
   const token = randomBytes(32).toString('hex');
   sessions.set(sessionHash(token), Date.now() + SESSION_TTL);
   saveSessions();
-  return `clc_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}`;
+  return `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}`;
 }
 const phoneHost = new RegExp(`^(\\d{1,3}(\\.\\d{1,3}){3}|localhost):${phonePort}$`);
 const failures = new Map<string, { count: number; until: number }>();
 
 function signedIn(req: IncomingMessage): boolean {
-  const m = /(?:^|;\s*)clc_session=([0-9a-f]{64})/.exec(req.headers.cookie ?? '');
+  const m = new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([0-9a-f]{64})`).exec(req.headers.cookie ?? '');
   // The map is keyed by a hash of the token, so the lookup doesn't reveal anything through timing.
   const exp = m ? sessions.get(sessionHash(m[1])) : undefined;
   return !!exp && exp > Date.now();

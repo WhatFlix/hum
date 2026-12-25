@@ -12,7 +12,7 @@ import { promisify } from 'node:util';
 import { crc32, deflateRaw } from 'node:zlib';
 
 const deflateRawAsync = promisify(deflateRaw);
-import { COIN_NAME, DEFAULT_PORT } from './config.ts';
+import { COIN_NAME, DEFAULT_PORT, TEST_CHAIN } from './config.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const INCLUDE_DIRS = ['src', 'public', 'node_modules', 'licenses'];
@@ -43,9 +43,11 @@ const lf = (s: string) => s.replace(/\r\n/g, '\n');
 const NODE_OK = `node -e "const [a,b]=process.versions.node.split('.').map(Number);process.exit(a>24||(a===24&&b>=7)?0:1)"`;
 
 export function starters(): Entry[] {
+  // A package of the test chain starts the test chain, whatever the computer it lands on has set.
+  const batTest = TEST_CHAIN ? 'set "GROAT_TEST=1"\n' : '', shTest = TEST_CHAIN ? 'export GROAT_TEST=1\n' : '';
   const bat = crlf(`@echo off
 title ${COIN_NAME}
-cd /d "%~dp0"
+${batTest}cd /d "%~dp0"
 if not exist "src\\daemon.ts" goto notunzipped
 set "NODE=node"
 if exist "runtime\\node.exe" set "NODE=%~dp0runtime\\node.exe"
@@ -84,7 +86,7 @@ echo ${COIN_NAME} did not start. The details are in the "logs" folder inside "${
 pause
 `);
   const stopBat = crlf(`@echo off
-cd /d "%~dp0"
+${batTest}cd /d "%~dp0"
 set "NODE=node"
 if exist "runtime\\node.exe" set "NODE=%~dp0runtime\\node.exe"
 "%NODE%" --no-warnings src\\daemon.ts down
@@ -92,7 +94,7 @@ timeout /t 3 >nul
 `);
   const sh = lf(`#!/bin/sh
 # Starts ${COIN_NAME} in the background and opens the dashboard.
-cd "$(dirname "$0")" || exit 1
+${shTest}cd "$(dirname "$0")" || exit 1
 if ! command -v node >/dev/null 2>&1 || ! ${NODE_OK}; then
   echo "${COIN_NAME} needs Node.js 24.7 or newer: https://nodejs.org"
   exit 1
@@ -102,7 +104,7 @@ sleep 5
 (open "http://127.0.0.1:${DEFAULT_PORT}" || xdg-open "http://127.0.0.1:${DEFAULT_PORT}") >/dev/null 2>&1
 `);
   const stopSh = lf(`#!/bin/sh
-cd "$(dirname "$0")" || exit 1
+${shTest}cd "$(dirname "$0")" || exit 1
 node --no-warnings src/daemon.ts down
 `);
   return [
@@ -145,7 +147,7 @@ ${join}
 
 YOUR COINS ARE SAFE IN "${COIN_NAME.toUpperCase()} DATA"
   - Your wallet and your copy of the chain live in a folder called "${COIN_NAME} Data" in your user
-    folder (Windows: C:\Users\<you>\${COIN_NAME} Data). Deleting or replacing THIS program folder never
+    folder (Windows: C:\\Users\\<you>\\${COIN_NAME} Data). Deleting or replacing THIS program folder never
     touches it. Never send anyone that folder: it holds your keys.
   - The first time you open the dashboard, it asks you to write down a 24-word recovery phrase.
     DO IT: on paper, not a photo. Those words get every coin back on any computer if yours dies.
