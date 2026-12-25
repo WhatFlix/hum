@@ -685,8 +685,8 @@ export class P2P {
       // Our own chain may grow while we ask (we mined a block, or got one from someone else). Then a branch that no longer
       // beats ours is nobody's fault: a peer is only blamed for delivering less than it said it had.
       const fair = (work: bigint) => work >= claimed || this.chain.totalWork !== startWork;
-      const { height: fork } = await this.request(p.address, '/p2p/locate', { locator: this.chain.locator() });
-      if (!Number.isSafeInteger(fork) || fork < 0 || fork > this.chain.height) throw new Error('bad locate reply');
+      const fork = await this.splitFrom(p, st);
+      if (fork > this.chain.height) throw new Error('bad locate reply');
       // Don't download a branch we could never switch to.
       const refusal = this.chain.reorgRefusal(fork);
       if (refusal) {
@@ -872,6 +872,37 @@ export class P2P {
     if (p.behind >= 2 || p.stuck >= 2) void this.handOver(p);
   }
 
+  /**
+   * The last block we share with a peer. Its first answer is only rough far below our tip, as our list there has
+   * gaps, so the gap it falls in is asked about again until none is left.
+   */
+  private async splitFrom(p: PeerState, st: any): Promise<number> {
+    const { heightOf, blocks } = this.chain;
+    const tip = heightOf.get(st.tipHash);
+    if (tip !== undefined) return tip; // it's simply behind
+    const ask = async (list: string[]) => {
+      const { height } = await this.request(p.address, '/p2p/locate', { locator: list });
+      if (!Number.isSafeInteger(height) || height < 0) throw new Error('bad locate reply');
+      return height as number;
+    };
+    const list = this.chain.locator();
+    const heights = list.map((h) => heightOf.get(h) ?? 0);
+    let low = await ask(list);
+    if (!heights.includes(low)) return low;
+    let high = Math.min(...heights.filter((h) => h > low), this.chain.height + 1); // the lowest one it doesn't have
+    for (let i = 0; i < 6 && high - low > 1; i++) {
+      const step = Math.ceil((high - low) / 60);
+      const between: number[] = [];
+      for (let h = high - 1; h > low; h -= step) between.push(h);
+      if (!blocks[high - 1]) break; // our own chain changed meanwhile: what we have will do
+      const got = await ask([...between, low].map((h) => blocks[h].hash));
+      if (got !== low && !between.includes(got)) break;
+      high = Math.min(high, ...between.filter((h) => h > got));
+      low = got;
+    }
+    return low;
+  }
+
   /** Sends a peer the blocks it's missing, a batch at a time, until it has our chain. */
   async handOver(p: PeerState) {
     if (p.giving || Date.now() < (p.giveAfter ?? 0)) return;
@@ -885,8 +916,8 @@ export class P2P {
         const st = await this.request(p.address, '/p2p/status');
         const theirs = BigInt(st.work);
         if (theirs >= this.chain.totalWork) break;
-        const { height: fork } = await this.request(p.address, '/p2p/locate', { locator: this.chain.locator() });
-        if (!Number.isSafeInteger(fork) || fork < 0 || fork >= this.chain.height) break;
+        const fork = await this.splitFrom(p, st);
+        if (fork >= this.chain.height) break;
         // It said it took them, but doesn't have them. It may have switched branch; or it wants us to send them for ever.
         if (fork < has) { p.gives = (p.gives ?? 0) + 1; break; }
         const blocks: Block[] = [];

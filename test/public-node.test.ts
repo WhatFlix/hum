@@ -175,6 +175,37 @@ describe('a home PC nobody can dial', () => {
     assert.equal(uploads, 1);
   });
 
+  /** `h` hands over for real, but the blocks (which have no proof of work here) go straight into the server's chain. */
+  const straightInto = (h: ReturnType<typeof home>, b: Chain) => {
+    const real = (h.node as any).request.bind(h.node);
+    (h.node as any).request = async (to: string, path: string, body: any) => {
+      if (path !== '/p2p/branch') return real(to, path, body);
+      const blocks = structuredClone(body.blocks).filter((x: Block) => !b.heightOf.has(x.hash));
+      if (blocks.length) assert.equal(b.tryReorg(blocks, true).error, undefined);
+      return {};
+    };
+  };
+
+  test('fills a new server with a long chain in one go', async () => {
+    const a = new Chain(tempDir(), { checkpoints: [] }), b = new Chain(tempDir(), { checkpoints: [] });
+    grow(a, owner.addr, 2_600);
+    const h = home(a, (await serve(b)).address); straightInto(h, b);
+    await h.node.handOver(h.peer);
+    assert.equal(b.height, 2_600);
+  });
+
+  test('finds exactly where a branch split off, however long ago', async () => {
+    const a = new Chain(tempDir(), { checkpoints: [] }), b = new Chain(tempDir(), { checkpoints: [] });
+    const all = grow(a, owner.addr, 1_500);
+    for (const x of all.slice(0, 777)) assert.equal(b.addBlock(structuredClone(x), { persist: true, checkClock: true, checkPow: false }), null);
+    grow(b, who().addr, 400);
+    const s = await serve(b), h = home(a, s.address);
+    assert.equal(await (h.node as any).splitFrom(h.peer, { tipHash: b.tip.hash }), 777);
+    straightInto(h, b);
+    await h.node.handOver(h.peer);
+    assert.equal(b.tip.hash, a.tip.hash);
+  });
+
   test('is not blamed for being out of reach', async () => {
     const b = chainOf(...LONG), s = await serve(b);
     const said: string[] = [];
