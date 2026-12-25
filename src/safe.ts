@@ -57,6 +57,8 @@ const MAX_WAIT = 90 * DAY;
 export const MAX_ASKED = 8;
 /** Set aside with everything asked for, to pay for stopping or finishing it. Also the most `rescue` and `inherit` may cost. */
 export const STOP_FEE = 10_000;
+/** Steps that send nothing may go this far over the limit, so that there's always something left to ask with. */
+export const STEP_ROOM = 20 * STOP_FEE;
 export const OVER_LIMIT = "that's more than this account can send at once";
 
 export const rulesOf = (a: Holder | undefined): Rules => a?.safe?.rules ?? DEFAULT_RULES;
@@ -95,11 +97,10 @@ export function checkSafeStep(s: any): string | null | undefined {
 }
 
 /** Counts `cost` against the account's limit. Changes `a` (a copy), or returns why not. */
-export function spend(a: Holder, cost: number, now: Now): string | null {
-  const room = roomLeft(a, now);
-  if (cost > room) return OVER_LIMIT;
-  const old = a.safe;
-  const fresh = !old || waited(old.from, now, rulesOf(a).wait);
+export function spend(a: Holder, cost: number, now: Now, sendsNothing = false): string | null {
+  const old = a.safe, { limit, wait } = rulesOf(a);
+  const fresh = !old || waited(old.from, now, wait);
+  if ((fresh ? 0 : old.used) + cost > limit + (sendsNothing ? STEP_ROOM : 0)) return OVER_LIMIT;
   a.safe = { ...old, asked: old?.asked ?? [], used: (fresh ? 0 : old.used) + cost, from: fresh ? { height: now.height, time: now.time } : old.from };
   return null;
 }

@@ -27,8 +27,11 @@ export interface Account {
 
 /** Accounts and pots as they are after some transactions that aren't in the chain yet. */
 class Overlay extends Map<string, Account> {
+  /** What each step did to whose balance: its payouts go to others than its sender. */
+  readonly moves = new Map<Tx, Moves>();
   readonly pots = new Map<string, Pot>();
 }
+export type Moves = [address: string, by: number][];
 /** What a block changed, as it was before (null: wasn't there). */
 class Undo extends Map<string, Account | null> {
   readonly pots = new Map<string, Pot | null>();
@@ -194,6 +197,8 @@ export class Chain {
   readonly txIndex = new IdIndex<Loc>((l) => l, (l) => l, (l) => (this.blocks[l.height] instanceof OldBlock ? this.store.idAt(l) : txId(this.txAt(l.height, l.index)!)));
   /** address → txs that touch it */
   readonly addressIndex = new Map<string, LocList>();
+  /** What the steps in the chain did to balances, by transaction (test chain only). */
+  readonly moves = new Map<string, Moves>();
   /** block hash → height, for blocks on the current chain */
   readonly heightOf = new IdIndex<number>((height) => ({ height, index: 0 }), (l) => l.height, (l) => this.blocks[l.height].hash);
   /** cumulative expected hashes up to each height; the chain with the most work wins */
@@ -410,7 +415,7 @@ export class Chain {
     sender.balance -= cost;
     sender.nonce += 1;
     if (STEPS) {
-      const err = spend(sender, cost + (step ? setAside(step, sender.nonce) : 0), at);
+      const err = spend(sender, cost + (step ? setAside(step, sender.nonce) : 0), at, step !== null && tx.amount === 0);
       return err ?? this.applyStep(tx, step, fromAddr, sender, overlay, at);
     }
     overlay.set(fromAddr, sender);
@@ -455,6 +460,7 @@ export class Chain {
       const err = applySafe(step, from, txId(tx), paysItself(step) ? tx.fee : 0, at, get, (a) => this.maturing(a));
       if (err) return err;
     }
+    if (step) overlay.moves.set(tx, [...changed].map(([a, now]): Moves[number] => [a, now.balance - this.account(a, overlay).balance]));
     for (const [address, account] of changed) overlay.set(address, account);
     if (pot) overlay.pots.set(...pot);
     return null;
@@ -554,7 +560,9 @@ export class Chain {
       const id = txId(tx);
       this.txIndex.set(id, { height: block.height, index });
       this.mempool.delete(id);
-      const touched = new Set([tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from)]);
+      const moves = overlay.moves.get(tx);
+      if (moves) this.moves.set(id, moves);
+      const touched = new Set([tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from), ...(moves ?? []).map(([a]) => a)]);
       for (const a of touched) {
         if (!a) continue;
         if (!this.addressIndex.has(a)) this.addressIndex.set(a, new LocList());
@@ -725,8 +733,11 @@ export class Chain {
     }
     this.supply -= blockReward(block.height);
     for (const tx of block.txs) {
-      this.txIndex.delete(txId(tx));
-      for (const a of [tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from)]) {
+      const id = txId(tx);
+      this.txIndex.delete(id);
+      const moves = this.moves.get(id);
+      this.moves.delete(id);
+      for (const a of [tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from), ...(moves ?? []).map(([a]) => a)]) {
         const list = a ? this.addressIndex.get(a) : undefined;
         if (!list) continue;
         while (list.length && list.at(-1)!.height === block.height) list.pop();
@@ -869,10 +880,12 @@ export class Chain {
     // When the pool is full, a payment paying a higher fee bumps the cheapest one that nothing else depends
     // on (its sender's last pending payment). Otherwise junk could fill the pool and block real payments.
     let bump: string | null = null;
-    const urgent = this.urgent(tx);
+    const saving = this.saves(tx);
+    // One at a time for each account: a row of rescues between somebody's own accounts could fill the pool for nothing.
+    if (saving && !this.takesNoTurn(tx)) for (const p of this.mempool.values()) if (this.saves(p) === saving && !this.takesNoTurn(p)) return { error: 'that account is already being rescued' };
     if (this.mempool.size >= MAX_MEMPOOL) {
-      bump = restoring ? null : this.cheapestEvictable(tx.from);
-      if (!bump || !(urgent || (typeof tx.fee === 'number' && tx.fee > this.mempool.get(bump)!.fee))) return { error: 'mempool is full' };
+      bump = restoring && !saving ? null : this.cheapestEvictable(tx.from, saving);
+      if (!bump || !(saving || (typeof tx.fee === 'number' && tx.fee > this.mempool.get(bump)!.fee))) return { error: 'mempool is full' };
     }
     // Signature first: it is the cheap way to turn away junk before walking the whole pool.
     if (!this.verified.has(tx)) {
@@ -884,7 +897,7 @@ export class Chain {
       // Spam guards: free payments cost an attacker nothing, and each pending payment slows every later check.
       if (typeof tx.fee === 'number' && tx.fee < MIN_RELAY_FEE) return { error: `fee too low (the minimum is ${MIN_RELAY_FEE / 1e8} ${TICKER})` };
       let mine = 0;
-      if (!urgent && !this.takesNoTurn(tx)) for (const p of this.mempool.values()) if (p.from === tx.from && !this.takesNoTurn(p) && ++mine >= MAX_PENDING_PER_SENDER) {
+      if (!this.takesNoTurn(tx)) for (const p of this.mempool.values()) if (p.from === tx.from && !this.takesNoTurn(p) && ++mine >= MAX_PENDING_PER_SENDER) {
         return { error: `too many unconfirmed payments from this address (${MAX_PENDING_PER_SENDER}); wait for the next block` };
       }
     }
@@ -902,19 +915,38 @@ export class Chain {
     const step = this.does(tx);
     return !!step && settles(step);
   }
-  /** Saves coins from a thief: nothing may crowd it out. */
-  private urgent(tx: Tx): boolean {
+  /**
+   * The account a `stop` or `rescue` saves from a thief, or null for anything else. Nothing cheap may crowd these out: they
+   * come first, whatever their fee. Among themselves the account with the most coins comes first, so holding one back takes
+   * more coins, in each of many accounts, than it saves.
+   */
+  private saves(tx: Tx): string | null {
     const step = this.does(tx);
-    return step?.do === 'stop' || step?.do === 'rescue';
+    return step?.do === 'stop' || step?.do === 'rescue' ? step.of : null;
+  }
+  private worth(address: string): number {
+    const a = this.accounts.get(address);
+    return (a?.balance ?? 0) + leaving(a);
   }
 
   /** The lowest-fee pending payment that is its sender's last (so removing it strands nothing), not from `except`. */
-  private cheapestEvictable(except: string): string | null {
+  private cheapestEvictable(except: string, saving: string | null): string | null {
     const last = new Map<string, [string, Tx]>();
-    for (const e of this.mempool) if (!this.takesNoTurn(e[1])) last.set(e[1].from, e);
+    let least: { id: string; n: number } | null = null;
+    for (const e of this.mempool) {
+      const of = saving && this.takesNoTurn(e[1]) ? this.saves(e[1]) : null;
+      if (of && (!least || this.worth(of) < least.n)) least = { id: e[0], n: this.worth(of) };
+      if (!this.takesNoTurn(e[1])) last.set(e[1].from, e);
+    }
     let best: [string, Tx] | null = null;
-    for (const [from, e] of last) if (from !== except && !this.urgent(e[1]) && (!best || e[1].fee < best[1].fee)) best = e;
-    return best ? best[0] : null;
+    for (const [from, e] of last) {
+      const of = this.saves(e[1]);
+      if (from === except) continue;
+      if (!of) { if (!best || e[1].fee < best[1].fee) best = e; } else if (saving && (!least || this.worth(of) < least.n)) least = { id: e[0], n: this.worth(of) };
+    }
+    if (best) return best[0];
+    // Only stops and rescues left: one for an account with fewer coins makes way.
+    return saving && least && least.n < this.worth(saving) ? least.id : null;
   }
 
   /** Next nonce to use for `address`, counting its transactions already waiting in the mempool. */
@@ -928,12 +960,27 @@ export class Chain {
 
   /** Stops and rescues that wait, in the order they should go into a block, each after what has to go before it. */
   private urgentFirst(): Tx[] {
-    const all = [...this.mempool.values()], urgent = STEPS ? all.filter((tx) => this.urgent(tx)) : [];
-    // The most coins first, so that somebody with many small accounts can't take every place.
-    const saves = (tx: Tx) => { const a = this.accounts.get((this.does(tx) as { of: string }).of); return (a?.balance ?? 0) + leaving(a); };
-    return urgent.map((tx) => ({ tx, n: saves(tx) })).sort((a, b) => b.n - a.n)
+    const urgent: { tx: Tx; n: number }[] = [], turns = new Map<string, Tx[]>();
+    if (!STEPS) return [];
+    for (const tx of this.mempool.values()) {
+      const of = this.saves(tx);
+      if (of) urgent.push({ tx, n: this.worth(of) });
+      if (this.takesNoTurn(tx)) continue;
+      const row = turns.get(tx.from);
+      if (row) row.push(tx);
+      else turns.set(tx.from, [tx]);
+    }
+    const out = new Set<Tx>();
+    // Stops first: each needs something asked for, which has been paid for. Rescues can go round for next to nothing.
+    // Last come those that bring other payments of their sender along.
+    const kind = (tx: Tx) => (this.takesNoTurn(tx) ? 0 : turns.get(tx.from)![0] === tx ? 1 : 2);
+    for (const { tx } of urgent.sort((a, b) => kind(a.tx) - kind(b.tx) || b.n - a.n)) {
       // What its sender has waiting before it has to go before it.
-      .flatMap(({ tx }) => (this.takesNoTurn(tx) ? [tx] : all.filter((t) => t.from === tx.from && !this.takesNoTurn(t) && t.nonce <= tx.nonce)));
+      if (!this.takesNoTurn(tx)) for (const t of turns.get(tx.from)!) { if (t === tx) break; out.add(t); }
+      out.add(tx);
+      if (out.size >= 4 * MAX_TXS_PER_BLOCK) break;
+    }
+    return [...out];
   }
 
   /** `motto`: words to strike into the block, kept in its reward's memo for good (any node accepts up to 80 characters). */

@@ -68,6 +68,10 @@ function addFields(f, fields) {
     if (d.type === 'person') {
       input = el('div', { className: 'two' }, el('select', { name: `${d.name}-pick`, ariaLabel: d.label }), el('input', { name: d.name, placeholder: 'or paste an address or @name', autocomplete: 'off', spellcheck: false, ariaLabel: `${d.label}: address or @name` }));
       peopleOptions(input.firstChild, d.optional ? 'Nobody' : 'Choose…');
+      // Only one of the two counts, so only one may be filled in.
+      const [pick, typed] = input.children;
+      pick.onchange = () => { typed.value = ''; };
+      typed.oninput = () => { pick.value = ''; };
     } else if (d.type === 'time') {
       const unit = el('select', { name: `${d.name}-unit`, ariaLabel: 'Unit' }, ...[[60, 'minutes'], [3600, 'hours'], [86400, 'days']].map(([v, t]) => el('option', { value: v }, t)));
       unit.value = d.unit;
@@ -98,7 +102,7 @@ $('form').onsubmit = (e) => {
   e.preventDefault();
   const f = $('form'), v = (n) => f.elements[n].value.trim();
   const body = { kind, from: v('from'), note: v('note'), ...readFields(f, FIELDS[kind]) };
-  run(f.querySelector('button.main'), () => api('/api/pots/open', body), 'Sent. The pot appears below once it\'s in a block, in a few seconds.');
+  run(f.querySelector('button.main'), async () => { await api('/api/pots/open', body); choose(kind); }, 'Sent. The pot appears below once it\'s in a block, in a few seconds.');
 };
 
 const destination = (to) => (to === 'back' ? 'back to whoever put them in' : `to ${nameOf(to)}`);
@@ -113,14 +117,15 @@ function describe(p, w) {
  * What the buttons being made are about: a pot or an account. While a step on it waits for a block, they're off, except
  * those that save coins (`always`): a thief's own steps would keep those off.
  */
-let scope = '';
+let scope = '', about = '';
 function button(label, work, done = SENT, main = false, always = false) {
-  const b = el('button', { type: 'button', className: main ? 'main' : '', id: `b-${scope}-${label}`, disabled: !always && waiting.some((w) => w.on === scope) }, label);
+  const b = el('button', { type: 'button', className: main ? 'main' : '', id: `b-${scope}-${about}-${label}`, disabled: !always && waiting.some((w) => w.on === scope) }, label);
   b.onclick = () => run(b, work, done);
   return b;
 }
 function potCard(p) {
   scope = p.id;
+  about = '';
   const c = el('div', { className: 'card' + (p.closed ? ' done' : '') });
   c.append(el('div', { className: 'top' }, el('h3', {}, (KINDS[p.kind]?.[0] ?? p.kind) + (p.note ? `: ${p.note}` : '')),
     el('span', { className: 'sum' }, p.closed ? 'Finished' : `${coins(p.balance)}${p.goal ? ` of ${coins(p.goal)}` : ''} TEST`)));
@@ -162,8 +167,9 @@ const rescueButton = (label, work, main = false) => button(label, work, SENT, ma
 const leaves = (x) => (x.left ? `About ${span(x.left)} to go.` : locked ? 'Ready to leave, but your wallet is locked: enter your password on the Wallet tab first.' : 'Leaving now.');
 function safeCard(m) {
   scope = m.address;
+  about = 'card';
   const { safe: s } = m, r = s.rules;
-  const out = [el('p', {}, el('b', {}, `${coins(Math.min(s.room, m.balance - m.maturing))} TEST`), ` can go right now. Anything bigger waits ${span(r.wait)}.`)];
+  const out = [el('p', {}, el('b', {}, `${coins(s.canGo)} TEST`), ` can go right now. Anything bigger waits ${span(r.wait)}.`)];
   out.push(el('ul', {},
     el('li', {}, `Limit: ${coins(r.limit)} TEST every ${span(r.wait)}${s.isDefault ? ' (the standard protection)' : ''}`),
     el('li', {}, r.guards.length ? `Guard: ${r.guards.map(nameOf).join(', ')}, who can send everything to ${nameOf(r.refuge)}` : 'No guard yet: if your key is stolen, only you can stop the thief, and they can keep trying. A guard ends it.'),
@@ -179,13 +185,19 @@ function alarms() {
   const out = [];
   for (const m of me) for (const x of m.safe.asked.filter((x) => x.strange)) {
     scope = m.address;
+    about = x.id;
+    const stopping = waiting.some((w) => w.do === 'stop' && w.id === x.id);
     out.push(el('div', { className: 'alarm' }, el('b', {}, `Was this you? Somebody asked to ${whatFor(x)} from ${m.label}.`),
       el('p', {}, `This computer didn't ask for it. ${x.left ? `It can leave in about ${span(x.left)}.` : 'It can leave now.'} If it wasn't you, your key has been stolen: stop it, and ask your guard to move everything to your safe place.`),
-      el('div', { className: 'row' }, rescueButton(`Stop it${m.safe.asked.length > 1 ? ` (${coins(x.amount ?? 0)} TEST)` : ''}`, act(m.address, 'stop', m.address, x.id), true),
-        button('It was me', () => api('/api/safe/mine', { id: x.id }), 'Good. It leaves by itself when the wait is over.'))));
+      stopping ? el('p', {}, el('b', {}, 'Your stop is on its way: a few seconds.')) : el('div', { className: 'row' }, rescueButton(`Stop it${m.safe.asked.length > 1 ? ` (${coins(x.amount ?? 0)} TEST)` : ''}`, act(m.address, 'stop', m.address, x.id), true),
+        button('It was me', async () => {
+          if (!confirm(`Did you ask to ${whatFor(x)}? Then it goes ahead when the wait is over.`)) throw new Error('nothing changed');
+          await api('/api/safe/mine', { id: x.id });
+        }, 'Good. It leaves by itself when the wait is over.'))));
   }
   for (const g of after) if (g.guard && g.asked.length) {
     scope = g.address;
+    about = 'guard';
     out.push(el('div', { className: 'alarm' }, el('b', {}, `${nameOf(g.guard)} guards ${nameOf(g.address)}, which has something waiting:`),
       ...g.asked.map((x) => el('p', {}, `${whatFor(x)[0].toUpperCase()}${whatFor(x).slice(1)}. ${x.left ? `About ${span(x.left)} to go.` : 'It can leave now.'}`)),
       el('p', {}, `Ask ${nameOf(g.address)}, by phone or in person, whether it's really them.`),
@@ -194,7 +206,7 @@ function alarms() {
   return out;
 }
 function afterCards() {
-  return after.map((g) => { scope = g.address; return el('div', { className: 'card' }, el('h3', {}, `Looking after ${nameOf(g.address)}`),
+  return after.map((g) => { scope = g.address; about = 'after'; return el('div', { className: 'card' }, el('h3', {}, `Looking after ${nameOf(g.address)}`),
     g.guard ? el('p', {}, `${nameOf(g.guard)} is a guard. Everything can be moved to ${nameOf(g.refuge)}, and nowhere else.`) : null,
     g.heir ? el('p', {}, `${nameOf(g.heir)} is the heir. ${g.heirIn ? `They can take over in about ${span(g.heirIn)}, unless the owner uses the account.` : 'They can take over now.'}`) : null,
     el('div', { className: 'row' }, g.guard && g.balance && !g.asked.length ? rescueButton(`${nameOf(g.guard)}: move everything to the safe place`, act(g.guard, 'rescue', g.address)) : null,
@@ -221,12 +233,16 @@ $('rules').onsubmit = (e) => {
 };
 $('send').onclick = () => run($('send'), async () => {
   const r = await api('/api/wallet/send', { from: account().address, to: $('sendTo').value, amount: $('sendN').value, fee: '0.0001', memo: '' });
+  $('sendN').value = '';
   sentNote = r.wait ? `That's more than the limit, so ${r.amount} TEST leaves by itself in about ${span(r.wait)}. You can stop it until then.` : 'Sent. It arrives in a few seconds.';
 }, () => sentNote);
-$('thief').onclick = () => run($('thief'), () => api('/api/safe/ask', { from: account().address, to: $('sendTo').value, amount: $('sendN').value, strange: true }), 'The thief has asked. Watch the top of this page in a few seconds.');
+$('thief').onclick = () => run($('thief'), () => api('/api/safe/ask', { from: account().address, to: $('sendTo').value, amount: $('sendN').value, strange: true }).then(() => { $('sendN').value = ''; }), 'The thief has asked. Watch the top of this page in a few seconds.');
 let sentNote = '';
 
-let shown = '', focused = 0;
+let shown = '', focused = 0, pressed = 0;
+// A redraw between pressing and letting go would swallow the click.
+document.addEventListener('pointerdown', () => { pressed = Date.now(); });
+for (const e of ['pointerup', 'pointercancel']) document.addEventListener(e, () => { setTimeout(() => { pressed = 0; }, 50); });
 document.addEventListener('focusin', () => { focused = Date.now(); });
 document.addEventListener('change', (e) => { if (e.target.tagName === 'SELECT' && $('pots').contains(e.target)) e.target.blur(); });
 async function refresh() {
@@ -236,12 +252,12 @@ async function refresh() {
   const active = document.activeElement;
   if (active?.tagName === 'SELECT' && $('pots').contains(active) && Date.now() - focused < 15000) return;
   const now = JSON.stringify([me, pots, after, waiting, locked]);
-  if (now === shown) return;
+  if (now === shown || Date.now() - pressed < 3000) return;
   shown = now;
   // What's being typed or chosen, and where, must survive the redraw.
   const kept = [...$('pots').querySelectorAll('input[id], select[id]')].map((e) => [e.id, e.value]);
   const focus = active?.id, caret = active?.tagName === 'INPUT' && active.type !== 'number' ? [active.selectionStart, active.selectionEnd] : null;
-  $('people').replaceChildren(...me.map((m) => el('p', {}, el('b', {}, m.label), ` ${coins(m.balance)} TEST`, m.maturing ? el('span', { className: 'muted' }, ` (${coins(m.maturing)} just mined, ready in under a minute)`) : null, el('span', { className: 'muted' }, ` ${short(m.address)}`))));
+  $('people').replaceChildren(...me.map((m) => el('p', {}, el('b', {}, m.label), ` ${coins(m.balance)} TEST`, m.safe.leaving ? el('span', { className: 'muted' }, ` (and ${coins(m.safe.leaving)} on its way out)`) : null, m.maturing ? el('span', { className: 'muted' }, ` (${coins(m.maturing)} just mined, ready in under a minute)`) : null, el('span', { className: 'muted' }, ` ${short(m.address)}`))));
   for (const id of ['acct', 'sendTo']) {
     if (document.activeElement === $(id)) continue;
     const was = $(id).value;

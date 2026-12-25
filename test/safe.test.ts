@@ -13,7 +13,7 @@ import type { Who } from './helpers.ts';
 const { add, cleanupAll, FEE, grow, makeBlock, pay, tempDir } = await import('./helpers.ts');
 const { bal, mine, miner, no, nonce, ok, pass, setup, step, stop, waitOut } = await import('./steps-helpers.ts');
 const { COIN } = await import('../src/config.ts');
-const { checkRules, DEFAULT_RULES, leaving, OVER_LIMIT, STOP_FEE } = await import('../src/safe.ts');
+const { checkRules, DEFAULT_RULES, leaving, OVER_LIMIT, STEP_ROOM, STOP_FEE } = await import('../src/safe.ts');
 const { txId } = await import('../src/tx.ts');
 const { waited } = await import('../src/clock.ts');
 after(cleanupAll);
@@ -91,6 +91,27 @@ describe('an account nobody has set up', () => {
     assert.equal(mine(c, txs.slice(1)), null);
   });
 
+  // Found in review: one guard sending coins round between its own accounts, every rescue going first and never making way.
+  test("rescues between somebody's own accounts can't crowd out a stop", () => {
+    const { c, people: [a, b, g, victim, thief] } = rich(5);
+    ok(c, step(c, a, { do: 'rules', rules: rulesWith({ guards: [g.addr], refuge: b.addr }) }), step(c, b, { do: 'rules', rules: rulesWith({ guards: [g.addr], refuge: a.addr }) }));
+    const ask = step(c, victim, { do: 'ask', to: thief.addr, amount: 14 * COIN });
+    ok(c, ask);
+    const rescue = (of: Who, n: number) => step(c, g, { do: 'rescue', of: of.addr }, 0, { nonce: n, fee: 1000 });
+    assert.ok('txid' in c.submitTx(rescue(a, 0)));
+    assert.ok('txid' in c.submitTx(rescue(b, 1)));
+    assert.match((c.submitTx(rescue(a, 2)) as any).error, /already being rescued/);
+    // A full waiting room makes way for a stop, also when a block is undone.
+    const saved = stop(c, victim, ask);
+    const junk = step(c, thief, { do: 'here' });
+    for (let i = 0; c.mempool.size < 10_000; i++) c.mempool.set(`junk${i}`, i ? { ...junk, from: `${i}` } as any : junk);
+    assert.ok('txid' in c.submitTx(saved, true));
+    assert.equal(c.mempool.size, 10_000);
+    c.mempool.clear();
+    for (const t of [rescue(a, 0), rescue(b, 1), saved]) assert.ok('txid' in c.submitTx(t));
+    assert.equal(txId((c as any).templates.get((c.createTemplate(miner.addr) as any).id).block.txs[1]), txId(saved));
+  });
+
   test('asking and stopping over and over counts against the limit', () => {
     const { c, people: [a] } = rich(1);
     ok(c, step(c, a, { do: 'rules', rules: rulesWith({ limit: COIN / 10, wait: 86_400 }) }));
@@ -100,7 +121,23 @@ describe('an account nobody has set up', () => {
       const ask = step(c, a, { do: 'ask', to: miner.addr, amount: 1 }, 0, { fee: 0 });
       if (mine(c, [ask, stop(c, a, ask)]) !== null) break;
     }
-    assert.ok(n > 500 && start - bal(c, a.addr) <= COIN / 10, `${n} times`);
+    assert.ok(n > 500 && start - bal(c, a.addr) <= COIN / 10 + STEP_ROOM, `${n} times`);
+  });
+
+  test('can still ask for more when the limit is used up, and everyone it concerns sees it in their history', () => {
+    const { c, people: [a, b] } = rich(2);
+    ok(c, pay(a, b.addr, LIMIT - FEE, 0));
+    no(c, over, pay(a, b.addr, 1, 1));
+    const ask = step(c, a, { do: 'ask', to: b.addr, amount: 2 * COIN });
+    ok(c, ask);
+    waitOut(c, WAIT);
+    const seen = c.addressIndex.get(b.addr)!.length, t = step(c, miner, { do: 'finish', of: a.addr, id: txId(ask) });
+    ok(c, t);
+    assert.deepEqual(c.moves.get(txId(t))!.filter(([, by]) => by), [[b.addr, 2 * COIN]]);
+    assert.equal(c.addressIndex.get(b.addr)!.length, seen + 1);
+    (c as any).disconnectTip();
+    assert.equal(c.addressIndex.get(b.addr)!.length, seen);
+    assert.equal(c.moves.has(txId(t)), false);
   });
 
   test("can't put more than its limit in a pot either", () => {
@@ -213,7 +250,7 @@ describe('a wait', () => {
     assert.ok(c.work[c.height] - c.work[from - 1] >= 12n * usual);
   });
 
-  test("can't be ended early by one miner with a fast clock", () => {
+  test("can't be ended at once by one miner with a fast clock", () => {
     const { c, people: [a, b] } = rich(2);
     const ask = step(c, a, { do: 'ask', to: b.addr, amount: 12 * COIN });
     ok(c, ask);

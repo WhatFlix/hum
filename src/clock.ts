@@ -20,13 +20,14 @@ const WORK_PART = 4n;
 
 /**
  * A wait is over when all three have happened since `from`:
- *   1. the time has passed, by the middle one of the last 11 blocks' times, so one miner with a fast clock can't end it
- *      (it runs about half a minute behind);
+ *   1. the time has passed, by the middle one of the last 11 blocks' times (it runs about half a minute behind);
  *   2. at least half the blocks that belong to it were mined;
  *   3. at least a quarter of the usual mining work went into them.
  * The clock alone isn't enough: after a night without mining, somebody can date a block to the evening before. Nor is
  * counting blocks: spread over that night they'd get easier and easier, and take minutes. Work can't be made up. The
- * other side of it: if most of the mining power leaves, waits take longer than they say. They never get shorter.
+ * other side of it: if most of the mining power leaves, waits take longer than they say. They can end at most two
+ * minutes early, if a miner dates a block as far ahead as nodes accept (MAX_FUTURE_DRIFT). For a day that's nothing, but
+ * waits of minutes are only for trying things: a real chain shouldn't allow them.
  */
 export function waited(from: Moment, now: Now, seconds: number): boolean {
   if (now.clock() - from.time < seconds) return false;
