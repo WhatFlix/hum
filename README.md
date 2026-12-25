@@ -415,7 +415,7 @@ What protects a node that strangers can reach ([src/p2p.ts](src/p2p.ts), [src/ne
 ## An always-on public node (a rented server)
 
 With a small server running a public node, friends can join while your PC is off, and nobody needs your home address.
-It has no wallet, miner or dashboard: just the chain, on port 7778. It needs Groat 1.5.0 or newer, on the server and on the PCs.
+It has no wallet, miner or dashboard: just the chain, on port 7778. It needs Groat 1.5.0 or newer on the server, and 1.5.1 or newer on the PCs.
 
 1. Rent a server with **Ubuntu 24.04**, a public IPv4 address and **4 GB of memory**. The chain is kept in memory and grows by
    roughly 15 MB a day, so 4 GB lasts about six months before it needs more.
