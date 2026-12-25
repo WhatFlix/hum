@@ -153,13 +153,12 @@ export function profile(chain: Chain, names: NameIndex, addresses: string[], bal
   let streak = 0;
   // Mining rewards stay in memory for every block, so this walk never reads old blocks back from disk.
   for (let h = 1; h <= chain.height; h++) {
-    const cb = chain.coinbaseAt(h);
-    if (cb && mine.has(cb.to)) {
+    if (mine.has(chain.minerAt(h))) {
       s.blocks++;
       streak++;
       s.bestStreak = Math.max(s.bestStreak, streak);
       if (h <= 100) s.ogBlock = true;
-      if (new Date(chain.blocks[h].header.time * 1000).getHours() < 5) s.nightBlock = true;
+      if (new Date(chain.timeAt(h) * 1000).getHours() < 5) s.nightBlock = true;
     } else {
       streak = 0;
     }

@@ -15,12 +15,12 @@ export function recentSales(chain: Chain, shop: string, since: number): { total:
   let total = 0, count = 0;
   const locs = chain.addressIndex.get(shop) ?? [];
   for (let i = locs.length - 1, scanned = 0; i >= 0 && scanned < 5000; i--) {
-    const { height, index } = locs[i];
+    const { height, index } = locs.at(i)!;
     if (!index) continue; // rewards aren't sales: don't read them back, or count them towards the limit
     scanned++;
     const tx = chain.txAt(height, index);
     if (!tx || !isSale(tx, shop)) continue;
-    const time = chain.blocks[height].header.time;
+    const time = chain.timeAt(height);
     if (time >= since) { total += tx.amount; count++; }
     if (newest.length < 30) newest.push({ tx, height });
     else if (time < since) break;
