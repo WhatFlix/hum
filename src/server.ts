@@ -5,7 +5,7 @@ import { copyDurable, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { ADDRESS_PREFIX, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, MAX_PENDING_PER_SENDER, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { ADDRESS_PREFIX, POTS, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, MAX_PENDING_PER_SENDER, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { blockReward, Chain } from './chain.ts';
 import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
@@ -26,6 +26,7 @@ import { Watch } from './watch.ts';
 import { counterSign, inviteSheet } from './kit.ts';
 import { checkOffer, confirmationsFor, endMemo, offerMemo, PerkIndex } from './perks.ts';
 import { isSale, recentSales } from './sales.ts';
+import { betTerms, dealTerms, groupTerms, safeTerms, wayBlocked, type Moment, type Pot, type Step } from './pots.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({
@@ -204,9 +205,9 @@ function shopView(tx: Tx, height?: number) {
   return { txid: txId(tx), height: height ?? null, time: height === undefined ? null : chain.blocks[height].header.time, from, fromName: names.nameOf(from)?.name ?? null, amount: tx.amount, memo: tx.memo };
 }
 
-function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}) {
+function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}, pot?: Step) {
   if (wallet.locked) throw new LockedError();
-  const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
+  const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo, ...(pot ? { pot: JSON.stringify(pot) } : {}) }, key);
   keep(txId(tx)); // before it's sent: see SealBook.make
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
@@ -226,6 +227,39 @@ function loadSeeds(): string[] {
   } catch {
     return [];
   }
+}
+// ---- pots (test chain only) ----
+function potKey(address: unknown) {
+  const k = wallet.get(String(address ?? ''));
+  if (!k) throw new HttpError(400, 'choose one of your own addresses');
+  return k;
+}
+function potAddress(v: unknown, what: string): string {
+  const s = String(v ?? '').trim();
+  const a = isValidAddress(s) ? s : names.lookup(s.replace(/^@/, ''))?.address;
+  if (!a) throw new HttpError(400, `${({ other: 'the other person', referee: 'the referee', guard: 'the guard', refuge: 'the safe place', heir: 'the heir', to: 'where the coins go' } as Record<string, string>)[what]}: paste a full address or an @name`);
+  return a;
+}
+/** Seconds until a wait is over, by the clock and by the number of blocks it needs. */
+const potLeft = (from: Moment, seconds: number, at: Moment) =>
+  Math.max(0, seconds - (at.time - from.time), (Math.floor(seconds / (2 * TARGET_BLOCK_TIME)) - (at.height - from.height)) * TARGET_BLOCK_TIME);
+function potView(id: string, p: Pot) {
+  const at: Moment = { height: chain.height + 1, time: Math.max(Math.floor(Date.now() / 1000), chain.earliestTime()) };
+  const mine = wallet.keys.map((k) => k.address);
+  const t = p.terms;
+  return {
+    id, kind: t.kind, note: t.note, balance: p.balance, least: t.least, even: !!t.even, goal: t.goal ?? null, from: t.from, given: p.given, guards: t.guards ?? [], owners: t.owners ?? [],
+    closed: p.closed ? { how: Number(p.closed.how.split(' ')[1]), time: p.closed.at.time } : null,
+    asked: p.asked ? { way: p.asked.way, to: p.asked.to, amount: p.asked.amount, left: potLeft(p.asked.at, t.ways[p.asked.way].ask!, at) } : null,
+    canPut: p.closed ? [] : mine.filter((a) => (t.from === 'anyone' || t.from.includes(a)) && !(t.even && p.given.some(([g]) => g === a))),
+    canStop: p.closed || !p.asked ? [] : mine.filter((a) => t.guards?.includes(a) || t.owners?.includes(a)),
+    canSeen: p.closed ? [] : mine.filter((a) => t.owners?.includes(a)),
+    ways: t.ways.map((w, i) => ({
+      ...w, left: w.wait === undefined ? 0 : potLeft(w.since === 'seen' ? p.seen : p.opened, w.wait, at),
+      canAsk: w.ask === undefined ? [] : mine.filter((a) => !wayBlocked(p, i, a, at, true)),
+      canTake: mine.filter((a) => !wayBlocked(p, i, a, at)),
+    })),
+  };
 }
 const perks = new PerkIndex(chain);
 const seals = new SealBook(join(args.data!, 'seals.json'));
@@ -441,6 +475,7 @@ const routes: Record<string, Handler> = {
       signatureScheme: SIGNATURE_SCHEME,
       proofOfWork: `${POW.algorithm} · ${POW.memoryKiB / 1024} MiB per guess`,
       addressPrefix: ADDRESS_PREFIX,
+      pots: POTS,
       miningPower: settings.miningPower,
       joiningUntil: joiningUntil(),
       clockAhead: p2p.clockAhead(),
@@ -743,6 +778,67 @@ const routes: Record<string, Handler> = {
     return { ...found, matches: sealMark(sha256, code.secret) === found.mark, name: names.nameOf(found.by)?.name ?? null, mine: !!wallet.get(found.by) };
   },
 
+  // Pots (pots.ts): test chain only
+  ...(POTS ? {
+    'GET /api/pots': () => ({ me: wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address) })), height: chain.height, pots: [...chain.pots].reverse().slice(0, 200).map(([id, p]) => potView(id, p)) }),
+    'POST /api/pots/open': (body: any) => {
+      const from = potKey(body?.from);
+      const who = (k: string) => potAddress(body?.[k], k);
+      const maybe = (k: string) => (String(body?.[k] ?? '').trim() ? who(k) : undefined);
+      const seconds = (k: string) => {
+        const n = Number(body?.[k]);
+        if (!Number.isInteger(n) || n < 1) throw new HttpError(400, 'choose how long to wait');
+        return n;
+      };
+      const amount = parseCoins(body?.amount);
+      if (!amount) throw new HttpError(400, 'enter how many coins');
+      const note = String(body?.note ?? '').trim().slice(0, 80);
+      const different = (...a: (string | undefined)[]) => {
+        const all = a.filter(Boolean);
+        if (new Set(all).size !== all.length) throw new HttpError(400, 'these need to be different people');
+      };
+      let terms, first = amount;
+      if (body.kind === 'safe') {
+        const guard = maybe('guard'), refuge = maybe('refuge'), heir = maybe('heir');
+        if (!guard !== !refuge) throw new HttpError(400, 'a guard and a safe place go together: fill in both, or neither');
+        different(from.address, guard, refuge);
+        different(from.address, heir);
+        terms = safeTerms({ owner: from.address, guards: guard ? [guard] : undefined, refuge, heir, heirAfter: heir ? seconds('heirAfter') : undefined, delay: seconds('delay'), note });
+      } else if (body.kind === 'bet') {
+        const b = who('other'), referee = who('referee');
+        different(from.address, b, referee);
+        terms = betTerms({ a: from.address, b, referee, stake: amount, days: seconds('ends') / 86_400, note });
+      } else if (body.kind === 'deal') {
+        const seller = who('other'), referee = maybe('referee');
+        different(from.address, seller, referee);
+        terms = dealTerms({ buyer: from.address, seller, referee, days: seconds('ends') / 86_400, end: body?.end === 'buyer' ? 'buyer' : 'seller', note });
+      } else if (body.kind === 'group') {
+        const goal = parseCoins(body?.goal);
+        if (!goal) throw new HttpError(400, 'enter the goal');
+        terms = groupTerms({ to: who('other'), goal, days: seconds('ends') / 86_400, note });
+        first = Math.max(first, 0);
+      } else throw new HttpError(400, 'choose what kind of pot');
+      return { txid: sendFrom(from, from.address, first, parseCoins('0.0001')!, '', true, undefined, { do: 'open', terms }) };
+    },
+    'POST /api/pots/step': (body: any) => {
+      const from = potKey(body?.from), pot = String(body?.pot ?? '');
+      const act = body?.do;
+      let amount = 0, s: Step;
+      if (act === 'put') {
+        amount = parseCoins(body?.amount) ?? 0;
+        if (!amount) throw new HttpError(400, 'enter how many coins');
+        s = { do: act, pot };
+      } else if (act === 'stop' || act === 'seen') s = { do: act, pot };
+      else if (act === 'ask' || act === 'take') {
+        const some = String(body?.amount ?? '').trim();
+        const n = some ? parseCoins(some) : undefined;
+        if (n === null || n === 0) throw new HttpError(400, 'enter how many coins, or leave it empty for everything');
+        s = { do: act, pot, way: Number(body?.way), ...(body?.to ? { to: potAddress(body.to, 'to') } : {}), ...(n ? { amount: n } : {}) };
+      } else throw new HttpError(400, 'unknown step');
+      return { txid: sendFrom(from, from.address, amount, parseCoins('0.0001')!, '', true, undefined, s) };
+    },
+  } : {}),
+
   // The phone pool
   'GET /api/pool': () => {
     const sum = pool.summary();
@@ -918,6 +1014,11 @@ const manifest = () => ({
 
 /** Serves the app's public files. Returns false if `path` isn't one of them. */
 function serveStatic(path: string, res: ServerResponse): boolean {
+  if (POTS && (path === '/pots' || path === '/pots.js')) {
+    res.writeHead(200, { 'content-type': path === '/pots' ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+    res.end(readFileSync(join(root, 'public', path === '/pots' ? 'pots.html' : 'pots.js')));
+    return true;
+  }
   if (path === '/manifest.webmanifest') {
     res.writeHead(200, { 'content-type': 'application/manifest+json', 'cache-control': 'no-cache' });
     res.end(JSON.stringify(manifest()));

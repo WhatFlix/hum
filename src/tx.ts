@@ -1,4 +1,4 @@
-import { CHAIN_ID, COIN, MAX_MEMO_LENGTH } from './config.ts';
+import { CHAIN_ID, COIN, MAX_MEMO_LENGTH, POTS } from './config.ts';
 import { isPublicKey, isValidAddress, sha256, signMessage, verifySignature, type KeyPair } from './crypto.ts';
 
 /**
@@ -14,13 +14,17 @@ export interface Tx {
   nonce: number;
   memo: string;
   sig: string;
+  /** A step in a pot, as text (pots.ts). Its coins go into the pot, not to `to`, which is the sender's own address. */
+  pot?: string;
 }
 
 export const COINBASE = 'coinbase';
 
 /** The bytes that get signed. The txid is the hash of this, so it doesn't depend on the signature. */
 export function txPayload(tx: Tx): Buffer {
-  return Buffer.from(JSON.stringify([CHAIN_ID, tx.from, tx.to, tx.amount, tx.fee, tx.nonce, tx.memo]));
+  const fields = [CHAIN_ID, tx.from, tx.to, tx.amount, tx.fee, tx.nonce, tx.memo];
+  if (tx.pot !== undefined) fields.push(tx.pot);
+  return Buffer.from(JSON.stringify(fields));
 }
 
 export function txId(tx: Tx): string {
@@ -49,6 +53,9 @@ export function normalizeTx(raw: any): Tx {
     nonce: num(raw?.nonce),
     memo: str(raw?.memo ?? ''),
     sig: str(raw?.sig ?? ''),
+    // Without pots it's dropped like any stray property, as every node on the real chain does: refusing it there would
+    // let a miner add one to a good block and split the network.
+    ...(POTS && raw?.pot !== undefined ? { pot: str(raw.pot) } : {}),
   };
 }
 
@@ -59,8 +66,9 @@ export function checkTx(tx: Tx): string | null {
   if (!isUnits(tx.fee)) return 'invalid fee';
   if (!isUnits(tx.nonce)) return 'invalid nonce';
   if (typeof tx.memo !== 'string' || tx.memo.length > MAX_MEMO_LENGTH) return `memo must be at most ${MAX_MEMO_LENGTH} characters`;
-  if (tx.from === COINBASE) return tx.sig === '' && tx.fee === 0 ? null : 'malformed coinbase';
-  if (tx.amount <= 0) return 'amount must be positive';
+  if (tx.from === COINBASE) return tx.sig === '' && tx.fee === 0 && tx.pot === undefined ? null : 'malformed coinbase';
+  if (tx.pot !== undefined && !POTS) return 'this chain has no pots';
+  if (tx.amount <= 0 && tx.pot === undefined) return 'amount must be positive';
   if (!isPublicKey(tx.from)) return 'invalid sender public key (must be ML-DSA-65)';
   if (!verifySignature(txPayload(tx), tx.sig, tx.from)) return 'bad signature';
   return null;

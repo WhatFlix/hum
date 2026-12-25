@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pots · Groat test chain</title>
+<style>
+  :root { --bg: #06070b; --panel: #12141d; --line: rgba(255,255,255,.12); --text: #eeedf3; --muted: #a3a2b1; --accent: #ff7a45; --good: #4ade80; --bad: #fb7185; }
+  * { box-sizing: border-box; }
+  html { color-scheme: dark; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 Inter, "Segoe UI", system-ui, sans-serif; }
+  main { max-width: 1000px; margin: 0 auto; padding: 24px 18px 80px; }
+  h1 { font-size: 28px; margin: 6px 0; } h2 { font-size: 19px; margin: 32px 0 12px; } h3 { font-size: 16px; margin: 0; }
+  p { margin: 6px 0; } .muted { color: var(--muted); } a { color: #ffb38a; }
+  .test { background: rgba(255,122,69,.12); border: 1px solid rgba(255,122,69,.4); padding: 9px 14px; border-radius: 10px; }
+  .kinds { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 12px; }
+  .kinds button { text-align: left; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; }
+  .kinds button[aria-pressed=true] { border-color: var(--accent); }
+  .kinds b { display: block; margin-bottom: 4px; }
+  .kinds span { color: var(--muted); font-size: 13.5px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 16px; margin-top: 12px; overflow-wrap: anywhere; }
+  .card.done { opacity: .65; }
+  button, input, select { font: inherit; color: inherit; }
+  button { cursor: pointer; background: #23263a; border: 1px solid var(--line); border-radius: 9px; padding: 8px 14px; }
+  button.main { background: var(--accent); color: #160a04; font-weight: 650; border: 0; }
+  button:disabled { opacity: .5; cursor: default; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  form { display: grid; gap: 14px; }
+  label { display: grid; gap: 4px; font-weight: 550; } label small { font-weight: 400; color: var(--muted); }
+  input, select { width: 100%; background: #0b0d14; border: 1px solid var(--line); border-radius: 9px; padding: 9px 11px; }
+  .two { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: center; }
+  .top { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+  .sum { font-weight: 700; }
+  ul { margin: 10px 0 0; padding-left: 20px; } li { margin: 3px 0; }
+  .alert { color: #ffb38a; font-weight: 600; } .bad { color: var(--bad); } .good { color: var(--good); }
+  #say { min-height: 24px; margin-top: 10px; }
+</style>
+</head>
+<body>
+<main>
+  <p><a href="/">← Back to Groat</a></p>
+  <h1>Pots</h1>
+  <p>Coins that obey rules. You choose the rules when you open a pot, and nobody can change them afterwards.</p>
+  <p class="test"><b>This is the test chain.</b> These are play coins, kept apart from your real Groat.</p>
+
+  <h2>Who's playing</h2>
+  <p class="muted">Pots need more than one person. To try them alone, make some pretend friends: they're extra addresses in this test wallet.</p>
+  <div id="people"></div>
+  <div class="row"><button id="friends" type="button">Make 3 pretend friends</button><button id="share" type="button">Give each friend 1 coin</button></div>
+
+  <h2>Open a pot</h2>
+  <div class="kinds" id="kinds"></div>
+  <form class="card" id="form" hidden></form>
+  <p id="say" role="status"></p>
+
+  <h2>Pots on this chain</h2>
+  <div id="pots"></div>
+</main>
+<script src="/pots.js"></script>
+</body>
+</html>

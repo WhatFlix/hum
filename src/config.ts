@@ -1,11 +1,16 @@
 // Groat's rules. Changing any of these splits you off from everyone else's chain, unless the change
 // starts at a future block height that every node knows about (see UPGRADE_HEIGHT).
 
-export const COIN_NAME = 'Groat';
-export const TICKER = 'GROAT';
-export const ADDRESS_PREFIX = 'groat';
+/** The test chain, for trying rules that aren't on the real one: play coins, its own addresses, ports and data folder. */
+export const TEST_CHAIN = process.env.GROAT_TEST === '1';
+/** Pots (pots.ts) are a rule of the test chain only. */
+export const POTS = TEST_CHAIN;
+
+export const COIN_NAME = TEST_CHAIN ? 'Groat Test' : 'Groat';
+export const TICKER = TEST_CHAIN ? 'TEST' : 'GROAT';
+export const ADDRESS_PREFIX = TEST_CHAIN ? 'tgroat' : 'groat';
 /** Post-quantum signatures, fair (memory-hard) mining, 5-second blocks. Signed into every transaction. */
-export const CHAIN_ID = 'groat-1';
+export const CHAIN_ID = TEST_CHAIN ? 'groat-test-1' : 'groat-1';
 
 /** Base units per coin (like satoshis). 1 GROAT = 100,000,000 units. */
 export const COIN = 100_000_000;
@@ -17,7 +22,7 @@ export const RETARGET_INTERVAL = 20;
 /** Max factor difficulty can move per retarget. */
 export const MAX_ADJUST = 4;
 /** Difficulty of the first blocks: ~4,100 guesses, about 5 s on one 6-core PC. Retargeting takes over from there. */
-export const START_DIFFICULTY = 16;
+export const START_DIFFICULTY = TEST_CHAIN ? 1 : 16;
 
 /**
  * 0.5 GROAT per block, halving every 21 million blocks (about 3 years 4 months at 5 s), so coins are mined
@@ -51,13 +56,13 @@ export const RETARGET_FIX_HEIGHT = 0;
  * updated by then refuses the new blocks and is left behind, so it must be far enough ahead for everyone to update.
  * (500,000 is about 29 days after launch at 5 s a block.) Never change it once a release carries it and it has passed.
  */
-export const UPGRADE_HEIGHT = 500_000;
+export const UPGRADE_HEIGHT = TEST_CHAIN ? 2 : 500_000;
 /** Per-block difficulty: how many seconds late halves the difficulty (or early doubles it). */
 export const EMA_HALFLIFE = 150;
 /** One block's gap counts for at most this many seconds, so a night without power doesn't collapse the difficulty. */
 export const EMA_MAX_GAP = 300;
 /** Blocks a mining reward waits before it can be spent (about 8 minutes): a short fork can then never undo payments made with it. */
-export const COINBASE_MATURITY = 100;
+export const COINBASE_MATURITY = TEST_CHAIN ? 10 : 100;
 export const MAX_MEMO_LENGTH = 80;
 /** Blocks may not be timestamped more than this far in the future (seconds). Short, because blocks are fast. */
 export const MAX_FUTURE_DRIFT = 2 * 60;
@@ -67,7 +72,7 @@ export const MAX_FUTURE_DRIFT = 2 * 60;
  * one of these heights is refused outright, however much work it claims, so nobody can hand a new node a made-up
  * history or rewrite old history with a stronger machine. Each release can add newer ones; never change old ones.
  */
-export const CHECKPOINTS: ReadonlyArray<readonly [number, string]> = [
+export const CHECKPOINTS: ReadonlyArray<readonly [number, string]> = TEST_CHAIN ? [] : [
   [1000, '721115e45851192027b0c934d67484ce54d2aca6a1a0d526b0c59210cd41e216'],
   [2000, '18630ca50c18839c929006aae4ce3dce8eb3cdbaaf70df888f3a9a95d25fd534'],
   [3000, '50deabca57470d5f2eb7322aa2dd0656c52e63aedbd9df85955d43eba962c34b'],
@@ -95,7 +100,7 @@ export const BLOCK_VERSION = 2;
 
 /** Used only when genesis.json is missing (a brand-new coin with nothing carried over). */
 export const GENESIS_TIME = Math.floor(Date.UTC(2026, 11, 20) / 1000);
-export const GENESIS_MESSAGE = 'Groat genesis 20 Dec 2026 - money made common: nothing pre-mined, nothing pre-sold';
+export const GENESIS_MESSAGE = TEST_CHAIN ? 'Groat test chain: play coins' : 'Groat genesis 20 Dec 2026 - money made common: nothing pre-mined, nothing pre-sold';
 
 /**
  * The phone wallet's permanent home: a static copy of public/pocket (npm run pocket-site), so wallets made there
@@ -104,7 +109,7 @@ export const GENESIS_MESSAGE = 'Groat genesis 20 Dec 2026 - money made common: n
 export const POCKET_HOME = 'https://whatflix.github.io/hum/';
 
 /** GROAT_PORT moves all three ports (dashboard, network, phone dashboard) together: for tests, or a second Groat on one PC. */
-export const DEFAULT_PORT = Number(process.env.GROAT_PORT) || 7777;
+export const DEFAULT_PORT = Number(process.env.GROAT_PORT) || (TEST_CHAIN ? 7877 : 7777);
 /** Port other nodes connect to. Unlike the wallet port, it listens on your network. */
 export const DEFAULT_P2P_PORT = DEFAULT_PORT + 1;
 /** Peers this node remembers and keeps in touch with (at most 2 per network, see p2p.ts). */

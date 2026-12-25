@@ -16,6 +16,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSyn
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { TEST_CHAIN } from './config.ts';
 
 /** The program folder (the one with package.json). */
 export const PROGRAM_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -23,7 +24,7 @@ export const PROGRAM_DIR = join(dirname(fileURLToPath(import.meta.url)), '..');
 /** Versions before 0.6 kept their data here, inside the program folder. */
 export const LEGACY_DATA_DIR = join(PROGRAM_DIR, 'data');
 
-export const DEFAULT_DATA_DIR = process.env.GROAT_DATA?.trim() || join(homedir(), 'Groat Data');
+export const DEFAULT_DATA_DIR = process.env.GROAT_DATA?.trim() || join(homedir(), TEST_CHAIN ? 'Groat Test Data' : 'Groat Data');
 
 const README = `This folder holds your Groat wallet and your copy of the Groat blockchain.
 

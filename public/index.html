@@ -387,6 +387,7 @@
     <button data-view="explorer">Explorer</button>
     <button data-view="network">Network</button>
     <button data-view="me">Me</button>
+    <button id="potsNav" type="button" hidden>Pots</button>
   </nav>
   <button class="btn ghost sm pc-only" id="phoneBtn" type="button" title="Open Groat on your phone">📱 Phone</button>
   <button class="me-chip" id="meChip" data-nav="me" title="Your profile"><span class="av" id="chipAv">🙂</span><span class="nm" id="chipName">Me</span><span class="lv" id="chipLv"></span></button>
@@ -937,7 +938,8 @@ function show(view) {
   history.replaceState(null, '', '#' + view);
   requestAnimationFrame(() => { drawCharts(); net.resize(); });
 }
-document.querySelectorAll('#nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
+document.querySelectorAll('#nav button[data-view]').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
+$('potsNav').onclick = () => { location.href = '/pots'; };
 addEventListener('hashchange', () => {
   const v = location.hash.slice(1);
   if (['dash', 'wallet', 'shop', 'seal', 'explorer', 'network', 'me'].includes(v)) show(v);
@@ -1242,6 +1244,7 @@ async function poll() {
     TK = i.ticker;
     document.title = i.coin;
     document.querySelectorAll('.tk').forEach((e) => (e.textContent = i.ticker));
+    $('potsNav').hidden = !i.pots;
     document.querySelectorAll('.coin-name').forEach((e) => (e.textContent = i.coin));
   }
   $('dot').classList.add('on');
