@@ -213,13 +213,13 @@ test('a random crowd never makes or loses a coin, and undoing blocks or reloadin
   const at = c.height;
   const any = () => people[rnd(people.length)];
   let accepted = 0;
-  const kinds = new Set<string>();
+  const kinds = new Map<string, number>();
   for (let i = 0; i < 400; i++) {
     const ids = [...c.pots].filter(([, p]) => !p.closed || rnd(8) === 0).map(([id]) => id).slice(-5);
     const pot = ids[rnd(Math.max(1, ids.length))];
     // Usually somebody the pot has a role for, sometimes a stranger.
     const roles = pot ? people.filter((p) => JSON.stringify(c.pots.get(pot)!.terms).includes(p.addr)) : [];
-    const w = roles.length && rnd(4) ? roles[rnd(roles.length)] : any();
+    let w = roles.length && rnd(4) ? roles[rnd(roles.length)] : any();
     let s: Step, amount = 0;
     if (!pot || rnd(5) === 0) {
       const o = any().addr, p = people.find((x) => x.addr !== w.addr)!.addr;
@@ -232,16 +232,20 @@ test('a random crowd never makes or loses a coin, and undoing blocks or reloadin
       s = { do: 'open', terms };
       amount = terms.even ? terms.least : 100 + rnd(2000);
     } else {
-      const d = (['put', 'ask', 'take', 'take', 'take', 'stop', 'seen'] as const)[rnd(7)];
-      const p = c.pots.get(pot)!, i2 = rnd(p.terms.ways.length), wy: Way = p.terms.ways[i2];
+      const p = c.pots.get(pot)!;
+      // Left to chance, almost nobody would ever ask to take something out of a safe account.
+      const asks = p.terms.kind === 'safe' && !p.closed && !p.asked && rnd(2) === 0;
+      if (asks) w = people.find((x) => x.addr === p.terms.owners![0])!;
+      const d = asks ? 'ask' : p.asked && rnd(3) === 0 ? 'stop' : (['put', 'ask', 'take', 'take', 'take', 'stop', 'seen'] as const)[rnd(7)];
+      const i2 = asks ? 0 : rnd(p.terms.ways.length), wy: Way = p.terms.ways[i2];
       if (d === 'put') { s = { do: d, pot }; amount = p.terms.even ? p.terms.least : 1 + rnd(2000); }
       else if (d === 'ask' || d === 'take') s = { do: d, pot, way: i2, ...(wy.to === 'any' && d === 'ask' ? { to: any().addr } : {}), ...(wy.part && d === 'ask' && rnd(2) ? { amount: 1 + rnd(1500) } : {}) };
       else s = { do: d, pot };
     }
     const tx = step(c, w, s, amount);
-    if (mine(c, [tx]) === null) { accepted++; kinds.add(s.do); } else grow(c, miner.addr, 1, 9);
+    if (mine(c, [tx]) === null) { accepted++; kinds.set(s.do, (kinds.get(s.do) ?? 0) + 1); } else grow(c, miner.addr, 1, 9);
   }
-  assert.ok(accepted > 60 && kinds.size === 6, `${accepted} accepted, ${[...kinds]}`);
+  assert.ok(accepted > 100 && kinds.size === 6 && [...kinds.values()].every((n) => n >= 2), `${accepted} accepted, ${[...kinds]}`);
   assert.ok([...c.pots.values()].some((p) => p.closed));
   // The same history on another computer, undone by a longer branch, put back, and read from the file again.
   const branch = structuredClone(c.blocks.slice(at + 1).map((b) => ({ height: b.height, hash: b.hash, header: b.header, txs: b.txs })));
