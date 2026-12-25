@@ -409,6 +409,11 @@
     <div class="ico">⏰</div>
     <div class="txt"><b id="clockTitle"></b><span>Blocks this PC mines may not count until its clock is right. On Windows: Settings → Time &amp; language → Date &amp; time → turn on "Set time automatically", then Sync now.</span></div>
   </div>
+  <div class="backup-banner" id="theftBanner" role="alert" hidden>
+    <div class="ico">🚨</div>
+    <div class="txt"><b>Was this you?</b><span>Somebody asked to send coins, or to change the protection, from one of your addresses, and this computer didn't. It can still be stopped.</span></div>
+    <a class="btn primary" href="/pots">Look at it now</a>
+  </div>
   <div class="backup-banner" id="lockBanner" hidden>
     <div class="ico">🔒</div>
     <div class="txt"><b>Your wallet is locked</b><span id="lockSub">Mining and incoming payments carry on. Enter your password to send coins, or to pay phones in the pool.</span></div>
@@ -1346,6 +1351,7 @@ async function loadWallet() {
   S.wallet = await api('/api/wallet');
   loadBackup().catch(() => {});
   S.my = new Set(S.wallet.map((k) => k.address));
+  $('theftBanner').hidden = !S.wallet.some((k) => k.strange);
   const total = S.wallet.reduce((s, k) => s + k.balance, 0);
   countTo($('balBig'), total, (v) => `${coins(v, 2)}<small>${TK}</small>`);
   countTo($('wTotal'), total, (v) => `${coins(v, 4)}<small>${TK}</small>`);
@@ -1353,6 +1359,7 @@ async function loadWallet() {
   $('wList').innerHTML = S.wallet.map((k) => `
     <div class="addr-card">
       <div class="top"><span class="lbl">${esc(k.label)}${k.main ? '<span class="tag c" title="New mining rewards go here">MAIN</span>' : ''}${k.recoverable ? '<span class="tag safe" title="Your recovery phrase can rebuild this address">PHRASE</span>' : k.otherWords ? '<span class="tag old" title="Made from other words you restored: those words can rebuild it, this wallet\'s own can\'t">OTHER WORDS</span>' : '<span class="tag old" title="An older address: only backup files can restore it, not the recovery phrase">OLD KEY</span>'}</span><span class="amt num">${coins(k.balance, 4)}</span></div>
+      ${k.leaving ? `<div class="muted" style="font-size:12px">${coins(k.leaving, 4)} on its way out: see <a href="/pots">Safe &amp; Pots</a></div>` : ''}
       ${k.maturing ? `<div class="muted" style="font-size:12px">${coins(k.maturing, 4)} just mined: ready to spend within ${Math.ceil(S.info.maturity * S.info.targetBlockTime / 60)} minutes</div>` : ''}
       <div class="a mono"><span>${k.address}</span><button class="btn ghost sm" data-copy="${k.address}">Copy</button><button class="btn ghost sm" data-go="${k.address}">History</button></div>
     </div>`).join('');
@@ -1642,10 +1649,16 @@ $('sendForm').addEventListener('submit', (e) => { e.preventDefault(); return onc
   const msg = $('sendMsg'); msg.className = 'msg'; msg.textContent = 'Signing…';
   try {
     const r = await api('/api/wallet/send', { from: $('fFrom').value, to: $('fTo').value.trim(), amount: $('fAmount').value.trim(), fee: $('fFee').value.trim(), memo: $('fMemo').value });
-    msg.className = 'msg ok'; msg.innerHTML = `Sent ${esc(r.amount)} ${TK} — <a data-tx="${r.txid}">${short(r.txid, 8)}</a> confirms in the next block.`;
-    toast('Transaction sent', `${r.amount} ${TK} to ${who(r.to, 8)} · waiting for a block`, 'recv', '↑');
+    msg.className = 'msg ok';
+    if (r.wait) {
+      const wait = r.wait < 120 ? 'a minute' : r.wait < 7200 ? `${Math.ceil(r.wait / 60)} minutes` : `${Math.ceil(r.wait / 3600)} hours`;
+      msg.innerHTML = `That's more than your limit, so ${esc(r.amount)} ${TK} leaves by itself in about ${wait}. You can stop it until then: see <a href="/pots">Safe &amp; Pots</a>.${$('fMemo').value ? ' They won\'t see the memo.' : ''}`;
+      toast('Waiting to leave', `${r.amount} ${TK} to ${who(r.to, 8)} · in about ${wait}`, 'recv', '⏳');
+    } else {
+      msg.innerHTML = `Sent ${esc(r.amount)} ${TK} — <a data-tx="${r.txid}">${short(r.txid, 8)}</a> confirms in the next block.`;
+      toast('Transaction sent', `${r.amount} ${TK} to ${who(r.to, 8)} · waiting for a block`, 'recv', '↑');
+    }
     sound.play('send');
-    if (r.wait) { msg.textContent = `That's more than your limit, so it leaves in about ${Math.ceil(r.wait / 60)} minutes. You can stop it until then: see Safe & Pots.`; }
     $('fAmount').value = ''; $('fMemo').value = '';
     await loadWallet();
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }

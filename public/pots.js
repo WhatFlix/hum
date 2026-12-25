@@ -4,7 +4,7 @@ const el = (tag, props = {}, ...kids) => { const e = Object.assign(document.crea
 const COIN = 1e8;
 const coins = (n) => (n / COIN).toFixed(8).replace(/\.?0+$/, '');
 const short = (a) => `${a.slice(0, 12)}…${a.slice(-4)}`;
-let me = [], pots = [], after = [], waiting = [], kind = null;
+let me = [], pots = [], after = [], waiting = [], locked = false, kind = null;
 const SENT = 'Sent. It counts once it\'s in a block, in a few seconds.';
 const nameOf = (a) => me.find((m) => m.address === a)?.label ?? short(a);
 const list = (v) => (v === 'anyone' ? 'Anyone' : v.map(nameOf).join(' or '));
@@ -32,9 +32,13 @@ function say(text, bad = false) {
   hush = setTimeout(() => { $('say').textContent = ''; }, 12000);
 }
 async function run(button, work, done) {
+  const had = document.activeElement === button;
   button.disabled = true;
   try { await work(); say(typeof done === 'function' ? done() : done); await refresh(); } catch (e) { say(e.message[0].toUpperCase() + e.message.slice(1), true); }
   button.disabled = false;
+  // Switching a button off drops the keyboard's place on the page.
+  if (had && document.activeElement === document.body) [button, $(button.id)].find((b) => b?.isConnected && !b.disabled)?.focus({ preventScroll: true });
+  if (had && document.activeElement === document.body) $('say').focus({ preventScroll: true });
 }
 
 const KINDS = {
@@ -105,10 +109,13 @@ function describe(p, w) {
   if (w.wait) s += `, ${span(w.wait)} after it opened`;
   return `${s}.`;
 }
-/** What the buttons being made are about: a pot or an account. While a step on it waits for a block, they're off. */
+/**
+ * What the buttons being made are about: a pot or an account. While a step on it waits for a block, they're off, except
+ * those that save coins (`always`): a thief's own steps would keep those off.
+ */
 let scope = '';
-function button(label, work, done = SENT, main = false) {
-  const b = el('button', { type: 'button', className: main ? 'main' : '', id: `b-${scope}-${label}`, disabled: waiting.some((w) => w.on === scope) }, label);
+function button(label, work, done = SENT, main = false, always = false) {
+  const b = el('button', { type: 'button', className: main ? 'main' : '', id: `b-${scope}-${label}`, disabled: !always && waiting.some((w) => w.on === scope) }, label);
   b.onclick = () => run(b, work, done);
   return b;
 }
@@ -149,7 +156,10 @@ const RULES = [amount('limit', 'How much can go without waiting', 'Also the most
   time('heirAfter', 'How long before the heir can take over', 'Every payment you make starts this again.', 30, 60)];
 const account = () => me.find((m) => m.address === $('acct').value) ?? me[0];
 const whatFor = (x) => (x.rules ? 'change this account\'s protection' : `send ${coins(x.amount)} TEST to ${nameOf(x.to)}`);
-const act = (from, what, of) => () => api('/api/safe/act', { from, do: what, of });
+const act = (from, what, of, id) => () => api('/api/safe/act', { from, do: what, of, id });
+/** A button that saves coins. */
+const rescueButton = (label, work, main = false) => button(label, work, SENT, main, true);
+const leaves = (x) => (x.left ? `About ${span(x.left)} to go.` : locked ? 'Ready to leave, but your wallet is locked: enter your password on the Wallet tab first.' : 'Leaving now.');
 function safeCard(m) {
   scope = m.address;
   const { safe: s } = m, r = s.rules;
@@ -158,9 +168,9 @@ function safeCard(m) {
     el('li', {}, `Limit: ${coins(r.limit)} TEST every ${span(r.wait)}${s.isDefault ? ' (the standard protection)' : ''}`),
     el('li', {}, r.guards.length ? `Guard: ${r.guards.map(nameOf).join(', ')}, who can send everything to ${nameOf(r.refuge)}` : 'No guard yet: if your key is stolen, only you can stop the thief, and they can keep trying. A guard ends it.'),
     el('li', {}, r.heir ? `Heir: ${nameOf(r.heir)}, ${s.heirIn ? `if you do nothing for about ${span(s.heirIn)} more` : 'who can take over now'}` : 'No heir yet: if you lose your key, the coins are lost.')));
-  for (const x of s.asked) out.push(el('p', { className: 'alert' }, `Waiting to ${whatFor(x)}. ${x.left ? `About ${span(x.left)} to go.` : 'Leaving now.'}`));
+  for (const x of s.asked) out.push(el('p', { className: 'alert' }, `Waiting to ${whatFor(x)}. ${x.strange ? (x.left ? `About ${span(x.left)} to go.` : 'It can leave now.') : leaves(x)}`));
   const row = el('div', { className: 'row' });
-  if (s.asked.length) row.append(button('Stop it', act(m.address, 'stop', m.address)));
+  if (s.asked.length) row.append(rescueButton(s.asked.length > 1 ? 'Stop them all' : 'Stop it', act(m.address, 'stop', m.address)));
   if (r.heir) row.append(button('I\'m still here', () => api('/api/safe/act', { from: m.address, do: 'here' })));
   if (row.childElementCount) out.push(row);
   return out;
@@ -171,14 +181,15 @@ function alarms() {
     scope = m.address;
     out.push(el('div', { className: 'alarm' }, el('b', {}, `Was this you? Somebody asked to ${whatFor(x)} from ${m.label}.`),
       el('p', {}, `This computer didn't ask for it. ${x.left ? `It can leave in about ${span(x.left)}.` : 'It can leave now.'} If it wasn't you, your key has been stolen: stop it, and ask your guard to move everything to your safe place.`),
-      el('div', { className: 'row' }, button('Stop it', act(m.address, 'stop', m.address), SENT, true))));
+      el('div', { className: 'row' }, rescueButton(`Stop it${m.safe.asked.length > 1 ? ` (${coins(x.amount ?? 0)} TEST)` : ''}`, act(m.address, 'stop', m.address, x.id), true),
+        button('It was me', () => api('/api/safe/mine', { id: x.id }), 'Good. It leaves by itself when the wait is over.'))));
   }
   for (const g of after) if (g.guard && g.asked.length) {
     scope = g.address;
     out.push(el('div', { className: 'alarm' }, el('b', {}, `${nameOf(g.guard)} guards ${nameOf(g.address)}, which has something waiting:`),
       ...g.asked.map((x) => el('p', {}, `${whatFor(x)[0].toUpperCase()}${whatFor(x).slice(1)}. ${x.left ? `About ${span(x.left)} to go.` : 'It can leave now.'}`)),
       el('p', {}, `Ask ${nameOf(g.address)}, by phone or in person, whether it's really them.`),
-      el('div', { className: 'row' }, button(`${nameOf(g.guard)}: stop it`, act(g.guard, 'stop', g.address)), button(`${nameOf(g.guard)}: move everything to the safe place`, act(g.guard, 'rescue', g.address), SENT, true))));
+      el('div', { className: 'row' }, rescueButton(`${nameOf(g.guard)}: stop ${g.asked.length > 1 ? 'them all' : 'it'}`, act(g.guard, 'stop', g.address)), rescueButton(`${nameOf(g.guard)}: move everything to the safe place`, act(g.guard, 'rescue', g.address), true))));
   }
   return out;
 }
@@ -186,7 +197,7 @@ function afterCards() {
   return after.map((g) => { scope = g.address; return el('div', { className: 'card' }, el('h3', {}, `Looking after ${nameOf(g.address)}`),
     g.guard ? el('p', {}, `${nameOf(g.guard)} is a guard. Everything can be moved to ${nameOf(g.refuge)}, and nowhere else.`) : null,
     g.heir ? el('p', {}, `${nameOf(g.heir)} is the heir. ${g.heirIn ? `They can take over in about ${span(g.heirIn)}, unless the owner uses the account.` : 'They can take over now.'}`) : null,
-    el('div', { className: 'row' }, g.guard && g.balance ? button(`${nameOf(g.guard)}: move everything to the safe place`, act(g.guard, 'rescue', g.address)) : null,
+    el('div', { className: 'row' }, g.guard && g.balance && !g.asked.length ? rescueButton(`${nameOf(g.guard)}: move everything to the safe place`, act(g.guard, 'rescue', g.address)) : null,
       g.heir && !g.heirIn && g.balance ? button(`${nameOf(g.heir)}: take over`, act(g.heir, 'inherit', g.address)) : null)); });
 }
 function fillRules() {
@@ -210,7 +221,7 @@ $('rules').onsubmit = (e) => {
 };
 $('send').onclick = () => run($('send'), async () => {
   const r = await api('/api/wallet/send', { from: account().address, to: $('sendTo').value, amount: $('sendN').value, fee: '0.0001', memo: '' });
-  sentNote = r.wait ? `That's more than the limit, so it leaves by itself in about ${span(r.wait)}. You can stop it until then.` : 'Sent. It arrives in a few seconds.';
+  sentNote = r.wait ? `That's more than the limit, so ${r.amount} TEST leaves by itself in about ${span(r.wait)}. You can stop it until then.` : 'Sent. It arrives in a few seconds.';
 }, () => sentNote);
 $('thief').onclick = () => run($('thief'), () => api('/api/safe/ask', { from: account().address, to: $('sendTo').value, amount: $('sendN').value, strange: true }), 'The thief has asked. Watch the top of this page in a few seconds.');
 let sentNote = '';
@@ -220,11 +231,11 @@ document.addEventListener('focusin', () => { focused = Date.now(); });
 document.addEventListener('change', (e) => { if (e.target.tagName === 'SELECT' && $('pots').contains(e.target)) e.target.blur(); });
 async function refresh() {
   const r = await api('/api/steps');
-  me = r.me; pots = r.pots; after = r.lookingAfter; waiting = r.waiting;
+  me = r.me; pots = r.pots; after = r.lookingAfter; waiting = r.waiting; locked = r.locked;
   // A list may be open: redrawing would shut it. But not for long, or an alarm could stay hidden behind one left open.
   const active = document.activeElement;
   if (active?.tagName === 'SELECT' && $('pots').contains(active) && Date.now() - focused < 15000) return;
-  const now = JSON.stringify([me, pots, after, waiting]);
+  const now = JSON.stringify([me, pots, after, waiting, locked]);
   if (now === shown) return;
   shown = now;
   // What's being typed or chosen, and where, must survive the redraw.
@@ -258,8 +269,10 @@ $('friends').onclick = () => run($('friends'), async () => {
   for (const [n, v] of typed) if (v) $('form').elements[n].value = v;
 });
 $('share').onclick = () => run($('share'), async () => {
-  for (const m of me.slice(1)) await api('/api/wallet/send', { from: me[0].address, to: m.address, amount: '3', fee: '0.0001', memo: '' });
-}, 'Sent. They have it once it\'s in a block, in a few seconds.');
+  let wait = 0;
+  for (const m of me.slice(1)) wait = Math.max(wait, (await api('/api/wallet/send', { from: me[0].address, to: m.address, amount: '3', fee: '0.0001', memo: '' })).wait ?? 0);
+  sentNote = wait ? `Some of these are over your limit, so they leave by themselves in about ${span(wait)}.` : 'Sent. They have it once it\'s in a block, in a few seconds.';
+}, () => sentNote);
 const tick = () => refresh().catch((e) => say(`Groat isn't answering: ${e.message}`, true));
 tick();
 setInterval(tick, 3000);

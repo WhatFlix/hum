@@ -28,7 +28,7 @@ import { checkOffer, confirmationsFor, endMemo, offerMemo, PerkIndex } from './p
 import { isSale, recentSales } from './sales.ts';
 import { waitLeft } from './clock.ts';
 import { betTerms, dealTerms, groupTerms, parseStep, tooLate, wayBlocked, type Pot, type Step } from './pots.ts';
-import { checkRules, DEFAULT_RULES, leaving, OVER_LIMIT, roomLeft, rulesOf, type Asked } from './safe.ts';
+import { checkRules, DEFAULT_RULES, leaving, OVER_LIMIT, roomLeft, rulesOf, settles as endsAsked, STOP_FEE, type Asked } from './safe.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({
@@ -209,7 +209,7 @@ function shopView(tx: Tx, height?: number) {
 
 function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}, step?: Step) {
   if (wallet.locked) throw new LockedError();
-  const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo, ...(step ? { step: JSON.stringify(step) } : {}) }, key);
+  const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: step && endsAsked(step) ? 0 : chain.pendingNonce(key.address), memo, ...(step ? { step: JSON.stringify(step) } : {}) }, key);
   keep(txId(tx)); // before it's sent: see SealBook.make
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
@@ -230,8 +230,11 @@ function loadSeeds(): string[] {
     return [];
   }
 }
+/** Browsers share cookies between ports, so signing in to one chain would sign a phone out of the other. */
+const SESSION_COOKIE = TEST_CHAIN ? 'clc_session_test' : 'clc_session';
+
 // ---- protected accounts and pots (test chain only: safe.ts, pots.ts) ----
-const STEP_COST = 10_000; // 0.0001
+const STEP_COST = STOP_FEE; // 0.0001
 function ownKey(address: unknown) {
   const k = wallet.get(String(address ?? ''));
   if (!k) throw new HttpError(400, 'choose one of your own addresses');
@@ -250,26 +253,24 @@ function wholeSeconds(v: unknown): number {
   if (!Number.isSafeInteger(n) || n < 1) throw new HttpError(400, 'choose how long to wait');
   return n;
 }
-const sendStep = (from: ReturnType<typeof ownKey>, step: Step, amount = 0) => sendFrom(from, from.address, amount, STEP_COST, '', true, undefined, step);
+const sendStep = (from: ReturnType<typeof ownKey>, step: Step, amount = 0, memo = '', keep?: (txid: string) => void) => sendFrom(from, from.address, amount, STEP_COST, memo, true, keep, step);
 
 /** What this computer asked for itself. Anything else waiting to leave one of its accounts was asked for by somebody else. */
 const askedFile = join(args.data!, 'asked.json');
 let askedHere = new Set<string>(STEPS ? readJsonSafe<string[]>(askedFile, []).value : []);
-function askFrom(key: ReturnType<typeof ownKey>, step: Step, quiet = false): string {
-  const id = sendStep(key, step);
-  if (!quiet) {
-    askedHere = new Set([...askedHere].slice(-500)).add(id);
-    try { writeFileAtomic(askedFile, JSON.stringify([...askedHere])); } catch { /* it then warns about our own request, which does no harm */ }
-  }
-  return id;
+function ours(id: string) {
+  askedHere = new Set([...askedHere].slice(-500)).add(id);
+  writeFileAtomic(askedFile, JSON.stringify([...askedHere]));
 }
+/** Noted before it's sent: what isn't noted would raise an alarm, and not leave by itself. */
+const askFrom = (key: ReturnType<typeof ownKey>, step: Step, o: { strange?: boolean; memo?: string } = {}) => sendStep(key, step, 0, o.memo, o.strange ? undefined : ours);
 /** What was asked for here and has waited long enough goes out by itself. */
 function finishAsked() {
   if (wallet.locked) return;
   const now = chain.nextMoment();
   for (const k of wallet.keys) for (const a of chain.accounts.get(k.address)?.safe?.asked ?? []) {
     if (!askedHere.has(a.id) || waitLeft(a.at, now, a.wait)) continue;
-    try { sendStep(k, { do: 'finish', of: k.address, id: a.id }); } catch { /* already on its way, or no coins for the fee */ }
+    try { sendStep(k, { do: 'finish', of: k.address, id: a.id }); } catch { /* already on its way */ }
   }
 }
 if (STEPS) setInterval(finishAsked, 5_000).unref();
@@ -637,7 +638,7 @@ const routes: Record<string, Handler> = {
 
   // Built-in wallet
   'GET /api/wallet': () =>
-    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), otherWords: (k.phrase ?? 0) > 0, recoverable: covered(k), main: k === wallet.main })),
+    wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), ...(STEPS ? { leaving: leaving(chain.accounts.get(k.address)), strange: safeView(k.address).asked.filter((a) => a.strange).length } : {}), otherWords: (k.phrase ?? 0) > 0, recoverable: covered(k), main: k === wallet.main })),
 
   // Backup status is safe for phones too; the phrase and backup files are PC-only (see handle()).
   'GET /api/backup': () => {
@@ -676,8 +677,12 @@ const routes: Record<string, Handler> = {
     try { txid = sendFrom(key, to, amount, fee, String(body?.memo ?? '')); } catch (e: any) {
       // More than the account may send at once: it's asked for instead, and leaves by itself after the wait.
       if (!STEPS || e?.message !== OVER_LIMIT) throw e;
-      txid = askFrom(key, { do: 'ask', to, amount });
-      return { txid, amount: formatCoins(amount), fee: formatCoins(STEP_COST), to, wait: rulesOf(chain.accounts.get(key.address)).wait };
+      // It costs the fee now, and the same again when it leaves or is stopped. "Everything" has to leave room for both.
+      const spendable = (chain.accounts.get(key.address)?.balance ?? 0) - maturingOf(key.address);
+      const most = spendable - STEP_COST - STOP_FEE;
+      const sum = amount + fee <= spendable && amount > most && most > 0 ? most : amount;
+      txid = askFrom(key, { do: 'ask', to, amount: sum }, { memo: String(body?.memo ?? '') });
+      return { txid, amount: formatCoins(sum), fee: formatCoins(STEP_COST + STOP_FEE), to, wait: rulesOf(chain.accounts.get(key.address)).wait };
     }
     return { txid, amount: formatCoins(amount), fee: formatCoins(fee), to };
   },
@@ -842,7 +847,7 @@ const routes: Record<string, Handler> = {
   ...(STEPS ? {
     'GET /api/steps': () => ({
       me: wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), safe: safeView(k.address) })),
-      height: chain.height, defaults: DEFAULT_RULES,
+      height: chain.height, locked: wallet.locked,
       waiting: [...chain.mempool.values()].filter((t) => t.step !== undefined && wallet.keys.some((k) => k.publicKey === t.from)).map((t) => { const s: any = parseStep(t.step); return { do: s.do, on: s.pot ?? s.of ?? addressFromPublicKey(t.from) }; }), lookingAfter: lookingAfter(), pots: potsToShow().map(([id, p]) => potView(id, p)),
     }),
     'POST /api/safe/rules': (body: any) => {
@@ -860,13 +865,28 @@ const routes: Record<string, Handler> = {
     'POST /api/safe/ask': (body: any) => {
       const from = ownKey(body?.from), amount = parseCoins(body?.amount);
       if (!amount) throw new HttpError(400, 'enter how many coins');
-      return { txid: askFrom(from, { do: 'ask', to: someone(body?.to, 'to'), amount }, body?.strange === true) };
+      return { txid: askFrom(from, { do: 'ask', to: someone(body?.to, 'to'), amount }, { strange: body?.strange === true }) };
     },
     'POST /api/safe/act': (body: any) => {
       const from = ownKey(body?.from), act = body?.do;
       if (act === 'here') return { txid: sendStep(from, { do: 'here' }) };
-      if (act !== 'stop' && act !== 'rescue' && act !== 'inherit') throw new HttpError(400, 'unknown step');
-      return { txid: sendStep(from, { do: act, of: someone(body?.of, 'of') }) };
+      const of = someone(body?.of, 'of');
+      if (act === 'rescue' || act === 'inherit') return { txid: sendStep(from, { do: act, of }) };
+      if (act !== 'stop') throw new HttpError(400, 'unknown step');
+      // Everything that waits there, or only the one named.
+      const asked = (chain.accounts.get(of)?.safe?.asked ?? []).filter((a) => !body?.id || a.id === body.id);
+      if (!asked.length) throw new HttpError(400, 'nothing is waiting there any more');
+      let txid, problem;
+      for (const a of asked) try { txid = sendStep(from, { do: 'stop', of, id: a.id }); } catch (e) { problem = e; }
+      if (!txid) throw problem;
+      return { txid };
+    },
+    /** "Yes, this was me": after asked.json was lost, or with the same wallet on another computer. */
+    'POST /api/safe/mine': (body: any) => {
+      const id = String(body?.id ?? '');
+      if (!wallet.keys.some((k) => chain.accounts.get(k.address)?.safe?.asked.some((a) => a.id === id))) throw new HttpError(400, 'that is not waiting any more');
+      ours(id);
+      return { ok: true };
     },
     'POST /api/pots/open': (body: any) => {
       const from = ownKey(body?.from), note = String(body?.note ?? '').trim().slice(0, 80);
@@ -1169,13 +1189,13 @@ function newSession(): string {
   const token = randomBytes(32).toString('hex');
   sessions.set(sessionHash(token), Date.now() + SESSION_TTL);
   saveSessions();
-  return `clc_session=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}`;
+  return `${SESSION_COOKIE}=${token}; HttpOnly; SameSite=Strict; Path=/; Max-Age=${SESSION_TTL / 1000}`;
 }
 const phoneHost = new RegExp(`^(\\d{1,3}(\\.\\d{1,3}){3}|localhost):${phonePort}$`);
 const failures = new Map<string, { count: number; until: number }>();
 
 function signedIn(req: IncomingMessage): boolean {
-  const m = /(?:^|;\s*)clc_session=([0-9a-f]{64})/.exec(req.headers.cookie ?? '');
+  const m = new RegExp(`(?:^|;\\s*)${SESSION_COOKIE}=([0-9a-f]{64})`).exec(req.headers.cookie ?? '');
   // The map is keyed by a hash of the token, so the lookup doesn't reveal anything through timing.
   const exp = m ? sessions.get(sessionHash(m[1])) : undefined;
   return !!exp && exp > Date.now();

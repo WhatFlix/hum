@@ -9,7 +9,7 @@ import type { Step, Terms } from '../src/pots.ts';
 import type { Who } from './helpers.ts';
 
 const { add, cleanupAll, grow, tempChain, tempDir, who, pay } = await import('./helpers.ts');
-const { bal, mine, miner, no, ok, pass, random, setup, step } = await import('./steps-helpers.ts');
+const { bal, mine, miner, no, ok, random, setup, step, waitOut } = await import('./steps-helpers.ts');
 const { Chain } = await import('../src/chain.ts');
 const { betTerms, checkTerms, dealTerms, groupTerms, MAX_GIVERS, parseStep } = await import('../src/pots.ts');
 const { DEFAULT_RULES } = await import('../src/safe.ts');
@@ -45,7 +45,7 @@ describe('a bet', () => {
 
   test("nobody can join once the time for it is over, so not after the result is known", () => {
     const { c, a, b, id } = make();
-    pass(c, 605);
+    waitOut(c, 600);
     no(c, /too late/, step(c, b, { do: 'put', pot: id }, STAKE));
     ok(c, step(c, a, { do: 'take', pot: id, way: 2 }));
   });
@@ -57,7 +57,7 @@ describe('a bet', () => {
     const { c, a, b, other, id } = make();
     ok(c, step(c, b, { do: 'put', pot: id }, STAKE));
     no(c, /too early/, step(c, other, { do: 'take', pot: id, way: 3 }));
-    pass(c, HOUR);
+    waitOut(c, HOUR);
     const before = [bal(c, a.addr), bal(c, b.addr)];
     ok(c, step(c, other, { do: 'take', pot: id, way: 3 }));
     assert.deepEqual([bal(c, a.addr), bal(c, b.addr)], before.map((n) => n + STAKE));
@@ -71,7 +71,7 @@ test('a deal: released, refunded or, without a word, to the seller only if there
     no(c, /may not use/, step(c, seller, { do: 'take', pot: id, way: 0 }));
     no(c, /may not use/, step(c, buyer, { do: 'take', pot: id, way: 1 }));
     no(c, /too early/, step(c, other, { do: 'take', pot: id, way: 2 }));
-    if (act === 'nobody') pass(c, 600);
+    if (act === 'nobody') waitOut(c, 600);
     const [b0, s0] = [bal(c, buyer.addr), bal(c, seller.addr)];
     const [w, way] = ({ buyer: [buyer, 0], seller: [seller, 1], referee: [ref, 1], nobody: [other, 2] } as const)[act];
     ok(c, step(c, w, { do: 'take', pot: id, way }));
@@ -89,14 +89,14 @@ test('a group pot pays out when full; after the end nobody can top it up to take
   ok(c, step(c, b, { do: 'put', pot: id }, 6000), step(c, a, { do: 'put', pot: id }, 100));
   no(c, /not reached its goal/, step(c, d, { do: 'take', pot: id, way: 0 }));
   no(c, /too early/, step(c, d, { do: 'take', pot: id, way: 1 }));
-  pass(c, 605);
+  waitOut(c, 600);
   no(c, /too late/, step(c, goal, { do: 'put', pot: id }, 200));
   const before = [bal(c, a.addr), bal(c, b.addr)];
   ok(c, step(c, d, { do: 'take', pot: id, way: 1 }));
   assert.deepEqual([bal(c, a.addr), bal(c, b.addr)], [before[0] + 200, before[1] + 6000]);
   const full = open(c, a, terms, 6400);
   const was = bal(c, goal.addr);
-  pass(c, 605);
+  waitOut(c, 600);
   no(c, /has reached its goal/, step(c, d, { do: 'take', pot: full, way: 1 }));
   ok(c, step(c, d, { do: 'take', pot: full, way: 0 }));
   assert.equal(bal(c, goal.addr), was + 6400);
@@ -137,12 +137,15 @@ test('a random crowd never makes or loses a coin, and undoing blocks or reloadin
       ways: Array.from({ length: 1 + rnd(4) }, () => ({ by: rnd(3) ? [any().addr] : 'anyone' as const, to: rnd(2) ? 'back' : any().addr, ...(rnd(3) ? {} : { wait: 1 + rnd(60) }), ...(rnd(3) ? {} : { when: rnd(2) ? 'full' as const : 'short' as const }) })) };
   };
   const did = new Map<string, number>();
-  for (let i = 0; i < 700; i++) {
+  for (let i = 0; i < 900; i++) {
     const pots = [...c.pots].filter(([, p]) => !p.closed || rnd(8) === 0).slice(-6);
     const [pot, p] = pots[rnd(Math.max(1, pots.length))] ?? [];
     let w = any(), s: Step | null = null, amount = 0;
     const own = c.accounts.get(w.addr)!;
-    const kind = rnd(12);
+    // Now and then everybody is quiet for a few minutes, or no heir's turn would ever come.
+    const lull = rnd(30) === 0;
+    if (lull) grow(c, miner.addr, 45, 5);
+    const kind = lull ? 11 : rnd(12);
     if (kind < 2 || !pot || !p) {
       const o = people.filter((x) => x !== w);
       const terms = [() => betTerms({ a: w.addr, b: o[0].addr, referee: o[1].addr, stake: 900, join: 60, end: 90 }), () => dealTerms({ buyer: w.addr, seller: o[2].addr, referee: rnd(2) ? o[3].addr : undefined, end: 60 }),
@@ -158,13 +161,15 @@ test('a random crowd never makes or loses a coin, and undoing blocks or reloadin
     } else if (kind === 7) s = { do: 'ask', to: any().addr, amount: 1 + rnd(own.balance || 1) };
     else if (kind === 8) {
       const o = people.filter((x) => x !== w);
-      s = { do: 'rules', rules: { limit: COIN * (1 + rnd(9)), wait: 60 + rnd(30), guards: [o[0].addr], refuge: o[1].addr, heir: o[2].addr, heirAfter: 200 } };
+      s = { do: 'rules', rules: { limit: COIN * (1 + rnd(9)), wait: 60 + rnd(30), guards: [o[0].addr], refuge: o[1].addr, heir: o[2].addr, heirAfter: 120 + rnd(60) } };
     } else {
-      const of = any(), h = c.accounts.get(of.addr)!, r = h.safe?.rules, ask = h.safe?.asked[0];
-      const d = (['finish', 'finish', 'stop', 'rescue', 'inherit', 'here'] as const)[rnd(6)];
+      const d = lull ? 'inherit' as const : (['finish', 'finish', 'finish', 'stop', 'rescue', 'inherit', 'here'] as const)[rnd(7)];
+      // Whoever has been quiet the longest is the likeliest to have an heir who may take over.
+      const quiet = [...people].sort((a, b) => (c.accounts.get(a.addr)!.safe?.seen?.height ?? 1e9) - (c.accounts.get(b.addr)!.safe?.seen?.height ?? 1e9));
+      const of = d === 'inherit' ? quiet[0] : any(), h = c.accounts.get(of.addr)!, r = h.safe?.rules, ask = h.safe?.asked[0];
       const role = d === 'rescue' ? r?.guards[0] : d === 'inherit' ? r?.heir : d === 'stop' && rnd(2) ? r?.guards[0] : d === 'stop' ? of.addr : undefined;
       if (role) w = people.find((x) => x.addr === role)!;
-      s = d === 'here' ? { do: d } : d === 'finish' ? { do: d, of: of.addr, id: ask?.id ?? '0'.repeat(64) } : { do: d, of: of.addr };
+      s = d === 'here' ? { do: d } : d === 'finish' || d === 'stop' ? { do: d, of: of.addr, id: ask?.id ?? '0'.repeat(64) } : { do: d, of: of.addr };
     }
     const txs = [step(c, w, s, amount)];
     if (rnd(4) === 0) txs.push(pay(w, any().addr, 1 + rnd(5000), txs[0].nonce + 1)); // two things in one block

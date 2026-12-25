@@ -8,6 +8,11 @@
 //   - Changing these rules is something to ask for too. Otherwise a thief would simply change them.
 //
 // So a stolen key gets a thief one small limit at a time, and everything else announces itself before it leaves.
+//
+// Stopping has to work whatever a thief with the same key does. So each thing asked for sets STOP_FEE aside, which pays for
+// what ends it, whether that's `stop` or `finish`. Those two need no coins, no room in the limit and no turn in the
+// account's order of payments (nonce): they name what they end, which can only happen once. `rescue` and `inherit` are paid
+// from the coins they move, for the same reason. Miners put `stop` and `rescue` first (Chain.createTemplate).
 import { type Moment, type Now, waited } from './clock.ts';
 import { COIN, TEST_CHAIN } from './config.ts';
 import { isValidAddress } from './crypto.ts';
@@ -40,8 +45,8 @@ export interface Holder { balance: number; nonce: number; safe?: Safe }
 export type SafeStep =
   | { do: 'rules'; rules: Rules }
   | { do: 'ask'; to: string; amount: number }
-  | { do: 'finish'; of: string; id: string }
-  | { do: 'stop' | 'rescue' | 'inherit'; of: string }
+  | { do: 'finish' | 'stop'; of: string; id: string }
+  | { do: 'rescue' | 'inherit'; of: string }
   | { do: 'here' };
 
 const DAY = 86_400;
@@ -50,13 +55,13 @@ export const MIN_LIMIT = COIN / 10;
 const MIN_WAIT = 60;
 const MAX_WAIT = 90 * DAY;
 export const MAX_ASKED = 8;
-/** Stopping something is allowed even when the limit is used up, for a fee of at most this. */
+/** Set aside with everything asked for, to pay for stopping or finishing it. Also the most `rescue` and `inherit` may cost. */
 export const STOP_FEE = 10_000;
 export const OVER_LIMIT = "that's more than this account can send at once";
 
 export const rulesOf = (a: Holder | undefined): Rules => a?.safe?.rules ?? DEFAULT_RULES;
-/** Coins on their way out: still the account's, but no longer part of its balance. */
-export const leaving = (a: Holder | undefined): number => (a?.safe?.asked ?? []).reduce((s, x) => s + (x.amount ?? 0), 0);
+/** Coins on their way out, with what's set aside to end each: still the account's, but no longer part of its balance. */
+export const leaving = (a: Holder | undefined): number => (a?.safe?.asked ?? []).reduce((s, x) => s + (x.amount ?? 0) + STOP_FEE, 0);
 export const roomLeft = (a: Holder | undefined, now: Now): number => {
   const r = rulesOf(a);
   return !a?.safe || waited(a.safe.from, now, r.wait) ? r.limit : Math.max(0, r.limit - a.safe.used);
@@ -82,8 +87,8 @@ export function checkSafeStep(s: any): string | null | undefined {
   switch (s.do) {
     case 'rules': return keys(s, 'do,rules') ? checkRules(s.rules) : 'malformed step';
     case 'ask': return keys(s, 'do,to,amount') && isValidAddress(s.to) && int(s.amount, 1) ? null : 'malformed step';
-    case 'finish': return keys(s, 'do,of,id') && isValidAddress(s.of) && typeof s.id === 'string' && /^[0-9a-f]{64}$/.test(s.id) ? null : 'malformed step';
-    case 'stop': case 'rescue': case 'inherit': return keys(s, 'do,of') && isValidAddress(s.of) ? null : 'malformed step';
+    case 'finish': case 'stop': return keys(s, 'do,of,id') && isValidAddress(s.of) && typeof s.id === 'string' && /^[0-9a-f]{64}$/.test(s.id) ? null : 'malformed step';
+    case 'rescue': case 'inherit': return keys(s, 'do,of') && isValidAddress(s.of) ? null : 'malformed step';
     case 'here': return keys(s, 'do') ? null : 'malformed step';
     default: return undefined;
   }
@@ -96,20 +101,32 @@ export function spend(a: Holder, cost: number, now: Now): string | null {
   const old = a.safe;
   const fresh = !old || waited(old.from, now, rulesOf(a).wait);
   a.safe = { ...old, asked: old?.asked ?? [], used: (fresh ? 0 : old.used) + cost, from: fresh ? { height: now.height, time: now.time } : old.from };
-  if (a.safe.rules?.heir) a.safe.seen = { height: now.height, time: now.time };
   return null;
 }
 
+/** Whether a step ends one thing that was asked for: see above. */
+export const settles = (s: { do: string }): boolean => s.do === 'stop' || s.do === 'finish';
+/** Whether a step is paid from the coins it's about, not by whoever signs it. */
+export const paysItself = (s: { do: string }): boolean => settles(s) || s.do === 'rescue' || s.do === 'inherit';
+/** What a step costs its signer besides the fee. An account's very first step may set the rules at once: nothing waits. */
+export const setAside = (s: { do: string }, nonce: number): number => (s.do === 'ask' || (s.do === 'rules' && nonce > 1) ? STOP_FEE : 0);
+
+/** Anything an account signs shows that its owner is there. Changes `a` (a copy). */
+export function seenNow(a: Holder, now: Now): void {
+  if (a.safe?.rules?.heir) a.safe = { ...a.safe, seen: { height: now.height, time: now.time } };
+}
+
 /**
- * Carries out a step that `by` signed as transaction `id`; its fee is already paid. `get` gives a copy of an account that
- * may be changed, and has to give the same copy when asked again. Returns why not, or null.
+ * Carries out a step that `by` signed as transaction `id`. `fee` is what it still has to pay: 0 unless it `paysItself`.
+ * `get` gives a copy of an account that may be changed, and has to give the same copy when asked again. Returns why not, or
+ * null.
  */
-export function applySafe(step: SafeStep, by: string, id: string, now: Now, get: (address: string) => Holder, maturing: (address: string) => number): string | null {
+export function applySafe(step: SafeStep, by: string, id: string, fee: number, now: Now, get: (address: string) => Holder, maturing: (address: string) => number): string | null {
   const at: Moment = { height: now.height, time: now.time };
   const set = (a: Holder, rules: Rules) => { a.safe = { ...a.safe!, rules, ...(rules.heir ? { seen: at } : {}) }; if (!rules.heir) delete a.safe.seen; };
   const me = get(by);
 
-  if (step.do === 'here') return rulesOf(me).heir ? null : 'this account has no heir'; // `spend` has noted it
+  if (step.do === 'here') return rulesOf(me).heir ? null : 'this account has no heir'; // `seenNow` has noted it
   if (step.do === 'ask' || step.do === 'rules') {
     if (step.do === 'rules') {
       const bad = checkRules(step.rules, by);
@@ -121,32 +138,29 @@ export function applySafe(step: SafeStep, by: string, id: string, now: Now, get:
     const ask: Asked = { id, at, wait: rulesOf(me).wait };
     if (step.do === 'rules') ask.rules = step.rules;
     else {
-      if (step.amount > me.balance - maturing(by)) return 'insufficient funds';
       me.balance -= step.amount;
       ask.to = step.to;
       ask.amount = step.amount;
     }
+    me.balance -= STOP_FEE;
+    if (me.balance < maturing(by)) return 'insufficient funds';
     me.safe = { ...me.safe!, asked: [...me.safe!.asked, ask] };
     return null;
   }
 
   const it = get(step.of);
   const rules = rulesOf(it);
-  if (step.do === 'finish') {
+  const guard = rules.guards.includes(by);
+  if (step.do === 'finish' || step.do === 'stop') {
     const ask = it.safe?.asked.find((x) => x.id === step.id);
     if (!ask) return 'that is not waiting: it was stopped, or has already happened';
-    if (!waited(ask.at, now, ask.wait)) return 'the wait is not over';
+    if (step.do === 'stop' && by !== step.of && !guard) return 'only the owner or a guard can stop that';
+    if (step.do === 'finish' && !waited(ask.at, now, ask.wait)) return 'the wait is not over';
     it.safe = { ...it.safe!, asked: it.safe!.asked.filter((x) => x !== ask) };
-    if (ask.rules) set(it, ask.rules);
+    it.balance += STOP_FEE - fee;
+    if (step.do === 'stop') it.balance += ask.amount ?? 0;
+    else if (ask.rules) set(it, ask.rules);
     else get(ask.to!).balance += ask.amount!;
-    return null;
-  }
-  const guard = rules.guards.includes(by);
-  if (step.do === 'stop') {
-    if (by !== step.of && !guard) return 'only the owner or a guard can stop that';
-    if (!it.safe?.asked.length) return 'nothing is waiting';
-    it.balance += leaving(it);
-    it.safe = { ...it.safe, asked: [] };
     return null;
   }
   if (step.do === 'rescue' && !guard) return 'only a guard can do that';
@@ -155,9 +169,9 @@ export function applySafe(step: SafeStep, by: string, id: string, now: Now, get:
     if (!waited(it.safe!.seen!, now, rules.heirAfter)) return 'it is too early for that';
   }
   const sum = it.balance - maturing(step.of) + leaving(it);
-  if (sum <= 0) return 'there is nothing there';
+  if (sum <= fee) return 'there is nothing there';
   it.balance -= it.balance - maturing(step.of);
   it.safe = { ...it.safe!, asked: [] };
-  get(step.do === 'rescue' ? rules.refuge : by).balance += sum;
+  get(step.do === 'rescue' ? rules.refuge : by).balance += sum - fee;
   return null;
 }
