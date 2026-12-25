@@ -389,7 +389,7 @@ function addressView(address: string, skipRewards = false) {
   const locs = chain.addressIndex.get(address) ?? [];
   const history = [];
   for (let i = locs.length - 1; i >= 0 && history.length < 100; i--) {
-    const loc = locs[i];
+    const loc = locs.at(i)!;
     if (skipRewards && loc.index === 0 && loc.height > 0) continue;
     const tx = chain.txAt(loc.height, loc.index)!;
     history.push(txView(tx, loc));

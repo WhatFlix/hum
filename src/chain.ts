@@ -12,6 +12,7 @@ import {
   bitsToTarget, hashHeader, meetsTarget, powHash, merkleRoot, serializeHeader, targetHex, targetToBits, workForBits, ZERO_HASH,
   type Block, type BlockHeader,
 } from './block.ts';
+import { BlockStore, IdIndex, LocList, OldBlock, type Loc } from './compact.ts';
 import { checkTx, COINBASE, normalizeTx, txId, type Tx } from './tx.ts';
 
 export interface Account {
@@ -110,6 +111,8 @@ const TEMPLATE_TTL_MS = 10 * 60_000;
  * disk slowly, but can't run every node out of memory. (About an hour of blocks.)
  */
 export const KEEP_BODIES = 720;
+/** Old blocks are packed this many at a time. */
+const PACK_EVERY = 256;
 const SHED = Symbol('payments on disk');
 interface Shed { coinbase: Tx; count: number }
 
@@ -173,17 +176,21 @@ export class Chain {
   readonly accounts = new Map<string, Account>();
   readonly mempool = new Map<string, Tx>();
   /** txid → where it was mined */
-  readonly txIndex = new Map<string, { height: number; index: number }>();
+  readonly txIndex = new IdIndex<Loc>((l) => l, (l) => l);
   /** address → txs that touch it */
-  readonly addressIndex = new Map<string, { height: number; index: number }[]>();
+  readonly addressIndex = new Map<string, LocList>();
   /** block hash → height, for blocks on the current chain */
-  readonly heightOf = new Map<string, number>();
+  readonly heightOf = new IdIndex<number>((height) => ({ height, index: 0 }), (l) => l.height);
   /** cumulative expected hashes up to each height; the chain with the most work wins */
   readonly work: bigint[] = [];
   /** per block: the accounts it changed and their values before it, so it can be undone */
   private readonly undo: (Map<string, Account | null> | undefined)[] = [];
   /** Undo records below this height are freed: we never go back further than maxReorgDepth. */
   private undoFrom = 0;
+  /** Blocks below this height, which can never be undone any more, are kept in compact form (see compact.ts). */
+  private packedTo = 1;
+  private readonly store = new BlockStore({ blocks: this.blocks, bodyFromDisk: (h) => this.readBody(this.fileEnd[h - 1], this.fileEnd[h], this.store.hash(h)) });
+  private readonly packEvery: number;
   /** True while switching branches, when every undo record may still be needed to put things back. */
   private switching = false;
   /** Set if blocks.jsonl was damaged when it was read, so only the blocks before the damage were kept. */
@@ -218,11 +225,12 @@ export class Chain {
   private saveLogged = 0;
 
   /** `opts` is for tests: other checkpoints or rewrite limit than the real ones. */
-  constructor(dataDir: string, opts: { checkpoints?: ReadonlyArray<readonly [number, string]>; maxReorgDepth?: number; keepBodies?: number; upgradeHeight?: number } = {}) {
+  constructor(dataDir: string, opts: { checkpoints?: ReadonlyArray<readonly [number, string]>; maxReorgDepth?: number; keepBodies?: number; upgradeHeight?: number; packEvery?: number } = {}) {
     this.upgradeHeight = opts.upgradeHeight ?? UPGRADE_HEIGHT;
     this.checkpoints = new Map(opts.checkpoints ?? CHECKPOINTS);
     this.maxReorgDepth = opts.maxReorgDepth ?? MAX_REORG_DEPTH;
     this.keepBodies = opts.keepBodies ?? KEEP_BODIES;
+    this.packEvery = opts.packEvery ?? PACK_EVERY;
     mkdirSync(dataDir, { recursive: true });
     this.blocksFile = join(dataDir, 'blocks.jsonl');
     const genesis = makeGenesis(loadGenesisSpec());
@@ -463,12 +471,13 @@ export class Chain {
       const touched = new Set([tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from)]);
       for (const a of touched) {
         if (!a) continue;
-        if (!this.addressIndex.has(a)) this.addressIndex.set(a, []);
+        if (!this.addressIndex.has(a)) this.addressIndex.set(a, new LocList());
         this.addressIndex.get(a)!.push({ height: block.height, index });
       }
     });
     this.fileEnd.push((this.fileEnd.at(-1) ?? 0) + saved); // while loading, load() fills in the real offset
     this.shed(block.height - this.keepBodies);
+    this.pack();
     this.pruneMempool();
   }
 
@@ -477,17 +486,42 @@ export class Chain {
     while (this.undoFrom < this.undo.length - 1 - this.maxReorgDepth) this.undo[this.undoFrom++] = undefined;
   }
 
+  /** Packs the blocks whose undo records are gone. */
+  private pack() {
+    if (this.undoFrom - this.packedTo < this.packEvery) return;
+    for (let h = this.packedTo; h < this.undoFrom; h++) {
+      const b = this.blocks[h];
+      // Payments that aren't on disk (possible only in tests, or with a small limit on undoing) have to stay as they are.
+      if (this.txCountAt(h) > 1 && !(SHED in b)) continue;
+      this.blocks[h] = this.store.add(b, this.coinbaseAt(h), this.txCountAt(h));
+    }
+    this.packedTo = this.undoFrom;
+    this.txIndex.settle(this.packedTo);
+    this.heightOf.settle(this.packedTo);
+  }
+
   // ---- old blocks' payments live on disk ---------------------------------------
 
   /** Block h's mining reward, without reading an old block back from disk. */
   coinbaseAt(h: number): Tx {
     const b = this.blocks[h];
+    if (b instanceof OldBlock) return this.store.coinbase(h);
     return (b as any)[SHED]?.coinbase ?? b.txs[0];
+  }
+
+  /** Who mined block h, and when: for walks over the whole chain, without making a copy of every reward. */
+  minerAt(h: number): string {
+    return this.blocks[h] instanceof OldBlock ? this.store.miner(h) : this.coinbaseAt(h).to;
+  }
+  timeAt(h: number): number {
+    const b = this.blocks[h];
+    return b instanceof OldBlock ? this.store.time(h) : b.header.time;
   }
 
   /** How many transactions block h has (its reward included), without reading it back from disk. */
   txCountAt(h: number): number {
     const b = this.blocks[h];
+    if (b instanceof OldBlock) return this.store.count(h);
     return (b as any)[SHED]?.count ?? b.txs.length;
   }
 
@@ -495,7 +529,8 @@ export class Chain {
   txAt(h: number, index: number): Tx | undefined {
     if (!this.blocks[h]) return undefined;
     if (index === 0) return this.coinbaseAt(h);
-    if (!(SHED in this.blocks[h])) return this.blocks[h].txs[index];
+    if (index >= this.txCountAt(h)) return undefined;
+    if (!(SHED in this.blocks[h]) && !(this.blocks[h] instanceof OldBlock)) return this.blocks[h].txs[index];
     const key = `${this.blocks[h].hash}:${index}`;
     const hit = this.txCache.get(key);
     if (hit) return hit;
@@ -508,7 +543,7 @@ export class Chain {
   /** Lets go of block h's payments (they're on disk); `block.txs` then reads them back when asked. */
   private shed(h: number) {
     const b = this.blocks[h];
-    if (!b || h < 1 || SHED in b) return;
+    if (!b || h < 1 || SHED in b || b instanceof OldBlock) return;
     const txs = Object.getOwnPropertyDescriptor(b, 'txs')?.value as Tx[] | undefined;
     if (!txs || txs.length <= 1) return; // a reward on its own costs next to nothing
     const start = this.fileEnd[h - 1];
@@ -604,7 +639,7 @@ export class Chain {
       for (const a of [tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from)]) {
         const list = a ? this.addressIndex.get(a) : undefined;
         if (!list) continue;
-        while (list.length && list[list.length - 1].height === block.height) list.pop();
+        while (list.length && list.at(-1)!.height === block.height) list.pop();
         if (!list.length) this.addressIndex.delete(a!);
       }
     }
@@ -884,7 +919,7 @@ export class Chain {
   minedSince(addresses: Set<string>, since: number): { blocks: number; earned: number } {
     let blocks = 0;
     let earned = 0;
-    for (let h = this.height; h > 0 && this.blocks[h].header.time >= since; h--) {
+    for (let h = this.height; h > 0 && this.timeAt(h) >= since; h--) {
       const cb = this.coinbaseAt(h);
       if (addresses.has(cb.to)) {
         blocks++;

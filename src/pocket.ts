@@ -251,7 +251,7 @@ export class Pocket {
         const locs = chain.addressIndex.get(a) ?? [];
         const history = [];
         for (let i = locs.length - 1; i >= 0 && history.length < 50; i--) {
-          const { height, index } = locs[i];
+          const { height, index } = locs.at(i)!;
           history.push(this.view(chain.txAt(height, index)!, height));
         }
         const pending = [...chain.mempool.values()]
