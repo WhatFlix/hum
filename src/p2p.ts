@@ -135,7 +135,7 @@ const REPLY_LIMIT = { blocks: 8_000_000, other: 1_000_000 };
 const COST: Record<string, number> = {
   // 8, plus up to 12 more for a big reply (see BIG_REPLY): 5,000 near-empty blocks in one go must fit in the burst
   '/p2p/blocks': 8, '/p2p/headers': 5, '/p2p/block': 5, '/p2p/locate': 2, '/p2p/reach': 30,
-  '/p2p/branch': 10, '/p2p/waiting': 3,
+  '/p2p/branch': 10, '/p2p/waiting': 3, '/seal': 3,
   // phone mining: a found block costs the node a proof-of-work check; work is fetched every few seconds
   '/wallet/api/found': 10, '/wallet/api/work': 2,
   // reads up to 50 payments, which may have to come back from the disk

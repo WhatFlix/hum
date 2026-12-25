@@ -23,9 +23,9 @@ const LIBRARY_CLUTTER = /^node_modules\/(?:.+\/)?\.(?:vscode|github|idea)\//;
 
 /** One-off tools for this PC's own past upgrades: nobody else needs them. */
 export const OWNER_ONLY = new Set(['src/upgrade.ts']);
-const INCLUDE_FILES = ['package.json', 'package-lock.json', 'genesis.json', 'README.md', 'LICENSE', 'WHITEPAPER.md', 'server/setup.sh'];
+const INCLUDE_FILES = ['package.json', 'package-lock.json', 'genesis.json', 'README.md', 'LICENSE', 'WHITEPAPER.md', 'PROTOCOL.md', 'server/setup.sh'];
 /** Never shipped, wherever they turn up. */
-const SECRET = /^(data[^/]*|logs|tools|upgrade-snapshot)\/|(wallet\.json|phone-password\.txt|phone-sessions\.json|settings\.json|peers\.json|daemon\.json|rebrand\.json|pool\.json|tunnel\.json|cloudflared(\.exe)?|\.jsonl|\.env)(\.bak|\.tmp|\.damaged.*|\.forgotten.*)?$/i;
+const SECRET = /^(data[^/]*|logs|tools|upgrade-snapshot)\/|(wallet\.json|phone-password\.txt|phone-sessions\.json|settings\.json|peers\.json|daemon\.json|rebrand\.json|pool\.json|seals\.json|tunnel\.json|cloudflared(\.exe)?|\.jsonl|\.env)(\.bak|\.tmp|\.damaged.*|\.forgotten.*)?$/i;
 
 interface Entry { name: string; data: Buffer; exec?: boolean }
 

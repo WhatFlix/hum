@@ -12,6 +12,7 @@ import type { Chain } from './chain.ts';
 import { Follower } from './follow.ts';
 import { COIN } from './config.ts';
 import { addressFromPublicKey, BURN_ADDRESS } from './crypto.ts';
+import { markOf } from './seal.ts';
 import { COINBASE, txId, type Tx } from './tx.ts';
 
 export const NAME_PRICE = 1 * COIN;
@@ -121,7 +122,7 @@ export class NameIndex {
 
 interface Stats {
   blocks: number; bestStreak: number; nightBlock: boolean; ogBlock: boolean;
-  sent: number; paidPeople: number; received: number; balance: number; named: boolean;
+  sent: number; paidPeople: number; received: number; balance: number; named: boolean; sealed: boolean;
 }
 
 const ACHIEVEMENTS: { id: string; icon: string; title: string; desc: string; done: (s: Stats) => boolean }[] = [
@@ -135,6 +136,7 @@ const ACHIEVEMENTS: { id: string; icon: string; title: string; desc: string; don
   { id: 'first_send', icon: '💸', title: 'First send', desc: 'Send a payment', done: (s) => s.sent >= 1 },
   { id: 'got_paid', icon: '📬', title: 'Got paid', desc: 'Get paid by someone else', done: (s) => s.received >= 1 },
   { id: 'generous', icon: '🎁', title: 'Generous', desc: 'Pay 5 different people', done: (s) => s.paidPeople >= 5 },
+  { id: 'sealed', icon: '🔏', title: 'Sealed', desc: 'Seal a file or a message', done: (s) => s.sealed },
   { id: 'hundred', icon: '💯', title: 'Centurion', desc: 'Hold 100 GROAT', done: (s) => s.balance >= 100 * COIN },
   { id: 'whale', icon: '🐋', title: 'Whale', desc: 'Hold 10,000 GROAT', done: (s) => s.balance >= 10_000 * COIN },
   { id: 'ten_k', icon: '🏔️', title: 'Summit', desc: 'Mine 10,000 blocks', done: (s) => s.blocks >= 10_000 },
@@ -148,7 +150,7 @@ const xpFor = (level: number) => 100 * (level - 1) ** 2;
 
 export function profile(chain: Chain, names: NameIndex, addresses: string[], balance: number) {
   const mine = new Set(addresses);
-  const s: Stats = { blocks: 0, bestStreak: 0, nightBlock: false, ogBlock: false, sent: 0, paidPeople: 0, received: 0, balance, named: false };
+  const s: Stats = { blocks: 0, bestStreak: 0, nightBlock: false, ogBlock: false, sent: 0, paidPeople: 0, received: 0, balance, named: false, sealed: false };
   const paid = new Set<string>();
   let streak = 0;
   // Mining rewards stay in memory for every block, so this walk never reads old blocks back from disk.
@@ -175,6 +177,7 @@ export function profile(chain: Chain, names: NameIndex, addresses: string[], bal
     const from = addressFromPublicKey(tx.from);
     if (mine.has(from)) {
       s.sent++;
+      if (markOf(tx)) s.sealed = true;
       if (!mine.has(tx.to) && tx.to !== BURN_ADDRESS) paid.add(tx.to);
     } else if (mine.has(tx.to)) {
       s.received++;

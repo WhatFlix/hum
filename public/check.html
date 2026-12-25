@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="referrer" content="no-referrer">
+<title>Check a Groat seal</title>
+<style>
+  body { font: 17px/1.5 system-ui, sans-serif; background: #06070b; color: #e9e6f2; max-width: 34em; margin: 8vh auto; padding: 0 20px; }
+  h1 { font-size: 28px; margin: 0 0 4px; } b { color: #ff8a5c; } a { color: #5eead4; } .muted { color: #a7a3b8; font-size: 15px; }
+  label { display: block; margin: 20px 0 6px; font-weight: 600; }
+  textarea { width: 100%; box-sizing: border-box; min-height: 74px; padding: 11px; border-radius: 11px; border: 1px solid #34323f; background: #111219; color: inherit; font: 15px/1.5 ui-monospace, monospace; }
+  #drop { border: 2px dashed #4a4759; border-radius: 14px; padding: 22px; text-align: center; } #drop.over { border-color: #ff8a5c; }
+  #file { width: 100%; color: inherit; } @media (hover: none) { #picked { display: none; } }
+  button { margin-top: 18px; padding: 12px 22px; border: 0; border-radius: 11px; background: #ff8a5c; color: #1a0d06; font: 700 16px system-ui, sans-serif; cursor: pointer; }
+  #out { margin-top: 22px; padding: 16px 18px; border-radius: 14px; background: #111219; border-left: 5px solid #4a4759; overflow-wrap: anywhere; } #out:empty { display: none; }
+  #out.ok { border-color: #4ade80; } #out.bad { border-color: #fb7185; }
+</style></head><body>
+<h1>Check a Groat seal</h1>
+<p class="muted">Someone sealed a file or a message in the Groat chain. Check here that it's the same one, and since when it has existed. Your file stays on this device: only the seal's number is looked up.</p>
+<label for="code">Seal code</label><textarea id="code" spellcheck="false" autocomplete="off" placeholder="Paste the code, or the whole message it came in"></textarea>
+<label for="file">The file</label><div id="drop"><input type="file" id="file"><div class="muted" id="picked">or drop it here</div></div>
+<label for="text">Or the message, exactly as it was sealed</label><textarea id="text" spellcheck="false"></textarea>
+<button id="go" type="button">Check</button>
+<div id="out" role="status"></div>
+<p class="muted">You're trusting whoever runs this page to tell you what the chain says. To be sure, check the same code in your own Groat. <a href="/">About this node</a></p>
+<script src="/seal.js"></script><script src="/check.js"></script>
+</body></html>

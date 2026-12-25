@@ -1,0 +1,195 @@
+// Seals: proof that something existed, without showing it.
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { createServer, type AddressInfo } from 'node:net';
+import { join } from 'node:path';
+import { after, describe, test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
+import { Chain } from '../src/chain.ts';
+import { cleanSealText, findSeal, parseSealCode, sealCode, SealBook, sealedAt, sealMark, sealMemo, textFingerprint } from '../src/seal.ts';
+import { txId } from '../src/tx.ts';
+import { Wallet } from '../src/wallet.ts';
+import { add, cleanupAll, grow, makeBlock, mustEnd, pay, tempChain, tempDir, who } from './helpers.ts';
+
+const programs: ChildProcess[] = [];
+const running = () => programs.filter((n) => n.exitCode === null && n.signalCode === null);
+after(async () => {
+  mustEnd(() => running().map((n) => `node ${n.pid}`));
+  await Promise.all(running().map((n) => new Promise((r) => { n.once('exit', r); n.kill(); })));
+  cleanupAll();
+});
+
+const file = (name: string) => fileURLToPath(new URL(`../${name}`, import.meta.url));
+const FILE = createHash('sha256').update('my song').digest('hex');
+const SECRET = '0123456789abcdef'.repeat(2);
+
+/** public/seal.js as a browser runs it. */
+const browser: any = {};
+vm.runInNewContext(readFileSync(file('public/seal.js'), 'utf8'), { window: browser, TextEncoder });
+
+describe('a seal', () => {
+  test('is found by its transaction, waiting or in a block, and goes away with a block that is undone', () => {
+    const c = tempChain(), other = tempChain(), a = who();
+    for (const b of grow(c, a.addr, 3)) assert.equal(add(other, b), null);
+    const tx = pay(a, a.addr, 1, 0, { memo: sealMemo(sealMark(FILE, SECRET)) });
+    assert.equal(findSeal(c, txId(tx)), null);
+    assert.ok('txid' in c.submitTx(tx));
+    assert.deepEqual(findSeal(c, txId(tx)), { mark: sealMark(FILE, SECRET), by: a.addr, height: null, time: null, confirmations: 0 });
+    assert.equal(add(c, makeBlock(c, a.addr, [tx])), null);
+    grow(c, a.addr, 1);
+    assert.deepEqual(findSeal(c, txId(tx)), { mark: sealMark(FILE, SECRET), by: a.addr, height: 4, time: c.blocks[4].header.time, confirmations: 2 });
+    assert.equal(c.tryReorg(structuredClone(grow(other, who().addr, 3)), true).error, undefined);
+    assert.equal(findSeal(c, txId(tx))!.height, null, 'waiting again');
+  });
+
+  test('is only a payment with exactly that memo, never a mining reward', () => {
+    const c = tempChain(), a = who();
+    grow(c, a.addr, 1);
+    const mark = sealMark(FILE, SECRET);
+    const memos = [`seal ${mark} `, `Seal ${mark}`, `seal ${mark.toUpperCase()}`, `seal ${mark.slice(1)}`, 'seal', ''];
+    const txs = memos.map((memo, i) => pay(a, a.addr, 1, i, { memo }));
+    assert.equal(add(c, makeBlock(c, a.addr, txs)), null);
+    for (const t of txs) assert.equal(findSeal(c, txId(t)), null, JSON.stringify(t.memo));
+    assert.equal(findSeal(c, txId(c.blocks[2].txs[0])), null);
+    for (const id of ['', 'nonsense', '0'.repeat(64), c.tip.hash]) assert.equal(findSeal(c, id), null);
+  });
+
+  test("can't be made to look older by the miner of its own block", () => {
+    const c = tempChain(), a = who();
+    grow(c, a.addr, 30);
+    const before = c.tip.header.time;
+    const tx = pay(a, a.addr, 1, 0, { memo: sealMemo(sealMark(FILE, SECRET)) });
+    const early = c.blocks[27].header.time;
+    assert.equal(add(c, makeBlock(c, a.addr, [tx], { time: early })), null, 'the rules before block 500,000 allow an early time');
+    assert.deepEqual(sealedAt(c, txId(tx)), { height: 31, time: before });
+  });
+
+  test('says nothing about what was sealed, even to someone who guesses it', () => {
+    assert.notEqual(sealMark(FILE, SECRET), sealMark(FILE, '1'.repeat(32)));
+    assert.notEqual(sealMark(FILE, SECRET), FILE);
+    // The exact recipe is in PROTOCOL.md: a change here would make every seal made so far fail.
+    assert.equal(sealMark(FILE, SECRET), createHash('sha256').update(`groat-seal-1:${SECRET}:${FILE}`).digest('hex'));
+  });
+
+  test('has a code that survives being pasted from a message or a link', () => {
+    const id = 'ab'.repeat(32), code = sealCode(id, SECRET), want = { txid: id, secret: SECRET };
+    for (const s of [code, ` ${code}\n`, `http://203.0.113.5:7778/check#${code}`, `Seal code: ${code}. Check it!`, code.toUpperCase()]) {
+      assert.deepEqual(parseSealCode(s), want, s);
+      assert.deepEqual({ ...browser.Seal.parse(s) }, want, s);
+    }
+    for (const s of ['', id, `${code}0`, `0${code}`, code.slice(0, -1), undefined, 5, {}]) assert.equal(parseSealCode(s), null, String(s));
+  });
+});
+
+describe('the browser and the node', () => {
+  test('work out the same fingerprints', () => {
+    for (const n of [0, 1, 55, 56, 63, 64, 65, 119, 128, 1000, 70_001]) {
+      const data = randomBytes(n), h = new browser.Seal.Sha256();
+      for (let at = 0, step = 1; at < n; at += step, step = (step * 7) % 97 + 1) h.add(new Uint8Array(data.subarray(at, at + step)));
+      assert.equal(h.hex(), createHash('sha256').update(data).digest('hex'), `${n} bytes`);
+    }
+    for (const s of ['hello', ' two\r\nlines\r\n', 'cafe\u0301', '🦊 fox', '\ud800 half', '']) assert.equal(browser.Seal.ofText(s), textFingerprint(s), JSON.stringify(s));
+    assert.equal(browser.Seal.mark(FILE, SECRET), sealMark(FILE, SECRET));
+    assert.equal(cleanSealText(' a\r\nb\rc \n'), 'a\nb\nc');
+  });
+});
+
+describe("the owner's list of seals", () => {
+  const what = { sha256: FILE, name: 'song.mp3' };
+
+  test('has the secret on the disk before anything is sent', () => {
+    const at = join(tempDir(), 'seals.json');
+    const book = new SealBook(at);
+    let saved: any;
+    const s = book.make(what, (memo, keep) => {
+      keep('ab'.repeat(32));
+      saved = JSON.parse(readFileSync(at, 'utf8'))[0];
+      assert.equal(memo, sealMemo(sealMark(FILE, saved.secret)));
+    });
+    assert.equal(saved.secret, s.secret);
+    assert.deepEqual(new SealBook(at).seals, [s]);
+  });
+
+  test('forgets one that could not be sent, and keeps the rest', () => {
+    const at = join(tempDir(), 'seals.json');
+    const book = new SealBook(at);
+    book.make(what, (_m, keep) => keep('ab'.repeat(32)));
+    assert.throws(() => book.make(what, () => { throw new Error('locked'); }), /locked/);
+    assert.throws(() => book.make(what, (_m, keep) => { keep('cd'.repeat(32)); throw new Error('no coins'); }), /no coins/);
+    assert.deepEqual(new SealBook(at).seals.map((s) => s.txid), ['ab'.repeat(32)]);
+  });
+
+  test('comes back from its backup when the file is damaged', () => {
+    const at = join(tempDir(), 'seals.json');
+    const book = new SealBook(at);
+    for (const id of ['ab', 'cd']) book.make(what, (_m, keep) => keep(id.repeat(32)));
+    writeFileSync(at, '\0'.repeat(200));
+    assert.equal(new SealBook(at).seals.length, 1, 'all but the newest');
+  });
+});
+
+describe('through the programs', () => {
+  async function freePort(): Promise<number> {
+    const s = createServer();
+    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r));
+    const { port } = s.address() as AddressInfo;
+    await new Promise((r) => s.close(r));
+    return port;
+  }
+  async function start(script: string, port: number, path: string, args: string[]) {
+    programs.push(spawn(process.execPath, ['--no-warnings', file(script), '--port', String(port), ...args], { stdio: 'ignore' }));
+    for (let i = 0; i < 100; i++) {
+      try { if ((await fetch(`http://127.0.0.1:${port}${path}`)).ok) return; } catch { /* starting */ }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    throw new Error(`${script} did not start`);
+  }
+
+  test('a dashboard seals and checks, and a public node confirms it', async () => {
+    const dir = tempDir(), pub = tempDir();
+    const main = new Wallet(join(dir, 'wallet.json')).main;
+    grow(new Chain(dir), main.address, 3);
+    const [port, p2p, phone, pubPort] = [await freePort(), await freePort(), await freePort(), await freePort()];
+    await start('src/server.ts', port, '/api/info', ['--p2p-port', String(p2p), '--phone-port', String(phone), '--solo', '--data', dir]);
+    const call = async (path: string, body?: unknown, at = port) => {
+      const r = await fetch(`http://127.0.0.1:${at}${path}`, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      return { status: r.status, body: await r.json() as any };
+    };
+    const made = await call('/api/seals', { sha256: FILE, name: 'my\u202e song.mp3' });
+    assert.equal(made.status, 200, JSON.stringify(made.body));
+    const said = await call('/api/seals', { text: ' It will snow.\r\n' });
+    assert.equal(said.status, 200);
+    for (const bad of [{}, { sha256: 'x' }, { text: '  ' }, { text: 'x'.repeat(2001) }, { sha256: [FILE.slice(1)] }]) assert.equal((await call('/api/seals', bad)).status, 400, JSON.stringify(bad).slice(0, 40));
+
+    const { seals } = (await call('/api/seals')).body;
+    assert.deepEqual(seals.map((s: any) => [s.name, s.text, s.waiting, s.height, s.code]), [['Message', 'It will snow.', true, null, said.body.code], ['my song.mp3', undefined, true, null, made.body.code]]);
+    const check = async (code: string, sha256: string) => (await call('/api/seals/check', { code, sha256 }));
+    assert.equal((await check(made.body.code, FILE)).body.matches, true);
+    assert.equal((await check(made.body.code, textFingerprint('other'))).body.matches, false);
+    assert.equal((await check(said.body.code, textFingerprint('It will snow.'))).body.matches, true);
+    assert.equal((await check(sealCode('0'.repeat(64), SECRET), FILE)).status, 404);
+    assert.equal((await check('nonsense', FILE)).status, 400);
+    assert.equal((await fetch(`http://127.0.0.1:${port}/seal.js`)).status, 200);
+
+    // What the public node has: the same chain, with both seals in a block.
+    const c = new Chain(pub), src = new Chain(dir);
+    for (const b of src.blocks.slice(1)) assert.equal(add(c, b), null);
+    const pending = (await call('/api/mempool')).body.map((t: any) => t.txid);
+    const tx = JSON.parse(readFileSync(join(dir, 'seals.json'), 'utf8')).map((s: any, i: number) =>
+      pay({ kp: main, addr: main.address }, main.address, 1, i, { memo: sealMemo(sealMark(s.sha256, s.secret)) }));
+    assert.deepEqual(tx.map(txId).sort(), pending.sort());
+    assert.equal(add(c, makeBlock(c, main.address, tx)), null);
+    await start('src/public-node.ts', pubPort, '/', ['--data', pub, '--host', '127.0.0.1']);
+    const code = parseSealCode(made.body.code)!;
+    const s = await call('/seal?id=' + code.txid, undefined, pubPort);
+    assert.deepEqual([s.status, s.body.height, s.body.by, s.body.mark], [200, 4, main.address, browser.Seal.mark(FILE, code.secret)]);
+    assert.equal((await call('/seal?id=__proto__', undefined, pubPort)).status, 404);
+    const page = await fetch(`http://127.0.0.1:${pubPort}/check`);
+    assert.match(page.headers.get('content-security-policy')!, /default-src 'none'; script-src 'self';/);
+    assert.match(await page.text(), /Check a Groat seal/);
+    for (const f of ['/check.js', '/seal.js']) assert.match((await fetch(`http://127.0.0.1:${pubPort}${f}`)).headers.get('content-type')!, /javascript/);
+  });
+});

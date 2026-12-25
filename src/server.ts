@@ -21,6 +21,7 @@ import { execFile } from 'node:child_process';
 import { DEFAULT_DATA_DIR, findOldHumData, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
 import { Pool } from './pool.ts';
+import { cleanSealText, findSeal, parseSealCode, sealCode, SealBook, sealedAt, sealMark, SEAL_TEXT_MAX, textFingerprint } from './seal.ts';
 import { Watch } from './watch.ts';
 import { counterSign, inviteSheet } from './kit.ts';
 import { checkOffer, confirmationsFor, endMemo, offerMemo, PerkIndex } from './perks.ts';
@@ -203,9 +204,10 @@ function shopView(tx: Tx, height?: number) {
   return { txid: txId(tx), height: height ?? null, time: height === undefined ? null : chain.blocks[height].header.time, from, fromName: names.nameOf(from)?.name ?? null, amount: tx.amount, memo: tx.memo };
 }
 
-function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true) {
+function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}) {
   if (wallet.locked) throw new LockedError();
   const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
+  keep(txId(tx)); // before it's sent: see SealBook.make
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
   // The owner may have paid again what one of these would pay.
@@ -226,6 +228,7 @@ function loadSeeds(): string[] {
   }
 }
 const perks = new PerkIndex(chain);
+const seals = new SealBook(join(args.data!, 'seals.json'));
 const watch = new Watch(chain);
 watch.onNotable = (n) => {
   console.log(`Chain watch: ${n.depth} block(s) after #${n.fork} were replaced by a branch with more work; ${n.reversed.length} payment(s) did not survive`);
@@ -691,6 +694,35 @@ const routes: Record<string, Handler> = {
     return { txid, name, avatar };
   },
 
+  // Seals (seal.ts): the page sends a file's fingerprint, never the file
+  'GET /api/seals': () => ({
+    seals: seals.seals.map(({ secret, ...s }) => ({
+      ...s, code: sealCode(s.txid, secret), ...(sealedAt(chain, s.txid) ?? { height: null, time: null }), waiting: chain.mempool.has(s.txid),
+    })).reverse(),
+    checkAt: p2p.publicNode()?.address ?? null,
+  }),
+  'POST /api/seals': (body) => {
+    const text = body?.text === undefined ? undefined : cleanSealText(String(body.text));
+    if (text !== undefined && (!text || text.length > SEAL_TEXT_MAX)) throw new HttpError(400, text ? `that's over ${SEAL_TEXT_MAX.toLocaleString('en-GB')} characters: save it as a file and seal that` : 'write something to seal first');
+    const sha256 = text === undefined ? String(body?.sha256 ?? '') : textFingerprint(text);
+    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new HttpError(400, 'choose a file, or write something to seal');
+    const fee = parseCoins('0.0001')!;
+    const spendable = (a: string) => (chain.accounts.get(a)?.balance ?? 0) - maturingOf(a);
+    const from = [wallet.main, ...wallet.keys].find((k) => spendable(k.address) >= fee + 1) ?? wallet.main;
+    const name = text === undefined ? (cleanMotto(String(body?.name ?? '').slice(0, 300)) || 'File') : 'Message';
+    const s = seals.make({ sha256, name, ...(text === undefined ? {} : { text }) }, (memo, keep) => { sendFrom(from, from.address, 1, fee, memo, true, keep); });
+    return { txid: s.txid, code: sealCode(s.txid, s.secret) };
+  },
+  'POST /api/seals/check': (body) => {
+    const code = parseSealCode(body?.code);
+    if (!code) throw new HttpError(400, "that isn't a seal code: it's 97 characters long, with one dot. Check that all of it was copied");
+    const sha256 = String(body?.sha256 ?? '');
+    if (!/^[0-9a-f]{64}$/.test(sha256)) throw new HttpError(400, 'add the file or the message too: the code alone only says that something was sealed');
+    const found = findSeal(chain, code.txid);
+    if (!found) throw new HttpError(404, 'your node does not have that seal. It may be too new, or the code is wrong');
+    return { ...found, matches: sealMark(sha256, code.secret) === found.mark, name: names.nameOf(found.by)?.name ?? null, mine: !!wallet.get(found.by) };
+  },
+
   // The phone pool
   'GET /api/pool': () => {
     const sum = pool.summary();
@@ -869,6 +901,11 @@ function serveStatic(path: string, res: ServerResponse): boolean {
   if (path === '/manifest.webmanifest') {
     res.writeHead(200, { 'content-type': 'application/manifest+json', 'cache-control': 'no-cache' });
     res.end(JSON.stringify(manifest()));
+    return true;
+  }
+  if (path === '/seal.js') {
+    res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
+    res.end(readFileSync(join(root, 'public', 'seal.js')));
     return true;
   }
   if (path === '/sw.js') {
