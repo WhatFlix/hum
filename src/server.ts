@@ -5,7 +5,7 @@ import { copyDurable, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { ADDRESS_PREFIX, STEPS, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, MAX_PENDING_PER_SENDER, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { ADDRESS_PREFIX, STEPS, TEST_CHAIN, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, MAX_PENDING_PER_SENDER, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { blockReward, Chain } from './chain.ts';
 import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
@@ -27,7 +27,7 @@ import { counterSign, inviteSheet } from './kit.ts';
 import { checkOffer, confirmationsFor, endMemo, offerMemo, PerkIndex } from './perks.ts';
 import { isSale, recentSales } from './sales.ts';
 import { waitLeft } from './clock.ts';
-import { betTerms, dealTerms, groupTerms, tooLate, wayBlocked, type Pot, type Step } from './pots.ts';
+import { betTerms, dealTerms, groupTerms, parseStep, tooLate, wayBlocked, type Pot, type Step } from './pots.ts';
 import { checkRules, DEFAULT_RULES, leaving, OVER_LIMIT, roomLeft, rulesOf, type Asked } from './safe.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -240,7 +240,8 @@ function ownKey(address: unknown) {
 const PEOPLE: Record<string, string> = { other: 'the other person', referee: 'the referee', guard: 'the guard', refuge: 'the safe place', heir: 'the heir', of: 'the account', to: 'where the coins go' };
 function someone(v: unknown, what: string): string {
   const s = String(v ?? '').trim();
-  const a = isValidAddress(s) ? s : names.lookup(s.replace(/^@/, ''))?.address;
+  // Only with the @: a plain "Bob" must never quietly become a stranger who has claimed that name.
+  const a = isValidAddress(s) ? s : s.startsWith('@') ? names.lookup(s)?.address : undefined;
   if (!a) throw new HttpError(400, `${PEOPLE[what]}: choose somebody, or paste a full address or an @name`);
   return a;
 }
@@ -387,8 +388,8 @@ p2p.start();
 // Settings changed from the dashboard (kept in data/settings.json).
 const settingsFile = join(args.data!, 'settings.json');
 const settings = {
-  miningPower: 100, // % of the time the miner works: 0 = paused
-  miningDevice: 'gpu' as 'cpu' | 'gpu' | 'both', // what mines: the processor, the graphics card (if there is one), or both
+  miningPower: TEST_CHAIN ? 25 : 100, // % of the time the miner works: 0 = paused
+  miningDevice: (TEST_CHAIN ? 'cpu' : 'gpu') as 'cpu' | 'gpu' | 'both', // what mines: the processor, the graphics card (if there is one), or both. The test chain stays out of the real one's way
   openToInternet: false, // ask the router (UPnP) to forward the P2P port so internet peers can connect
   motto: '', // struck into every block this node's miners find
   upnpPermanent: false, // the router made a forward that never expires: remove it if we start up closed
@@ -443,6 +444,7 @@ function txView(tx: Tx, location?: { height: number; index: number }) {
     fee: tx.fee,
     nonce: tx.nonce,
     memo: tx.memo,
+    ...(tx.step === undefined ? {} : { step: (parseStep(tx.step) as Step).do }),
     signature: tx.from === COINBASE ? null : { scheme: SIGNATURE_SCHEME, bytes: SIGNATURE_BYTES },
     height: location?.height ?? null,
     confirmations: location ? chain.height - location.height + 1 : 0,
@@ -840,7 +842,8 @@ const routes: Record<string, Handler> = {
   ...(STEPS ? {
     'GET /api/steps': () => ({
       me: wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), safe: safeView(k.address) })),
-      height: chain.height, defaults: DEFAULT_RULES, lookingAfter: lookingAfter(), pots: potsToShow().map(([id, p]) => potView(id, p)),
+      height: chain.height, defaults: DEFAULT_RULES,
+      waiting: [...chain.mempool.values()].filter((t) => t.step !== undefined && wallet.keys.some((k) => k.publicKey === t.from)).map((t) => { const s: any = parseStep(t.step); return { do: s.do, on: s.pot ?? s.of ?? addressFromPublicKey(t.from) }; }), lookingAfter: lookingAfter(), pots: potsToShow().map(([id, p]) => potView(id, p)),
     }),
     'POST /api/safe/rules': (body: any) => {
       const from = ownKey(body?.from);

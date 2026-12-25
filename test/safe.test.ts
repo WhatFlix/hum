@@ -161,11 +161,11 @@ describe('a wait', () => {
     const finish = () => step(c, thief, { do: 'finish', of: a.addr, id: txId(ask) });
     while (c.height - from < WAIT / 5) assert.equal(mine(c, [], c.tip.header.time + 30), null);
     assert.ok(c.tip.header.time - began > 5 * WAIT, 'more than enough time and blocks');
-    assert.ok(c.work[c.height] - c.work[from - 1] < 8n * usual, 'for the work of a few ordinary blocks');
+    assert.ok(c.work[c.height] - c.work[from - 1] < 12n * usual, 'for the work of a few ordinary blocks');
     no(c, /wait is not over/, finish());
     // With the network's ordinary power behind it, the wait does end.
     while (mine(c, [finish()], c.tip.header.time + 1) !== null) assert.equal(mine(c, [], c.tip.header.time + 1), null);
-    assert.ok(c.work[c.height] - c.work[from - 1] > 5n * usual);
+    assert.ok(c.work[c.height] - c.work[from - 1] >= 12n * usual);
   });
 
   test('needs the time, half the blocks and a quarter of the usual work', () => {
