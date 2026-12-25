@@ -173,14 +173,15 @@ export interface Reorg {
 
 export class Chain {
   readonly blocks: Block[] = [];
+  private readonly store = new BlockStore({ blocks: this.blocks, bodyFromDisk: (h) => this.readBody(this.fileEnd[h - 1], this.fileEnd[h], this.store.hash(h)) });
   readonly accounts = new Map<string, Account>();
   readonly mempool = new Map<string, Tx>();
   /** txid → where it was mined */
-  readonly txIndex = new IdIndex<Loc>((l) => l, (l) => l);
+  readonly txIndex = new IdIndex<Loc>((l) => l, (l) => l, (l) => (this.blocks[l.height] instanceof OldBlock ? this.store.idAt(l) : txId(this.txAt(l.height, l.index)!)));
   /** address → txs that touch it */
   readonly addressIndex = new Map<string, LocList>();
   /** block hash → height, for blocks on the current chain */
-  readonly heightOf = new IdIndex<number>((height) => ({ height, index: 0 }), (l) => l.height);
+  readonly heightOf = new IdIndex<number>((height) => ({ height, index: 0 }), (l) => l.height, (l) => this.blocks[l.height].hash);
   /** cumulative expected hashes up to each height; the chain with the most work wins */
   readonly work: bigint[] = [];
   /** per block: the accounts it changed and their values before it, so it can be undone */
@@ -189,7 +190,6 @@ export class Chain {
   private undoFrom = 0;
   /** Blocks below this height, which can never be undone any more, are kept in compact form (see compact.ts). */
   private packedTo = 1;
-  private readonly store = new BlockStore({ blocks: this.blocks, bodyFromDisk: (h) => this.readBody(this.fileEnd[h - 1], this.fileEnd[h], this.store.hash(h)) });
   private readonly packEvery: number;
   /** True while switching branches, when every undo record may still be needed to put things back. */
   private switching = false;
@@ -256,7 +256,10 @@ export class Chain {
     const take = (bytes: Buffer, end: number): boolean => {
       line++;
       const text = bytes.toString('utf8');
-      if (text === '' || text === '\r') return true;
+      if (text === '' || text === '\r') {
+        this.fileEnd[this.height] = end; // counted, or every later block would be looked for in the wrong place
+        return true;
+      }
       // A power cut while a block was being saved leaves a cut-off line or a run of zero bytes.
       if (!text.replace(/\u0000+/g, '').trim()) { problem = 'blank (zero bytes)'; badLine = line; return false; }
       let block: Block;
@@ -496,7 +499,7 @@ export class Chain {
       this.blocks[h] = this.store.add(b, this.coinbaseAt(h), this.txCountAt(h));
     }
     this.packedTo = this.undoFrom;
-    this.txIndex.settle(this.packedTo);
+    this.txIndex.settle(this.packedTo, (id, l) => { if (l.index) this.store.keepId(l.height, l.index, id); });
     this.heightOf.settle(this.packedTo);
   }
 
@@ -575,7 +578,7 @@ export class Chain {
     let b: any = null;
     try { b = JSON.parse(buf.toString('utf8')); } catch { /* checked below */ }
     // The block must be exactly where it was saved; anything else is refused rather than shown as this block.
-    if (!b || b.hash !== hash || !Array.isArray(b.txs)) throw new Error(`block ${hash.slice(0, 16)} could not be read back from the chain file`);
+    if (!b || Chain.hashOf(b) !== hash || !Array.isArray(b.txs)) throw new Error(`block ${hash.slice(0, 16)} could not be read back from the chain file`);
     this.bodyCache.set(hash, b.txs);
     if (this.bodyCache.size > 64) this.bodyCache.delete(this.bodyCache.keys().next().value!);
     return b.txs;

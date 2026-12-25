@@ -2,9 +2,10 @@
 // 17,280 blocks a day that fills a small server within months. Once a block is too old to ever be undone (see
 // MAX_REORG_DEPTH) it moves in here: about 100 bytes in plain buffers, plus a small stand-in that looks like the block.
 // Nothing here is a rule or a file format: it only changes how this computer remembers its own chain.
+import { randomBytes } from 'node:crypto';
 import type { Block, BlockHeader } from './block.ts';
 import { BLOCK_VERSION } from './config.ts';
-import { COINBASE, type Tx } from './tx.ts';
+import { COINBASE, txId, type Tx } from './tx.ts';
 
 export interface Loc { height: number; index: number }
 
@@ -27,6 +28,8 @@ export class BlockStore {
   /** Miners' addresses and mottoes: the same few come back all the time, so each is kept once. */
   private readonly words: string[] = [''];
   private readonly wordAt = new Map<string, number>([['', 0]]);
+  /** Ids of old payments, 32 bytes each, by block: working them out again would mean reading the disk. */
+  private readonly paid = new Map<number, Buffer>();
   readonly source: Source;
 
   constructor(source: Source) {
@@ -56,6 +59,17 @@ export class BlockStore {
     chunk.writeUInt32LE(count, at + 84);
     chunk.writeDoubleLE(coinbase.amount, at + 88);
     return new OldBlock(this, b.height);
+  }
+
+  /** Remembers the id of payment `index` (from 1) of block `h`. They come in order. */
+  keepId(h: number, index: number, id: string) {
+    const b = Buffer.from(id, 'hex');
+    this.paid.set(h, index === 1 ? b : Buffer.concat([this.paid.get(h)!, b]));
+  }
+
+  /** The id of a transaction in an old block. */
+  idAt({ height, index }: Loc): string {
+    return index ? this.paid.get(height)!.toString('hex', (index - 1) * 32, index * 32) : txId(this.coinbase(height));
   }
 
   private hex(h: number, from: number): string {
@@ -106,65 +120,87 @@ export class OldBlock implements Block {
   }
 }
 
+/** A secret number per start, so nobody outside can pick ids that crowd together in the table below. */
+const K0 = randomBytes(4).readInt32LE(), K1 = randomBytes(4).readInt32LE();
+
+/** HalfSipHash-2-4 over the first 16 bytes of an id: where it goes in the table, for those who know the secret. */
+export function sipId(id: string, k0 = K0, k1 = K1): number {
+  let v0 = k0, v1 = k1, v2 = 0x6c796765 ^ k0, v3 = 0x74656462 ^ k1;
+  const round = () => {
+    v0 = (v0 + v1) | 0; v1 = (v1 << 5) | (v1 >>> 27); v1 ^= v0; v0 = (v0 << 16) | (v0 >>> 16);
+    v2 = (v2 + v3) | 0; v3 = (v3 << 8) | (v3 >>> 24); v3 ^= v2;
+    v0 = (v0 + v3) | 0; v3 = (v3 << 7) | (v3 >>> 25); v3 ^= v0;
+    v2 = (v2 + v1) | 0; v1 = (v1 << 13) | (v1 >>> 19); v1 ^= v2; v2 = (v2 << 16) | (v2 >>> 16);
+  };
+  const word = (m: number) => { v3 ^= m; round(); round(); v0 ^= m; };
+  for (let i = 0; i < 32; i += 8) word(parseInt(id.slice(i, i + 8), 16) | 0);
+  word(16 << 24); // the length, as SipHash ends every message
+  v2 ^= 0xff;
+  for (let i = 0; i < 4; i++) round();
+  return (v1 ^ v3) >>> 0;
+}
+
 /**
- * Where old ids are (transactions, or blocks with index 0), 16 bytes a place instead of about 150. It keeps the first
- * 12 bytes of each id: nobody can make a second id that starts the same (that takes 2^96 tries). Only ever added to.
+ * Where old ids are (transactions, or blocks with index 0), 12 bytes a place instead of about 150. The table only holds
+ * a 4-byte hash of each id; a match counts once the id itself, looked up in the chain by `idAt`, is the same.
  */
 class OldIds {
-  private slots = new Uint32Array(4 * 1024);
+  private hashes = new Uint32Array(1024);
+  private where = new Float64Array(1024); // height * 65,536 + index; 0 = free (the first block is never in here)
   size = 0;
+  private readonly idAt: (l: Loc) => string;
 
-  private static key(id: string): [number, number, number] {
-    return [parseInt(id.slice(0, 8), 16), parseInt(id.slice(8, 16), 16), parseInt(id.slice(16, 24), 16)];
+  constructor(idAt: (l: Loc) => string) {
+    this.idAt = idAt;
   }
 
-  /** The slot holding this id, or the free one where it would go. */
-  private find(a: number, b: number, c: number): number {
-    const s = this.slots;
-    const mask = s.length / 4 - 1;
-    // Block ids and payment ids are both hashes, so their own bits spread them evenly.
-    for (let i = (a ^ c) & mask; ; i = (i + 1) & mask) {
-      const at = i * 4;
-      if (!s[at + 3] || (s[at] === a && s[at + 1] === b && s[at + 2] === c)) return at;
-    }
-  }
-
-  private put(a: number, b: number, c: number, where: number) {
-    const at = this.find(a, b, c);
-    if (!this.slots[at + 3]) this.size++;
-    this.slots[at] = a;
-    this.slots[at + 1] = b;
-    this.slots[at + 2] = c;
-    this.slots[at + 3] = where;
+  /** Puts it in the first free place from where it belongs. */
+  private put(hash: number, where: number) {
+    const mask = this.hashes.length - 1;
+    let i = hash & mask;
+    while (this.where[i]) i = (i + 1) & mask;
+    this.hashes[i] = hash;
+    this.where[i] = where;
   }
 
   set(id: string, { height, index }: Loc) {
-    if ((this.size + 1) * 4 > (this.slots.length / 4) * 3) {
-      const old = this.slots;
-      this.slots = new Uint32Array(old.length * 2);
-      this.size = 0;
-      for (let i = 0; i < old.length; i += 4) if (old[i + 3]) this.put(old[i], old[i + 1], old[i + 2], old[i + 3]);
+    if ((this.size + 1) * 4 > this.hashes.length * 3) {
+      const { where: old, hashes } = this;
+      this.hashes = new Uint32Array(old.length * 2);
+      this.where = new Float64Array(old.length * 2);
+      for (let i = 0; i < old.length; i++) if (old[i]) this.put(hashes[i], old[i]);
     }
-    this.put(...OldIds.key(id), height * 64 + index);
+    this.put(sipId(id), height * 65_536 + index);
+    this.size++;
   }
 
   get(id: string): Loc | undefined {
     if (typeof id !== 'string' || !ID.test(id)) return undefined;
-    const where = this.slots[this.find(...OldIds.key(id)) + 3];
-    return where ? { height: Math.floor(where / 64), index: where % 64 } : undefined;
+    const hash = sipId(id);
+    const mask = this.hashes.length - 1;
+    for (let i = hash & mask; this.where[i]; i = (i + 1) & mask) {
+      if (this.hashes[i] !== hash) continue;
+      const loc = locOf(this.where[i]);
+      if (this.idAt(loc) === id) return loc;
+    }
+    return undefined;
   }
 }
+
+const locOf = (n: number): Loc => ({ height: Math.floor(n / 65_536), index: n % 65_536 });
 
 /** id → place in the chain. Recent ids are in an ordinary Map, which can also forget them; old ones only take room. */
 export class IdIndex<V> {
   private readonly recent = new Map<string, V>();
-  private readonly old = new OldIds();
+  private readonly old: OldIds;
   private readonly toLoc: (v: V) => Loc;
   private readonly fromLoc: (l: Loc) => V;
 
-  constructor(toLoc: (v: V) => Loc, fromLoc: (l: Loc) => V) {
+  /** `idAt`: the id at a place that has been settled. */
+  constructor(toLoc: (v: V) => Loc, fromLoc: (l: Loc) => V, idAt: (l: Loc) => string) {
     this.toLoc = toLoc;
     this.fromLoc = fromLoc;
+    this.old = new OldIds(idAt);
   }
 
   get size(): number { return this.recent.size + this.old.size; }
@@ -181,12 +217,16 @@ export class IdIndex<V> {
   /** Only for blocks that can still be undone; those are never among the old ones. */
   delete(id: string) { this.recent.delete(id); }
 
-  /** Moves everything below `height` to the old ones, except the first block. Ids come in in chain order, so it's at the front. */
-  settle(height: number) {
+  /**
+   * Moves everything below `height` to the old ones, except the first block. Ids come in in chain order, so it's at the
+   * front. `each` is told every id before it is forgotten here.
+   */
+  settle(height: number, each: (id: string, l: Loc) => void = () => {}) {
     for (const [id, v] of this.recent) {
       const loc = this.toLoc(v);
       if (loc.height >= height) break;
       if (loc.height === 0) continue;
+      each(id, loc);
       this.old.set(id, loc);
       this.recent.delete(id);
     }
@@ -203,7 +243,7 @@ export class LocList {
 
   at(i: number): Loc | undefined {
     const n = this.at_.at(i);
-    return n === undefined ? undefined : { height: Math.floor(n / 65_536), index: n % 65_536 };
+    return n === undefined ? undefined : locOf(n);
   }
 
   *[Symbol.iterator](): Generator<Loc> {

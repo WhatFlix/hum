@@ -2,7 +2,10 @@
 import assert from 'node:assert/strict';
 import { after, describe, test } from 'node:test';
 import { Chain } from '../src/chain.ts';
-import { OldBlock } from '../src/compact.ts';
+import { IdIndex, OldBlock, type Loc } from '../src/compact.ts';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { Follower } from '../src/follow.ts';
 import { txId } from '../src/tx.ts';
 import { add, cleanupAll, makeBlock, pay, tempDir, who } from './helpers.ts';
@@ -68,6 +71,50 @@ describe('old blocks in compact form', () => {
       assert.equal(c.txIndex.has(id), false);
     }
     assert.equal(c.heightOf.get(c.blocks[3].hash), 3);
+  });
+
+  test('an id counts only if all of it is right', () => {
+    const [a, b] = [who(), who()];
+    const c = new Chain(tempDir(), { ...SMALL, packEvery: 1 });
+    assert.equal(add(c, makeBlock(c, a.addr)), null);
+    for (let i = 0; i < 40; i++) assert.equal(add(c, makeBlock(c, a.addr, [pay(a, b.addr, 1000, i)])), null);
+    const [hash, reward, paid] = [c.blocks[5].hash, txId(c.blocks[5].txs[0]), txId(c.blocks[5].txs[1])];
+    assert.deepEqual([c.heightOf.get(hash), c.txIndex.get(reward), c.txIndex.get(paid)], [5, { height: 5, index: 0 }, { height: 5, index: 1 }]);
+    const off = (id: string) => id.slice(0, 63) + (id[63] === '0' ? '1' : '0');
+    assert.deepEqual([c.heightOf.get(off(hash)), c.txIndex.get(off(reward)), c.txIndex.get(off(paid)), c.locate([off(hash)])], [undefined, undefined, undefined, 0]);
+  });
+
+  test('picking ids that start alike does not slow the lookup down, and any height fits', () => {
+    // 20,000 ids alike in their first 12 bytes but for a few bits: as bad as somebody could make them.
+    const ids = Array.from({ length: 20_000 }, (_, i) => 'ab'.repeat(8) + createHash('sha256').update(String(i)).digest('hex').slice(16));
+    const far = 100_000_000;
+    const index = new IdIndex<Loc>((l) => l, (l) => l, (l) => ids[l.height - far]);
+    ids.forEach((id, i) => index.set(id, { height: far + i, index: 0 }));
+    const start = performance.now();
+    index.settle(far + ids.length);
+    ids.forEach((id, i) => assert.equal(index.get(id)!.height, far + i));
+    for (let i = 0; i < 20_000; i++) assert.equal(index.get('ab'.repeat(8) + createHash('sha256').update(`no${i}`).digest('hex').slice(16)), undefined);
+    assert.equal(index.size, ids.length);
+    assert.ok(performance.now() - start < 3_000, `${performance.now() - start} ms`);
+  });
+
+  test('a blank line in the chain file does not make later blocks land in the wrong place', () => {
+    const dir = tempDir();
+    const [a, b] = [who(), who()];
+    let c = new Chain(dir, SMALL);
+    for (let i = 0; i < 6; i++) add(c, makeBlock(c, a.addr));
+    const rival = new Chain(tempDir(), SMALL);
+    writeFileSync(join(dir, 'blocks.jsonl'), readFileSync(join(dir, 'blocks.jsonl'), 'utf8') + '\n\r\n');
+    c = new Chain(dir, SMALL);
+    for (let i = 0; i < 4; i++) add(c, makeBlock(c, a.addr));
+    for (const x of c.blocks.slice(1, 9)) add(rival, x); // the split comes after the blank line
+    const branch = [0, 1, 2, 3].map(() => { const x = makeBlock(rival, b.addr); add(rival, x); return x; });
+    assert.equal(c.tryReorg(structuredClone(branch), true).disconnected, 2);
+    assert.equal(new Chain(dir, SMALL).tip.hash, c.tip.hash);
+    for (let i = 0; i < 20; i++) assert.equal(add(c, makeBlock(c, a.addr, i < 5 ? [pay(a, b.addr, 1000, i)] : [])), null);
+    const again = new Chain(dir, SMALL);
+    assert.deepEqual([again.damaged, again.tip.hash], [false, c.tip.hash]);
+    assert.equal(again.blocks[14].txs.length, 2);
   });
 
   test('changing what was read changes nothing in the chain', () => {
