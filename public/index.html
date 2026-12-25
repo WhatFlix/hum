@@ -387,7 +387,7 @@
     <button data-view="explorer">Explorer</button>
     <button data-view="network">Network</button>
     <button data-view="me">Me</button>
-    <button id="potsNav" type="button" hidden>Pots</button>
+    <button id="potsNav" type="button" hidden>Safe &amp; Pots</button>
   </nav>
   <button class="btn ghost sm pc-only" id="phoneBtn" type="button" title="Open Groat on your phone">📱 Phone</button>
   <button class="me-chip" id="meChip" data-nav="me" title="Your profile"><span class="av" id="chipAv">🙂</span><span class="nm" id="chipName">Me</span><span class="lv" id="chipLv"></span></button>
@@ -1244,7 +1244,7 @@ async function poll() {
     TK = i.ticker;
     document.title = i.coin;
     document.querySelectorAll('.tk').forEach((e) => (e.textContent = i.ticker));
-    $('potsNav').hidden = !i.pots;
+    $('potsNav').hidden = !i.steps;
     document.querySelectorAll('.coin-name').forEach((e) => (e.textContent = i.coin));
   }
   $('dot').classList.add('on');
@@ -1644,6 +1644,7 @@ $('sendForm').addEventListener('submit', (e) => { e.preventDefault(); return onc
     msg.className = 'msg ok'; msg.innerHTML = `Sent ${esc(r.amount)} ${TK} — <a data-tx="${r.txid}">${short(r.txid, 8)}</a> confirms in the next block.`;
     toast('Transaction sent', `${r.amount} ${TK} to ${who(r.to, 8)} · waiting for a block`, 'recv', '↑');
     sound.play('send');
+    if (r.wait) { msg.textContent = `That's more than your limit, so it leaves in about ${Math.ceil(r.wait / 60)} minutes. You can stop it until then: see Safe & Pots.`; }
     $('fAmount').value = ''; $('fMemo').value = '';
     await loadWallet();
   } catch (err) { msg.className = 'msg err'; msg.textContent = err.message; }

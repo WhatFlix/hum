@@ -5,7 +5,7 @@ import { copyDurable, readJsonSafe, writeFileAtomic } from './safefile.ts';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
-import { ADDRESS_PREFIX, POTS, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, MAX_PENDING_PER_SENDER, TARGET_BLOCK_TIME, TICKER } from './config.ts';
+import { ADDRESS_PREFIX, STEPS, COIN, COINBASE_MATURITY, POW, COIN_NAME, POCKET_HOME, DEFAULT_P2P_PORT, DEFAULT_PORT, HALVING_INTERVAL, MAX_MEMO_LENGTH, MAX_PENDING_PER_SENDER, TARGET_BLOCK_TIME, TICKER } from './config.ts';
 import { blockReward, Chain } from './chain.ts';
 import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
@@ -26,7 +26,9 @@ import { Watch } from './watch.ts';
 import { counterSign, inviteSheet } from './kit.ts';
 import { checkOffer, confirmationsFor, endMemo, offerMemo, PerkIndex } from './perks.ts';
 import { isSale, recentSales } from './sales.ts';
-import { betTerms, dealTerms, groupTerms, safeTerms, wayBlocked, type Moment, type Pot, type Step } from './pots.ts';
+import { waitLeft } from './clock.ts';
+import { betTerms, dealTerms, groupTerms, tooLate, wayBlocked, type Pot, type Step } from './pots.ts';
+import { checkRules, DEFAULT_RULES, leaving, OVER_LIMIT, roomLeft, rulesOf, type Asked } from './safe.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const { values: args } = parseArgs({
@@ -205,9 +207,9 @@ function shopView(tx: Tx, height?: number) {
   return { txid: txId(tx), height: height ?? null, time: height === undefined ? null : chain.blocks[height].header.time, from, fromName: names.nameOf(from)?.name ?? null, amount: tx.amount, memo: tx.memo };
 }
 
-function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}, pot?: Step) {
+function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}, step?: Step) {
   if (wallet.locked) throw new LockedError();
-  const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo, ...(pot ? { pot: JSON.stringify(pot) } : {}) }, key);
+  const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo, ...(step ? { step: JSON.stringify(step) } : {}) }, key);
   keep(txId(tx)); // before it's sent: see SealBook.make
   const r = chain.submitTx(tx);
   if ('error' in r) throw new HttpError(400, r.error);
@@ -228,37 +230,87 @@ function loadSeeds(): string[] {
     return [];
   }
 }
-// ---- pots (test chain only) ----
-function potKey(address: unknown) {
+// ---- protected accounts and pots (test chain only: safe.ts, pots.ts) ----
+const STEP_COST = 10_000; // 0.0001
+function ownKey(address: unknown) {
   const k = wallet.get(String(address ?? ''));
   if (!k) throw new HttpError(400, 'choose one of your own addresses');
   return k;
 }
-function potAddress(v: unknown, what: string): string {
+const PEOPLE: Record<string, string> = { other: 'the other person', referee: 'the referee', guard: 'the guard', refuge: 'the safe place', heir: 'the heir', of: 'the account', to: 'where the coins go' };
+function someone(v: unknown, what: string): string {
   const s = String(v ?? '').trim();
   const a = isValidAddress(s) ? s : names.lookup(s.replace(/^@/, ''))?.address;
-  if (!a) throw new HttpError(400, `${({ other: 'the other person', referee: 'the referee', guard: 'the guard', refuge: 'the safe place', heir: 'the heir', to: 'where the coins go' } as Record<string, string>)[what]}: paste a full address or an @name`);
+  if (!a) throw new HttpError(400, `${PEOPLE[what]}: choose somebody, or paste a full address or an @name`);
   return a;
 }
-/** Seconds until a wait is over, by the clock and by the number of blocks it needs. */
-const potLeft = (from: Moment, seconds: number, at: Moment) =>
-  Math.max(0, seconds - (at.time - from.time), (Math.floor(seconds / (2 * TARGET_BLOCK_TIME)) - (at.height - from.height)) * TARGET_BLOCK_TIME);
-function potView(id: string, p: Pot) {
-  const at: Moment = { height: chain.height + 1, time: Math.max(Math.floor(Date.now() / 1000), chain.earliestTime()) };
+function wholeSeconds(v: unknown): number {
+  const n = Number(v);
+  if (!Number.isSafeInteger(n) || n < 1) throw new HttpError(400, 'choose how long to wait');
+  return n;
+}
+const sendStep = (from: ReturnType<typeof ownKey>, step: Step, amount = 0) => sendFrom(from, from.address, amount, STEP_COST, '', true, undefined, step);
+
+/** What this computer asked for itself. Anything else waiting to leave one of its accounts was asked for by somebody else. */
+const askedFile = join(args.data!, 'asked.json');
+let askedHere = new Set<string>(STEPS ? readJsonSafe<string[]>(askedFile, []).value : []);
+function askFrom(key: ReturnType<typeof ownKey>, step: Step, quiet = false): string {
+  const id = sendStep(key, step);
+  if (!quiet) {
+    askedHere = new Set([...askedHere].slice(-500)).add(id);
+    try { writeFileAtomic(askedFile, JSON.stringify([...askedHere])); } catch { /* it then warns about our own request, which does no harm */ }
+  }
+  return id;
+}
+/** What was asked for here and has waited long enough goes out by itself. */
+function finishAsked() {
+  if (wallet.locked) return;
+  const now = chain.nextMoment();
+  for (const k of wallet.keys) for (const a of chain.accounts.get(k.address)?.safe?.asked ?? []) {
+    if (!askedHere.has(a.id) || waitLeft(a.at, now, a.wait)) continue;
+    try { sendStep(k, { do: 'finish', of: k.address, id: a.id }); } catch { /* already on its way, or no coins for the fee */ }
+  }
+}
+if (STEPS) setInterval(finishAsked, 5_000).unref();
+
+const askedView = (a: Asked, own: boolean) => ({ id: a.id, to: a.to ?? null, amount: a.amount ?? null, rules: a.rules ?? null, left: waitLeft(a.at, chain.nextMoment(), a.wait), strange: own && !askedHere.has(a.id) });
+function safeView(address: string) {
+  const a = chain.accounts.get(address), now = chain.nextMoment(), rules = rulesOf(a);
+  return { rules, isDefault: !a?.safe?.rules, unused: !a?.nonce && !chain.pendingNonce(address), room: roomLeft(a, now), leaving: leaving(a), asked: (a?.safe?.asked ?? []).map((x) => askedView(x, true)),
+    heirIn: rules.heir ? waitLeft(a!.safe!.seen!, now, rules.heirAfter) : null };
+}
+/** Other people's accounts that one of ours is a guard or the heir of. */
+function lookingAfter() {
+  const now = chain.nextMoment(), out = [];
+  for (const [address, a] of chain.accounts) {
+    const r = a.safe?.rules;
+    if (!r) continue;
+    const guard = r.guards.find((g) => wallet.get(g)), heir = wallet.get(r.heir)?.address;
+    if (guard || heir) out.push({ address, guard: guard ?? null, heir: heir ?? null, refuge: r.refuge, balance: a.balance + leaving(a), asked: a.safe!.asked.map((x) => askedView(x, false)), heirIn: heir ? waitLeft(a.safe!.seen!, now, r.heirAfter) : null });
+  }
+  return out;
+}
+/** Every open pot one of our addresses has a part in, then the newest others. */
+function potsToShow(): [string, Pot][] {
   const mine = wallet.keys.map((k) => k.address);
-  const t = p.terms;
+  const ours: [string, Pot][] = [], rest: [string, Pot][] = [];
+  for (const e of [...chain.pots].reverse()) {
+    const [, { terms: t, closed, given }] = e;
+    const named = mine.some((a) => given.some(([g]) => g === a) || (t.from !== 'anyone' && t.from.includes(a)) || t.ways.some((w) => w.to === a || (w.by !== 'anyone' && w.by.includes(a))));
+    if (named && !closed) ours.push(e);
+    else if (rest.length < 100) rest.push(e);
+  }
+  return [...ours, ...rest];
+}
+function potView(id: string, p: Pot) {
+  const now = chain.nextMoment();
+  const mine = wallet.keys.map((k) => k.address);
+  const t = p.terms, late = tooLate(p, now);
   return {
-    id, kind: t.kind, note: t.note, balance: p.balance, least: t.least, even: !!t.even, goal: t.goal ?? null, from: t.from, given: p.given, guards: t.guards ?? [], owners: t.owners ?? [],
-    closed: p.closed ? { how: Number(p.closed.how.split(' ')[1]), time: p.closed.at.time } : null,
-    asked: p.asked ? { way: p.asked.way, to: p.asked.to, amount: p.asked.amount, left: potLeft(p.asked.at, t.ways[p.asked.way].ask!, at) } : null,
-    canPut: p.closed ? [] : mine.filter((a) => (t.from === 'anyone' || t.from.includes(a)) && !(t.even && p.given.some(([g]) => g === a))),
-    canStop: p.closed || !p.asked ? [] : mine.filter((a) => t.guards?.includes(a) || t.owners?.includes(a)),
-    canSeen: p.closed ? [] : mine.filter((a) => t.owners?.includes(a)),
-    ways: t.ways.map((w, i) => ({
-      ...w, left: w.wait === undefined ? 0 : potLeft(w.since === 'seen' ? p.seen : p.opened, w.wait, at),
-      canAsk: w.ask === undefined ? [] : mine.filter((a) => !wayBlocked(p, i, a, at, true)),
-      canTake: mine.filter((a) => !wayBlocked(p, i, a, at)),
-    })),
+    id, kind: t.kind, note: t.note, balance: p.balance, least: t.least, even: !!t.even, goal: t.goal ?? null, given: p.given,
+    closed: p.closed ? { way: p.closed.way } : null, late, joinLeft: t.until === undefined || late ? null : waitLeft(p.opened, now, t.until),
+    canPut: p.closed || late || (t.even && p.given.length === t.from.length) ? [] : mine.filter((a) => (t.from === 'anyone' || t.from.includes(a)) && !(t.even && p.given.some(([g]) => g === a))),
+    ways: t.ways.map((w, i) => ({ ...w, left: w.wait === undefined ? 0 : waitLeft(p.opened, now, w.wait), canTake: mine.filter((a) => !wayBlocked(p, i, a, now)) })),
   };
 }
 const perks = new PerkIndex(chain);
@@ -475,7 +527,7 @@ const routes: Record<string, Handler> = {
       signatureScheme: SIGNATURE_SCHEME,
       proofOfWork: `${POW.algorithm} · ${POW.memoryKiB / 1024} MiB per guess`,
       addressPrefix: ADDRESS_PREFIX,
-      pots: POTS,
+      steps: STEPS,
       miningPower: settings.miningPower,
       joiningUntil: joiningUntil(),
       clockAhead: p2p.clockAhead(),
@@ -618,7 +670,13 @@ const routes: Record<string, Handler> = {
     const fee = parseCoins(body?.fee ?? '0.0001');
     if (amount === null || amount <= 0) throw new HttpError(400, 'enter an amount like 1.5');
     if (fee === null) throw new HttpError(400, 'enter a fee like 0.0001');
-    const txid = sendFrom(key, to, amount, fee, String(body?.memo ?? ''));
+    let txid;
+    try { txid = sendFrom(key, to, amount, fee, String(body?.memo ?? '')); } catch (e: any) {
+      // More than the account may send at once: it's asked for instead, and leaves by itself after the wait.
+      if (!STEPS || e?.message !== OVER_LIMIT) throw e;
+      txid = askFrom(key, { do: 'ask', to, amount });
+      return { txid, amount: formatCoins(amount), fee: formatCoins(STEP_COST), to, wait: rulesOf(chain.accounts.get(key.address)).wait };
+    }
     return { txid, amount: formatCoins(amount), fee: formatCoins(fee), to };
   },
 
@@ -778,64 +836,68 @@ const routes: Record<string, Handler> = {
     return { ...found, matches: sealMark(sha256, code.secret) === found.mark, name: names.nameOf(found.by)?.name ?? null, mine: !!wallet.get(found.by) };
   },
 
-  // Pots (pots.ts): test chain only
-  ...(POTS ? {
-    'GET /api/pots': () => ({ me: wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address) })), height: chain.height, pots: [...chain.pots].reverse().slice(0, 200).map(([id, p]) => potView(id, p)) }),
+  // Protected accounts (safe.ts) and pots (pots.ts): test chain only
+  ...(STEPS ? {
+    'GET /api/steps': () => ({
+      me: wallet.keys.map((k) => ({ label: k.label, address: k.address, balance: chain.accounts.get(k.address)?.balance ?? 0, maturing: maturingOf(k.address), safe: safeView(k.address) })),
+      height: chain.height, defaults: DEFAULT_RULES, lookingAfter: lookingAfter(), pots: potsToShow().map(([id, p]) => potView(id, p)),
+    }),
+    'POST /api/safe/rules': (body: any) => {
+      const from = ownKey(body?.from);
+      const maybe = (k: string) => (String(body?.[k] ?? '').trim() ? someone(body[k], k) : '');
+      const limit = parseCoins(body?.limit), guard = maybe('guard'), refuge = maybe('refuge'), heir = maybe('heir');
+      if (!limit) throw new HttpError(400, 'enter how much may be spent without waiting');
+      if (!guard !== !refuge) throw new HttpError(400, 'a guard and a safe place go together: fill in both, or neither');
+      const rules = { limit, wait: wholeSeconds(body?.wait), guards: guard ? [guard] : [], refuge, heir, heirAfter: heir ? wholeSeconds(body?.heirAfter) : 0 };
+      const bad = checkRules(rules, from.address);
+      if (bad) throw new HttpError(400, bad);
+      return { txid: askFrom(from, { do: 'rules', rules }), now: !chain.accounts.get(from.address)?.nonce && chain.pendingNonce(from.address) === 1 };
+    },
+    // `strange`: asks the way a thief on another computer would, to see what happens then.
+    'POST /api/safe/ask': (body: any) => {
+      const from = ownKey(body?.from), amount = parseCoins(body?.amount);
+      if (!amount) throw new HttpError(400, 'enter how many coins');
+      return { txid: askFrom(from, { do: 'ask', to: someone(body?.to, 'to'), amount }, body?.strange === true) };
+    },
+    'POST /api/safe/act': (body: any) => {
+      const from = ownKey(body?.from), act = body?.do;
+      if (act === 'here') return { txid: sendStep(from, { do: 'here' }) };
+      if (act !== 'stop' && act !== 'rescue' && act !== 'inherit') throw new HttpError(400, 'unknown step');
+      return { txid: sendStep(from, { do: act, of: someone(body?.of, 'of') }) };
+    },
     'POST /api/pots/open': (body: any) => {
-      const from = potKey(body?.from);
-      const who = (k: string) => potAddress(body?.[k], k);
-      const maybe = (k: string) => (String(body?.[k] ?? '').trim() ? who(k) : undefined);
-      const seconds = (k: string) => {
-        const n = Number(body?.[k]);
-        if (!Number.isInteger(n) || n < 1) throw new HttpError(400, 'choose how long to wait');
-        return n;
-      };
+      const from = ownKey(body?.from), note = String(body?.note ?? '').trim().slice(0, 80);
+      const who = (k: string) => someone(body?.[k], k);
       const amount = parseCoins(body?.amount);
       if (!amount) throw new HttpError(400, 'enter how many coins');
-      const note = String(body?.note ?? '').trim().slice(0, 80);
-      const different = (...a: (string | undefined)[]) => {
-        const all = a.filter(Boolean);
-        if (new Set(all).size !== all.length) throw new HttpError(400, 'these need to be different people');
+      const different = (...a: string[]) => {
+        if (new Set(a).size !== a.length) throw new HttpError(400, 'these need to be different people');
       };
-      let terms, first = amount;
-      if (body.kind === 'safe') {
-        const guard = maybe('guard'), refuge = maybe('refuge'), heir = maybe('heir');
-        if (!guard !== !refuge) throw new HttpError(400, 'a guard and a safe place go together: fill in both, or neither');
-        different(from.address, guard, refuge);
-        different(from.address, heir);
-        terms = safeTerms({ owner: from.address, guards: guard ? [guard] : undefined, refuge, heir, heirAfter: heir ? seconds('heirAfter') : undefined, delay: seconds('delay'), note });
-      } else if (body.kind === 'bet') {
-        const b = who('other'), referee = who('referee');
+      const end = wholeSeconds(body?.end);
+      let terms;
+      if (body.kind === 'bet') {
+        const b = who('other'), referee = who('referee'), join = wholeSeconds(body?.join);
         different(from.address, b, referee);
-        terms = betTerms({ a: from.address, b, referee, stake: amount, days: seconds('ends') / 86_400, note });
+        if (join >= end) throw new HttpError(400, 'the time to join must be shorter than the time to decide');
+        terms = betTerms({ a: from.address, b, referee, stake: amount, join, end, note });
       } else if (body.kind === 'deal') {
-        const seller = who('other'), referee = maybe('referee');
-        different(from.address, seller, referee);
-        terms = dealTerms({ buyer: from.address, seller, referee, days: seconds('ends') / 86_400, end: body?.end === 'buyer' ? 'buyer' : 'seller', note });
+        const seller = who('other'), referee = String(body?.referee ?? '').trim() ? who('referee') : undefined;
+        different(from.address, seller, ...(referee ? [referee] : []));
+        terms = dealTerms({ buyer: from.address, seller, referee, end, note });
       } else if (body.kind === 'group') {
         const goal = parseCoins(body?.goal);
         if (!goal) throw new HttpError(400, 'enter the goal');
-        terms = groupTerms({ to: who('other'), goal, days: seconds('ends') / 86_400, note });
-        first = Math.max(first, 0);
+        terms = groupTerms({ to: who('other'), goal, end, note });
+        if (amount < terms.least) throw new HttpError(400, `your own share must be at least ${formatCoins(terms.least)}`);
       } else throw new HttpError(400, 'choose what kind of pot');
-      return { txid: sendFrom(from, from.address, first, parseCoins('0.0001')!, '', true, undefined, { do: 'open', terms }) };
+      return { txid: sendStep(from, { do: 'open', terms }, amount) };
     },
     'POST /api/pots/step': (body: any) => {
-      const from = potKey(body?.from), pot = String(body?.pot ?? '');
-      const act = body?.do;
-      let amount = 0, s: Step;
-      if (act === 'put') {
-        amount = parseCoins(body?.amount) ?? 0;
-        if (!amount) throw new HttpError(400, 'enter how many coins');
-        s = { do: act, pot };
-      } else if (act === 'stop' || act === 'seen') s = { do: act, pot };
-      else if (act === 'ask' || act === 'take') {
-        const some = String(body?.amount ?? '').trim();
-        const n = some ? parseCoins(some) : undefined;
-        if (n === null || n === 0) throw new HttpError(400, 'enter how many coins, or leave it empty for everything');
-        s = { do: act, pot, way: Number(body?.way), ...(body?.to ? { to: potAddress(body.to, 'to') } : {}), ...(n ? { amount: n } : {}) };
-      } else throw new HttpError(400, 'unknown step');
-      return { txid: sendFrom(from, from.address, amount, parseCoins('0.0001')!, '', true, undefined, s) };
+      const from = ownKey(body?.from), pot = String(body?.pot ?? '');
+      if (body?.do === 'take') return { txid: sendStep(from, { do: 'take', pot, way: Number(body?.way) }) };
+      const amount = parseCoins(body?.amount);
+      if (body?.do !== 'put' || !amount) throw new HttpError(400, 'enter how many coins');
+      return { txid: sendStep(from, { do: 'put', pot }, amount) };
     },
   } : {}),
 
@@ -1014,7 +1076,7 @@ const manifest = () => ({
 
 /** Serves the app's public files. Returns false if `path` isn't one of them. */
 function serveStatic(path: string, res: ServerResponse): boolean {
-  if (POTS && (path === '/pots' || path === '/pots.js')) {
+  if (STEPS && (path === '/pots' || path === '/pots.js')) {
     res.writeHead(200, { 'content-type': path === '/pots' ? 'text/html; charset=utf-8' : 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
     res.end(readFileSync(join(root, 'public', path === '/pots' ? 'pots.html' : 'pots.js')));
     return true;

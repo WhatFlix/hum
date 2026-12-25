@@ -3,8 +3,10 @@
 
 /** The test chain, for trying rules that aren't on the real one: play coins, its own addresses, ports and data folder. */
 export const TEST_CHAIN = process.env.GROAT_TEST === '1';
-/** Pots (pots.ts) are a rule of the test chain only. */
-export const POTS = TEST_CHAIN;
+/** Protected accounts (safe.ts) and pots (pots.ts) are rules of the test chain only. */
+export const STEPS = TEST_CHAIN;
+/** The longest text of a step, in characters. */
+export const STEP_TEXT_MAX = 4_000;
 
 export const COIN_NAME = TEST_CHAIN ? 'Groat Test' : 'Groat';
 export const TICKER = TEST_CHAIN ? 'TEST' : 'GROAT';

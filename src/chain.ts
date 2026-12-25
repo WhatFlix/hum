@@ -4,7 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BLOCK_VERSION, CHECKPOINTS, COINBASE_MATURITY, EMA_HALFLIFE, EMA_MAX_GAP, MAX_REORG_DEPTH, UPGRADE_HEIGHT,
-  CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, TICKER, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
+  CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, TICKER, STEPS, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
   MAX_MEMO_LENGTH, MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME, TEST_CHAIN,
 } from './config.ts';
 import { addressFromPublicKey, BURN_ADDRESS, isValidAddress } from './crypto.ts';
@@ -13,12 +13,16 @@ import {
   type Block, type BlockHeader,
 } from './block.ts';
 import { BlockStore, IdIndex, LocList, OldBlock, type Loc } from './compact.ts';
-import { applyPot, parseStep, type Moment, type Pot } from './pots.ts';
+import type { Now } from './clock.ts';
+import { applyPot, isPotStep, parseStep, type Pot, type Step } from './pots.ts';
+import { applySafe, spend, STOP_FEE, type Safe } from './safe.ts';
 import { checkTx, COINBASE, normalizeTx, txId, type Tx } from './tx.ts';
 
 export interface Account {
   balance: number;
   nonce: number;
+  /** test chain only: how the account is protected. Never changed in place, always replaced. */
+  safe?: Safe;
 }
 
 /** Accounts and pots as they are after some transactions that aren't in the chain yet. */
@@ -214,6 +218,8 @@ export class Chain {
   private readonly blocksFile: string;
   /** Transactions whose signature already checked out. Signature checks dominate validation cost. */
   private readonly verified = new WeakSet<Tx>();
+  /** What a transaction's step says (or what's wrong with it); null = a plain payment. */
+  private readonly steps = new WeakMap<Tx, Step | string | null>();
   /** Byte offset in blocks.jsonl just after block h's line (genesis isn't in the file, so [0] = 0). */
   private readonly fileEnd: number[] = [];
   /** Old blocks' payments recently read back from disk (by block hash). */
@@ -369,12 +375,16 @@ export class Chain {
   }
 
   /** When a transaction accepted now would count as happening: in the next block. */
-  private nextMoment(): Moment {
-    return { height: this.height + 1, time: Math.max(now(), this.earliestTime()) };
+  nextMoment(): Now {
+    return this.moment(this.height + 1, Math.max(now(), this.earliestTime()));
+  }
+
+  private moment(height: number, time: number): Now {
+    return { height, time, work: (h) => this.work[h] };
   }
 
   /** Applies a normal (non-coinbase) tx to the overlay. Returns an error or null. */
-  private applyTx(tx: Tx, overlay: Overlay, at: Moment = this.nextMoment()): string | null {
+  private applyTx(tx: Tx, overlay: Overlay, at: Now = this.nextMoment()): string | null {
     if (tx.from === COINBASE) return 'coinbase not allowed here';
     if (!this.verified.has(tx)) {
       const err = checkTx(tx);
@@ -382,30 +392,55 @@ export class Chain {
       this.verified.add(tx);
     }
     const fromAddr = addressFromPublicKey(tx.from);
-    if (tx.pot !== undefined && tx.to !== fromAddr) return 'a pot step must be addressed to its sender';
+    if (tx.step !== undefined && tx.to !== fromAddr) return 'a step must be addressed to its sender';
     const sender = { ...this.account(fromAddr, overlay) };
     if (tx.nonce !== sender.nonce) return `bad nonce (expected ${sender.nonce}, got ${tx.nonce})`;
     const cost = tx.amount + tx.fee;
     if (!Number.isSafeInteger(cost) || sender.balance < cost) return 'insufficient funds';
     if (sender.balance - this.maturing(fromAddr) < cost) return `freshly mined coins can't be spent for ${COINBASE_MATURITY} blocks (about ${Math.round(COINBASE_MATURITY * TARGET_BLOCK_TIME / 60)} minutes)`;
-    let paid: [string, number][] = [[tx.to, tx.amount]];
-    if (tx.pot !== undefined) {
-      const step = parseStep(tx.pot);
-      if (typeof step === 'string') return step;
-      const id = step.do === 'open' ? txId(tx) : step.pot;
-      const done = applyPot(step, fromAddr, tx.amount, overlay.pots.get(id) ?? this.pots.get(id), at);
-      if (typeof done === 'string') return done;
-      overlay.pots.set(id, done.pot);
-      paid = done.pay;
-    }
     sender.balance -= cost;
     sender.nonce += 1;
+    if (STEPS) return this.applyStep(tx, fromAddr, sender, cost, overlay, at);
     overlay.set(fromAddr, sender);
-    for (const [to, amount] of paid) {
-      const recipient = { ...this.account(to, overlay) };
-      recipient.balance += amount;
-      overlay.set(to, recipient);
+    const recipient = { ...this.account(tx.to, overlay) };
+    recipient.balance += tx.amount;
+    overlay.set(tx.to, recipient);
+    return null;
+  }
+
+  /** The rest of applyTx where accounts are protected (safe.ts) and there are pots (pots.ts). `sender` has paid. */
+  private applyStep(tx: Tx, from: string, sender: Account, cost: number, overlay: Overlay, at: Now): string | null {
+    // Everything happens to copies, which only count if all of it is allowed.
+    const changed = new Map<string, Account>([[from, sender]]);
+    const get = (address: string): Account => {
+      let a = changed.get(address);
+      if (!a) changed.set(address, a = { ...this.account(address, overlay) });
+      return a;
+    };
+    // Read once: every waiting transaction is gone through again for each new one.
+    let step = this.steps.get(tx);
+    if (step === undefined) this.steps.set(tx, step = tx.step === undefined ? null : parseStep(tx.step));
+    if (typeof step === 'string') return step;
+    // Whoever has used up the limit, perhaps a thief, must not keep the owner or a guard from stopping a payment.
+    if (!(step?.do === 'stop' && tx.fee <= STOP_FEE)) {
+      const err = spend(sender, cost, at);
+      if (err) return err;
     }
+    let pot: [string, Pot] | null = null;
+    if (!step) get(tx.to).balance += tx.amount;
+    else if (isPotStep(step)) {
+      const id = step.do === 'open' ? txId(tx) : step.pot;
+      const done = applyPot(step, from, tx.amount, overlay.pots.get(id) ?? this.pots.get(id), at, this.moment(this.height, this.tip.header.time));
+      if (typeof done === 'string') return done;
+      pot = [id, done.pot];
+      for (const [to, amount] of done.pay) get(to).balance += amount;
+    } else {
+      if (tx.amount !== 0) return 'this step takes no coins';
+      const err = applySafe(step, from, txId(tx), at, get, (a) => this.maturing(a));
+      if (err) return err;
+    }
+    for (const [address, account] of changed) overlay.set(address, account);
+    if (pot) overlay.pots.set(...pot);
     return null;
   }
 
@@ -443,7 +478,7 @@ export class Chain {
     const overlay: Overlay = new Overlay();
     let fees = 0;
     for (const [i, tx] of rest.entries()) {
-      const err = this.applyTx(tx, overlay, { height, time: header.time });
+      const err = this.applyTx(tx, overlay, this.moment(height, header.time));
       if (err) return `transaction ${i + 1}: ${err}`;
       fees += tx.fee;
     }
