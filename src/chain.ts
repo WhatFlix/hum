@@ -219,6 +219,11 @@ export class Chain {
   private readonly fresh = new Map<string, number>();
   /** Called after we switched to another branch that undid some of our blocks. */
   onReorg: (r: Reorg) => void = () => {};
+  /**
+   * Called just before such a switch, with what it will undo and the id of the last block it will remove, in case the
+   * power goes half-way; and with null if it didn't happen after all.
+   */
+  onSwitching: (r: (Reorg & { tip: string }) | null) => void = () => {};
   private readonly keepBodies: number;
   /** A failed save may have left part of a line at the end of blocks.jsonl, to be cut off before the next one. */
   private tornEnd = false;
@@ -682,8 +687,12 @@ export class Chain {
       for (let h = fork + 1; h <= this.height; h++) this.unshed(this.blocks[h]); // read back before they're cut off the file
       // Another program (antivirus, backup) may have the file open. Then nothing has changed yet: try again shortly.
       // If the power goes after this, we restart at the fork point and download the rest again.
+      const paid = this.blocks.slice(fork + 1).flatMap((b) => b.txs.slice(1).map((tx) => ({ tx, height: b.height })));
+      const kept = new Set(paid.length ? blocks.flatMap((b) => { try { return b.txs.slice(1).map(txId); } catch { return []; } }) : []);
+      this.onSwitching({ fork, depth: this.height - fork, reversed: paid.filter(({ tx }) => !kept.has(txId(tx))), tip: this.tip.hash });
       try { this.truncateFile(cut); } catch (e: any) {
         this.tornEnd = true;
+        this.onSwitching(null);
         return { error: `blocks.jsonl is in use by another program (${e?.message ?? e})`, later: true };
       }
     }
@@ -703,6 +712,7 @@ export class Chain {
         // With no room even for our own blocks, we stop at the last one saved: their payments go back to waiting.
         for (const o of old) if (!this.heightOf.has(o.hash)) this.refill(o.txs.slice(1));
         this.refill(pending);
+        if (old.length) this.onSwitching(null);
         if (err === SAVE_FAILED) return { error: err, later: true };
         // A block dated a little ahead of our clock isn't proof of a bad peer: our clock may be slow,
         // or the block will simply be fine in a minute. Only real rule breaks count as invalid.
