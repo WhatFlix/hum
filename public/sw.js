@@ -1,8 +1,8 @@
 // Service worker: makes the dashboard installable as an app and lets it open even
 // while the node is stopped (it then shows "node offline" until the node is back).
 // Live data (/api/...) is never cached.
-const CACHE = 'app-shell-v3';
-const SHELL = ['/', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
+const CACHE = 'app-shell-v4';
+const SHELL = ['/', '/seal.js', '/manifest.webmanifest', '/icons/icon-192.png', '/icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
