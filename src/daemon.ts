@@ -18,11 +18,12 @@ import { writeFileAtomic } from './safefile.ts';
 import { homedir, tmpdir, totalmem, uptime } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { COIN_NAME, DEFAULT_P2P_PORT, DEFAULT_PORT } from './config.ts';
-import { DEFAULT_DATA_DIR } from './paths.ts';
+import { COIN_NAME, DEFAULT_P2P_PORT, DEFAULT_PORT, TEST_CHAIN } from './config.ts';
+import { DEFAULT_DATA_DIR, refuseOtherChain } from './paths.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dataDir = DEFAULT_DATA_DIR;
+try { refuseOtherChain(dataDir); } catch (e) { console.error((e as Error).message); process.exit(1); }
 const logDir = join(dataDir, 'logs');
 const stateFile = join(dataDir, 'daemon.json');
 const MAX_LOG = 5_000_000;
@@ -168,20 +169,21 @@ async function up(withMiner: boolean) {
       : `Stopped the ${COIN_NAME} that was running from ${s.program ?? 'another folder'}; starting this one instead.`);
   }
   if (!s && await stopLeftovers()) console.log(`Stopped what was left of a ${COIN_NAME} that was cut off.`);
-  const old = readState(legacyStateFile);
+  // The test chain leaves everything of the real one alone, older versions included.
+  const old = TEST_CHAIN ? null : readState(legacyStateFile);
   if (old && fromThisBoot(old) && alive(old.supervisor)) {
     stopFrom(old); // this same folder, started by a version before 0.6
     rmSync(legacyStateFile, { force: true });
     console.log(`Stopped the older ${COIN_NAME} that was running from this folder.`);
   }
-  const hum = readState(humStateFile);
+  const hum = TEST_CHAIN ? null : readState(humStateFile);
   if (hum && fromThisBoot(hum) && alive(hum.supervisor)) {
     stopFrom(hum); // Hum, Groat's earlier name: same ports, so only one can run
     rmSync(humStateFile, { force: true });
     console.log(`Stopped Hum (${COIN_NAME}'s earlier name) that was running from ${hum.program ?? 'another folder'}.`);
   }
   // Hum's start-at-login would bring Hum back at the next login and block the ports: Groat takes it over.
-  if (process.platform === 'win32' && existsSync(humStartupScript) && readFileSync(humStartupScript, 'utf16le').includes('daemon.ts')) {
+  if (!TEST_CHAIN && process.platform === 'win32' && existsSync(humStartupScript) && readFileSync(humStartupScript, 'utf16le').includes('daemon.ts')) {
     rmSync(humStartupScript, { force: true });
     autostart('on');
   }
@@ -209,7 +211,7 @@ async function down() {
   const s = readState();
   if (live) { await stopRunning(live); stopped = true; }
   else if (!(await olderRuns(s))) stopped = await stopLeftovers(); // otherwise its runner goes first, below
-  for (const file of [stateFile, legacyStateFile]) {
+  for (const file of TEST_CHAIN ? [stateFile] : [stateFile, legacyStateFile]) {
     const s = readState(file);
     if (s && await olderRuns(s)) {
       stopFrom(s);
@@ -241,6 +243,7 @@ async function status() {
 const startupScript = join(process.env.APPDATA ?? join(homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', `${COIN_NAME}.vbs`);
 
 function autostart(mode: string | undefined) {
+  if (TEST_CHAIN) return console.log('The test chain does not start at login.'); // the script would start the real one
   if (process.platform !== 'win32') return console.log('Start-at-login is set up for Windows only.');
   if (mode === 'on') {
     const cmd = `"${process.execPath}" --no-warnings "${fileURLToPath(import.meta.url)}" up`;

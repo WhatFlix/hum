@@ -1415,7 +1415,7 @@ export async function checkBatch(
     if (!Array.isArray(raw.txs) || raw.txs.length < 1 || raw.txs.length > MAX_TXS_PER_BLOCK) return { problem: 'bad transaction count' };
     const { version, merkleRoot, time, bits, nonce } = raw.header;
     const txs = raw.txs.map(normalizeTx);
-    for (const t of txs) bytes += 120 + (t.from?.length ?? 0) + (t.to?.length ?? 0) + (t.memo?.length ?? 0) + (t.sig?.length ?? 0);
+    for (const t of txs) bytes += 120 + (t.from?.length ?? 0) + (t.to?.length ?? 0) + (t.memo?.length ?? 0) + (t.sig?.length ?? 0) + (t.step?.length ?? 0);
     blocks.push({ height: 0, hash, header: { version, prevHash, merkleRoot, time, bits, nonce }, txs });
     prevHash = hash;
   }

@@ -387,6 +387,7 @@
     <button data-view="explorer">Explorer</button>
     <button data-view="network">Network</button>
     <button data-view="me">Me</button>
+    <button id="potsNav" type="button" hidden>Safe &amp; Pots</button>
   </nav>
   <button class="btn ghost sm pc-only" id="phoneBtn" type="button" title="Open Groat on your phone">📱 Phone</button>
   <button class="me-chip" id="meChip" data-nav="me" title="Your profile"><span class="av" id="chipAv">🙂</span><span class="nm" id="chipName">Me</span><span class="lv" id="chipLv"></span></button>
@@ -407,6 +408,11 @@
   <div class="backup-banner" id="clockBanner" hidden>
     <div class="ico">⏰</div>
     <div class="txt"><b id="clockTitle"></b><span>Blocks this PC mines may not count until its clock is right. On Windows: Settings → Time &amp; language → Date &amp; time → turn on "Set time automatically", then Sync now.</span></div>
+  </div>
+  <div class="backup-banner" id="theftBanner" role="alert" hidden>
+    <div class="ico">🚨</div>
+    <div class="txt"><b>Was this you?</b><span>Somebody asked to send coins, or to change the protection, from one of your addresses, and this computer didn't. It can still be stopped.</span></div>
+    <a class="btn primary" href="/pots">Look at it now</a>
   </div>
   <div class="backup-banner" id="lockBanner" hidden>
     <div class="ico">🔒</div>
@@ -937,7 +943,8 @@ function show(view) {
   history.replaceState(null, '', '#' + view);
   requestAnimationFrame(() => { drawCharts(); net.resize(); });
 }
-document.querySelectorAll('#nav button').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
+document.querySelectorAll('#nav button[data-view]').forEach((b) => b.addEventListener('click', () => show(b.dataset.view)));
+$('potsNav').onclick = () => { location.href = '/pots'; };
 addEventListener('hashchange', () => {
   const v = location.hash.slice(1);
   if (['dash', 'wallet', 'shop', 'seal', 'explorer', 'network', 'me'].includes(v)) show(v);
@@ -1242,6 +1249,7 @@ async function poll() {
     TK = i.ticker;
     document.title = i.coin;
     document.querySelectorAll('.tk').forEach((e) => (e.textContent = i.ticker));
+    $('potsNav').hidden = !i.steps;
     document.querySelectorAll('.coin-name').forEach((e) => (e.textContent = i.coin));
   }
   $('dot').classList.add('on');
@@ -1343,6 +1351,7 @@ async function loadWallet() {
   S.wallet = await api('/api/wallet');
   loadBackup().catch(() => {});
   S.my = new Set(S.wallet.map((k) => k.address));
+  $('theftBanner').hidden = !S.wallet.some((k) => k.strange);
   const total = S.wallet.reduce((s, k) => s + k.balance, 0);
   countTo($('balBig'), total, (v) => `${coins(v, 2)}<small>${TK}</small>`);
   countTo($('wTotal'), total, (v) => `${coins(v, 4)}<small>${TK}</small>`);
@@ -1350,6 +1359,7 @@ async function loadWallet() {
   $('wList').innerHTML = S.wallet.map((k) => `
     <div class="addr-card">
       <div class="top"><span class="lbl">${esc(k.label)}${k.main ? '<span class="tag c" title="New mining rewards go here">MAIN</span>' : ''}${k.recoverable ? '<span class="tag safe" title="Your recovery phrase can rebuild this address">PHRASE</span>' : k.otherWords ? '<span class="tag old" title="Made from other words you restored: those words can rebuild it, this wallet\'s own can\'t">OTHER WORDS</span>' : '<span class="tag old" title="An older address: only backup files can restore it, not the recovery phrase">OLD KEY</span>'}</span><span class="amt num">${coins(k.balance, 4)}</span></div>
+      ${k.leaving ? `<div class="muted" style="font-size:12px">${coins(k.leaving, 4)} on its way out: see <a href="/pots">Safe &amp; Pots</a></div>` : ''}
       ${k.maturing ? `<div class="muted" style="font-size:12px">${coins(k.maturing, 4)} just mined: ready to spend within ${Math.ceil(S.info.maturity * S.info.targetBlockTime / 60)} minutes</div>` : ''}
       <div class="a mono"><span>${k.address}</span><button class="btn ghost sm" data-copy="${k.address}">Copy</button><button class="btn ghost sm" data-go="${k.address}">History</button></div>
     </div>`).join('');
@@ -1365,6 +1375,12 @@ async function loadWallet() {
   const seen = new Map();
   for (const v of views) for (const t of [...v.pending, ...v.history]) seen.set(t.txid, t);
   S.activity = [...seen.values()].map((t) => {
+    if (t.step) {
+      // `moves` says whose balance changed by how much; before it's in a block, only what its sender puts in is sure.
+      const paysItself = ['stop', 'finish', 'rescue', 'inherit'].includes(t.step);
+      const delta = t.moves ? t.moves.reduce((s, [a, by]) => s + (S.my.has(a) ? by : 0), 0) : paysItself ? 0 : -(t.amount + t.fee);
+      return { ...t, delta, kind: t.step };
+    }
     const inc = S.my.has(t.to) ? t.amount : 0;
     const out = S.my.has(t.from) ? t.amount + t.fee : 0;
     const kind = t.from === 'coinbase' ? (t.height === 0 ? 'carry' : 'mint') : inc && out ? 'self' : inc ? 'recv' : 'send';
@@ -1382,8 +1398,16 @@ async function loadWallet() {
   renderFeed();
 }
 
+/** What a step of the test chain was about, in a few words. */
+function stepNote(t) {
+  const by = S.my.has(t.from) ? 'you' : who(t.from, 8), whose = t.of && !S.my.has(t.of) ? ` · account of ${who(t.of, 8)}` : '';
+  if (t.sum) return `${coins(t.sum, 4)} ${TK} to ${who(t.whom, 8)}${t.step === 'stop' ? `, stopped by ${by}` : t.step === 'ask' ? ', leaves after the wait' : ''}${whose}`;
+  if (t.step === 'open' || t.step === 'put') return 'waits in the pot';
+  if (t.step === 'rescue' || t.step === 'inherit' || t.step === 'stop' || t.step === 'take') return `by ${by}${whose}`;
+  return 'fee only';
+}
 function renderFeed() {
-  const titles = { mint: 'Block reward', carry: 'Carried over to the new chain', recv: 'Received', send: 'Sent', self: 'Moved between your addresses' };
+  const titles = { mint: 'Block reward', carry: 'Carried over to the new chain', recv: 'Received', send: 'Sent', self: 'Moved between your addresses', open: 'Opened a pot', put: 'Put into a pot', take: 'Settled a pot', rules: 'Changed the protection', ask: 'Asked to send more than the limit', finish: 'Big payment went through', stop: 'Stopped a payment', rescue: 'Moved to the safe place', inherit: 'Took over an account', here: 'Said you\'re still here' };
   const icons = { carry: '⇪', mint: '⬢', recv: '↓', send: '↑', self: '⇄' };
   const items = S.activity.slice(0, 60);
   const st = S.stats;
@@ -1393,9 +1417,9 @@ function renderFeed() {
       <div class="v num in">+${coins(st.earned24h, 2)}<small>today</small></div></div>` : '';
   $('feed').innerHTML = summary + (items.length ? items.map((t) => `
     <div class="item" data-tx="${t.txid}">
-      <div class="ico ${t.kind === 'carry' ? 'self' : t.kind}">${icons[t.kind]}</div>
+      <div class="ico ${t.step || t.kind === 'carry' ? 'self' : t.kind}">${icons[t.kind] ?? '◈'}</div>
       <div><div class="t">${titles[t.kind]}${t.height === null ? '<span class="tag c">PENDING</span>' : ''}</div>
-        <div class="d">${t.kind === 'carry' ? 'same coins, fresh chain' : t.kind === 'mint' ? `block #${t.height}` : t.kind === 'send' ? 'to ' + esc(who(t.to, 8)) : t.kind === 'recv' ? 'from ' + esc(who(t.from, 8)) : 'fee only'}${t.memo ? ' · “' + esc(t.memo) + '”' : ''}</div></div>
+        <div class="d">${t.kind === 'carry' ? 'same coins, fresh chain' : t.kind === 'mint' ? `block #${t.height}` : t.kind === 'send' ? 'to ' + esc(who(t.to, 8)) : t.kind === 'recv' ? 'from ' + esc(who(t.from, 8)) : t.step ? esc(stepNote(t)) : 'fee only'}${t.memo ? ' · “' + esc(t.memo) + '”' : ''}</div></div>
       <div class="v num ${t.delta >= 0 ? 'in' : 'out'}">${t.delta >= 0 ? '+' : '−'}${coins(Math.abs(t.delta), 4)}<small>${t.time ? ago(t.time) : 'waiting for a block'}</small></div>
     </div>`).join('') : (summary ? '' : '<div class="empty">No activity yet — start mining!</div>'));
 }
@@ -1638,8 +1662,15 @@ $('sendForm').addEventListener('submit', (e) => { e.preventDefault(); return onc
   const msg = $('sendMsg'); msg.className = 'msg'; msg.textContent = 'Signing…';
   try {
     const r = await api('/api/wallet/send', { from: $('fFrom').value, to: $('fTo').value.trim(), amount: $('fAmount').value.trim(), fee: $('fFee').value.trim(), memo: $('fMemo').value });
-    msg.className = 'msg ok'; msg.innerHTML = `Sent ${esc(r.amount)} ${TK} — <a data-tx="${r.txid}">${short(r.txid, 8)}</a> confirms in the next block.`;
-    toast('Transaction sent', `${r.amount} ${TK} to ${who(r.to, 8)} · waiting for a block`, 'recv', '↑');
+    msg.className = 'msg ok';
+    if (r.wait) {
+      const wait = r.wait < 120 ? 'a minute' : r.wait < 7200 ? `${Math.ceil(r.wait / 60)} minutes` : `${Math.ceil(r.wait / 3600)} hours`;
+      msg.innerHTML = `That's more than your limit, so ${esc(r.amount)} ${TK} leaves by itself in about ${wait}. You can stop it until then: see <a href="/pots">Safe &amp; Pots</a>.${$('fMemo').value ? ' They won\'t see the memo.' : ''}`;
+      toast('Waiting to leave', `${r.amount} ${TK} to ${who(r.to, 8)} · in about ${wait}`, 'recv', '⏳');
+    } else {
+      msg.innerHTML = `Sent ${esc(r.amount)} ${TK} — <a data-tx="${r.txid}">${short(r.txid, 8)}</a> confirms in the next block.`;
+      toast('Transaction sent', `${r.amount} ${TK} to ${who(r.to, 8)} · waiting for a block`, 'recv', '↑');
+    }
     sound.play('send');
     $('fAmount').value = ''; $('fMemo').value = '';
     await loadWallet();

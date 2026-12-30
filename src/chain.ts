@@ -4,8 +4,8 @@ import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { BLOCK_VERSION, CHECKPOINTS, COINBASE_MATURITY, EMA_HALFLIFE, EMA_MAX_GAP, MAX_REORG_DEPTH, UPGRADE_HEIGHT,
-  CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, TICKER, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
-  MAX_MEMO_LENGTH, MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME,
+  CHAIN_ID, GENESIS_MESSAGE, GENESIS_TIME, TICKER, STEPS, HALVING_INTERVAL, INITIAL_REWARD, MAX_ADJUST, MAX_FUTURE_DRIFT,
+  MAX_MEMO_LENGTH, MAX_MEMPOOL, MAX_PENDING_PER_SENDER, MAX_TARGET, MIN_RELAY_FEE, RETARGET_FIX_HEIGHT, MAX_TXS_PER_BLOCK, RETARGET_INTERVAL, START_DIFFICULTY, TARGET_BLOCK_TIME, TEST_CHAIN,
 } from './config.ts';
 import { addressFromPublicKey, BURN_ADDRESS, isValidAddress } from './crypto.ts';
 import {
@@ -13,14 +13,29 @@ import {
   type Block, type BlockHeader,
 } from './block.ts';
 import { BlockStore, IdIndex, LocList, OldBlock, type Loc } from './compact.ts';
+import type { Now } from './clock.ts';
+import { applyPot, isPotStep, parseStep, type Pot, type Step } from './pots.ts';
+import { applySafe, leaving, paysItself, type Safe, seenNow, setAside, settles, spend, STOP_FEE } from './safe.ts';
 import { checkTx, COINBASE, normalizeTx, txId, type Tx } from './tx.ts';
 
 export interface Account {
   balance: number;
   nonce: number;
+  /** test chain only: how the account is protected. Never changed in place, always replaced. */
+  safe?: Safe;
 }
 
-type Overlay = Map<string, Account>;
+/** Accounts and pots as they are after some transactions that aren't in the chain yet. */
+class Overlay extends Map<string, Account> {
+  /** What each step did to whose balance: its payouts go to others than its sender. */
+  readonly moves = new Map<Tx, Moves>();
+  readonly pots = new Map<string, Pot>();
+}
+export type Moves = [address: string, by: number][];
+/** What a block changed, as it was before (null: wasn't there). */
+class Undo extends Map<string, Account | null> {
+  readonly pots = new Map<string, Pot | null>();
+}
 
 export const MAX_BITS = targetToBits(MAX_TARGET);
 /** Difficulty of the genesis block and the first retarget window. */
@@ -53,7 +68,7 @@ export interface GenesisSpec {
 export const GENESIS_FILE = join(dirname(fileURLToPath(import.meta.url)), '..', 'genesis.json');
 
 function loadGenesisSpec(): GenesisSpec {
-  if (!existsSync(GENESIS_FILE)) return { chainId: CHAIN_ID, time: GENESIS_TIME, message: GENESIS_MESSAGE, allocations: [] };
+  if (TEST_CHAIN || !existsSync(GENESIS_FILE)) return { chainId: CHAIN_ID, time: GENESIS_TIME, message: GENESIS_MESSAGE, allocations: [] };
   const spec = JSON.parse(readFileSync(GENESIS_FILE, 'utf8')) as GenesisSpec;
   if (spec.chainId !== CHAIN_ID) throw new Error(`genesis.json is for chain "${spec.chainId}", but this code runs "${CHAIN_ID}"`);
   if (!isU32(spec.time) || typeof spec.message !== 'string' || !Array.isArray(spec.allocations)) throw new Error('genesis.json is malformed');
@@ -68,7 +83,7 @@ function makeGenesis(spec: GenesisSpec): { block: Block; overlay: Overlay } {
     { from: COINBASE, to: BURN_ADDRESS, amount: 0, fee: 0, nonce: 0, memo: spec.message, sig: '' },
     ...spec.allocations.map((a, i) => ({ from: COINBASE, to: a.to, amount: a.amount, fee: 0, nonce: i + 1, memo: a.memo ?? '', sig: '' })),
   ];
-  const overlay: Overlay = new Map();
+  const overlay: Overlay = new Overlay();
   for (const tx of txs.slice(1)) {
     const prev = overlay.get(tx.to)?.balance ?? 0;
     overlay.set(tx.to, { balance: prev + tx.amount, nonce: 0 });
@@ -175,17 +190,21 @@ export class Chain {
   readonly blocks: Block[] = [];
   private readonly store = new BlockStore({ blocks: this.blocks, bodyFromDisk: (h) => this.readBody(this.fileEnd[h - 1], this.fileEnd[h], this.store.hash(h)) });
   readonly accounts = new Map<string, Account>();
+  /** pot id (the transaction that opened it) → the pot */
+  readonly pots = new Map<string, Pot>();
   readonly mempool = new Map<string, Tx>();
   /** txid → where it was mined */
   readonly txIndex = new IdIndex<Loc>((l) => l, (l) => l, (l) => (this.blocks[l.height] instanceof OldBlock ? this.store.idAt(l) : txId(this.txAt(l.height, l.index)!)));
   /** address → txs that touch it */
   readonly addressIndex = new Map<string, LocList>();
+  /** What the steps in the chain did to balances, by transaction (test chain only). */
+  readonly moves = new Map<string, Moves>();
   /** block hash → height, for blocks on the current chain */
   readonly heightOf = new IdIndex<number>((height) => ({ height, index: 0 }), (l) => l.height, (l) => this.blocks[l.height].hash);
   /** cumulative expected hashes up to each height; the chain with the most work wins */
   readonly work: bigint[] = [];
   /** per block: the accounts it changed and their values before it, so it can be undone */
-  private readonly undo: (Map<string, Account | null> | undefined)[] = [];
+  private readonly undo: (Undo | undefined)[] = [];
   /** Undo records below this height are freed: we never go back further than maxReorgDepth. */
   private undoFrom = 0;
   /** Blocks below this height, which can never be undone any more, are kept in compact form (see compact.ts). */
@@ -204,6 +223,8 @@ export class Chain {
   private readonly blocksFile: string;
   /** Transactions whose signature already checked out. Signature checks dominate validation cost. */
   private readonly verified = new WeakSet<Tx>();
+  /** What a transaction's step says (or what's wrong with it); null = a plain payment. */
+  private readonly steps = new WeakMap<Tx, Step | string | null>();
   /** Byte offset in blocks.jsonl just after block h's line (genesis isn't in the file, so [0] = 0). */
   private readonly fileEnd: number[] = [];
   /** Old blocks' payments recently read back from disk (by block hash). */
@@ -348,9 +369,9 @@ export class Chain {
     add(h - COINBASE_MATURITY, -sign);
   }
 
-  /** Median timestamp of the last 11 blocks; a new block must be later than this. */
-  medianTimePast(): number {
-    const times = this.blocks.slice(-11).map((b) => b.header.time).sort((a, b) => a - b);
+  /** Median timestamp of the 11 blocks before `height` (the next block, if not given), which must be later than this. */
+  medianTimePast(height = this.height + 1): number {
+    const times = this.blocks.slice(Math.max(0, height - 11), height).map((b) => b.header.time).sort((a, b) => a - b);
     return times[Math.floor(times.length / 2)];
   }
 
@@ -358,8 +379,17 @@ export class Chain {
     return overlay.get(address) ?? this.accounts.get(address) ?? { balance: 0, nonce: 0 };
   }
 
+  /** When a transaction accepted now would count as happening: in the next block. */
+  nextMoment(): Now {
+    return this.moment(this.height + 1, Math.max(now(), this.earliestTime()));
+  }
+
+  private moment(height: number, time: number): Now {
+    return { height, time, clock: () => this.medianTimePast(height), work: (h) => this.work[h] };
+  }
+
   /** Applies a normal (non-coinbase) tx to the overlay. Returns an error or null. */
-  private applyTx(tx: Tx, overlay: Overlay): string | null {
+  private applyTx(tx: Tx, overlay: Overlay, at: Now = this.nextMoment()): string | null {
     if (tx.from === COINBASE) return 'coinbase not allowed here';
     if (!this.verified.has(tx)) {
       const err = checkTx(tx);
@@ -367,17 +397,72 @@ export class Chain {
       this.verified.add(tx);
     }
     const fromAddr = addressFromPublicKey(tx.from);
+    const step = this.stepOf(tx);
+    if (typeof step === 'string') return step;
+    if (step && tx.to !== fromAddr) return 'a step must be addressed to its sender';
     const sender = { ...this.account(fromAddr, overlay) };
+    if (step && paysItself(step)) {
+      if (tx.amount !== 0) return 'this step takes no coins';
+      if (tx.fee > STOP_FEE) return `the fee of this step can be at most ${STOP_FEE}`;
+      if (tx.nonce !== (settles(step) ? 0 : sender.nonce)) return `bad nonce (expected ${settles(step) ? 0 : sender.nonce}, got ${tx.nonce})`;
+      if (!settles(step)) sender.nonce += 1;
+      return this.applyStep(tx, step, fromAddr, sender, overlay, at);
+    }
     if (tx.nonce !== sender.nonce) return `bad nonce (expected ${sender.nonce}, got ${tx.nonce})`;
     const cost = tx.amount + tx.fee;
     if (!Number.isSafeInteger(cost) || sender.balance < cost) return 'insufficient funds';
     if (sender.balance - this.maturing(fromAddr) < cost) return `freshly mined coins can't be spent for ${COINBASE_MATURITY} blocks (about ${Math.round(COINBASE_MATURITY * TARGET_BLOCK_TIME / 60)} minutes)`;
     sender.balance -= cost;
     sender.nonce += 1;
+    if (STEPS) {
+      const err = spend(sender, cost + (step ? setAside(step, sender.nonce) : 0), at, step !== null && tx.amount === 0);
+      return err ?? this.applyStep(tx, step, fromAddr, sender, overlay, at);
+    }
     overlay.set(fromAddr, sender);
     const recipient = { ...this.account(tx.to, overlay) };
     recipient.balance += tx.amount;
     overlay.set(tx.to, recipient);
+    return null;
+  }
+
+  /** What a transaction's step says, or what's wrong with it; null = a plain payment. */
+  private stepOf(tx: Tx): Step | string | null {
+    // Read once: every waiting transaction is gone through again for each new one.
+    let step = this.steps.get(tx);
+    if (step === undefined) this.steps.set(tx, step = tx.step === undefined ? null : parseStep(tx.step));
+    return step;
+  }
+  private does(tx: Tx): Step | null {
+    const step = this.stepOf(tx);
+    return typeof step === 'string' ? null : step;
+  }
+
+  /** The rest of applyTx where accounts are protected (safe.ts) and there are pots (pots.ts). `sender` has paid what it has to. */
+  private applyStep(tx: Tx, step: Step | null, from: string, sender: Account, overlay: Overlay, at: Now): string | null {
+    seenNow(sender, at);
+    // Everything happens to copies, which only count if all of it is allowed.
+    const changed = new Map<string, Account>([[from, sender]]);
+    const get = (address: string): Account => {
+      let a = changed.get(address);
+      if (!a) changed.set(address, a = { ...this.account(address, overlay) });
+      return a;
+    };
+    let pot: [string, Pot] | null = null;
+    if (!step) get(tx.to).balance += tx.amount;
+    else if (isPotStep(step)) {
+      const id = step.do === 'open' ? txId(tx) : step.pot;
+      const done = applyPot(step, from, tx.amount, overlay.pots.get(id) ?? this.pots.get(id), at, this.moment(this.height, this.tip.header.time));
+      if (typeof done === 'string') return done;
+      pot = [id, done.pot];
+      for (const [to, amount] of done.pay) get(to).balance += amount;
+    } else {
+      if (tx.amount !== 0) return 'this step takes no coins';
+      const err = applySafe(step, from, txId(tx), paysItself(step) ? tx.fee : 0, at, get, (a) => this.maturing(a));
+      if (err) return err;
+    }
+    if (step) overlay.moves.set(tx, [...changed].map(([a, now]): Moves[number] => [a, now.balance - this.account(a, overlay).balance]));
+    for (const [address, account] of changed) overlay.set(address, account);
+    if (pot) overlay.pots.set(...pot);
     return null;
   }
 
@@ -412,10 +497,10 @@ export class Chain {
     if (coinbase.from !== COINBASE || checkTx(coinbase)) return 'first transaction must be a valid coinbase';
     if (coinbase.nonce !== height) return 'coinbase nonce must equal block height';
 
-    const overlay: Overlay = new Map();
+    const overlay: Overlay = new Overlay();
     let fees = 0;
     for (const [i, tx] of rest.entries()) {
-      const err = this.applyTx(tx, overlay);
+      const err = this.applyTx(tx, overlay, this.moment(height, header.time));
       if (err) return `transaction ${i + 1}: ${err}`;
       fees += tx.fee;
     }
@@ -455,10 +540,14 @@ export class Chain {
 
   /** `saved`: how many bytes the block takes in blocks.jsonl (0 for genesis and while loading). */
   private commit(block: Block, overlay: Overlay, saved: number) {
-    const undo = new Map<string, Account | null>();
+    const undo = new Undo();
     for (const [address, account] of overlay) {
       undo.set(address, this.accounts.get(address) ?? null);
       this.accounts.set(address, account);
+    }
+    for (const [id, pot] of overlay.pots) {
+      undo.pots.set(id, this.pots.get(id) ?? null);
+      this.pots.set(id, pot);
     }
     this.undo.push(undo);
     this.freeUndo();
@@ -471,7 +560,9 @@ export class Chain {
       const id = txId(tx);
       this.txIndex.set(id, { height: block.height, index });
       this.mempool.delete(id);
-      const touched = new Set([tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from)]);
+      const moves = overlay.moves.get(tx);
+      if (moves) this.moves.set(id, moves);
+      const touched = new Set([tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from), ...(moves ?? []).map(([a]) => a)]);
       for (const a of touched) {
         if (!a) continue;
         if (!this.addressIndex.has(a)) this.addressIndex.set(a, new LocList());
@@ -636,10 +727,17 @@ export class Chain {
       if (previous) this.accounts.set(address, previous);
       else this.accounts.delete(address);
     }
+    for (const [id, previous] of undo.pots) {
+      if (previous) this.pots.set(id, previous);
+      else this.pots.delete(id);
+    }
     this.supply -= blockReward(block.height);
     for (const tx of block.txs) {
-      this.txIndex.delete(txId(tx));
-      for (const a of [tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from)]) {
+      const id = txId(tx);
+      this.txIndex.delete(id);
+      const moves = this.moves.get(id);
+      this.moves.delete(id);
+      for (const a of [tx.to, tx.from === COINBASE ? null : addressFromPublicKey(tx.from), ...(moves ?? []).map(([a]) => a)]) {
         const list = a ? this.addressIndex.get(a) : undefined;
         if (!list) continue;
         while (list.length && list.at(-1)!.height === block.height) list.pop();
@@ -719,7 +817,7 @@ export class Chain {
     }
     this.refill(pending);
     if (old.length > 0) {
-      const reversed = old.flatMap((o) => o.txs.slice(1).map((tx) => ({ tx, height: o.height })))
+      const reversed = old.flatMap((o) => o.txs.slice(1).filter((tx) => tx.step === undefined).map((tx) => ({ tx, height: o.height })))
         .filter(({ tx }) => { const id = txId(tx); return !this.txIndex.has(id) && !this.mempool.has(id); });
       try { this.onReorg({ fork, depth: old.length, reversed }); } catch (e: any) { console.error(`Reorg report failed: ${e?.message ?? e}`); }
     }
@@ -765,7 +863,7 @@ export class Chain {
 
   /** Drops mempool txs that no longer apply (spent nonce, not enough funds). */
   private pruneMempool() {
-    const overlay: Overlay = new Map();
+    const overlay: Overlay = new Overlay();
     for (const [id, tx] of this.mempool) {
       if (this.applyTx(tx, overlay)) this.mempool.delete(id);
     }
@@ -782,9 +880,12 @@ export class Chain {
     // When the pool is full, a payment paying a higher fee bumps the cheapest one that nothing else depends
     // on (its sender's last pending payment). Otherwise junk could fill the pool and block real payments.
     let bump: string | null = null;
+    const saving = this.saves(tx);
+    // One at a time for each account: a row of rescues between somebody's own accounts could fill the pool for nothing.
+    if (saving && !this.takesNoTurn(tx)) for (const p of this.mempool.values()) if (this.saves(p) === saving && !this.takesNoTurn(p)) return { error: 'that account is already being rescued' };
     if (this.mempool.size >= MAX_MEMPOOL) {
-      bump = restoring ? null : this.cheapestEvictable(tx.from);
-      if (!bump || !(typeof tx.fee === 'number' && tx.fee > this.mempool.get(bump)!.fee)) return { error: 'mempool is full' };
+      bump = restoring && !saving ? null : this.cheapestEvictable(tx.from, saving);
+      if (!bump || !(saving || (typeof tx.fee === 'number' && tx.fee > this.mempool.get(bump)!.fee))) return { error: 'mempool is full' };
     }
     // Signature first: it is the cheap way to turn away junk before walking the whole pool.
     if (!this.verified.has(tx)) {
@@ -796,11 +897,11 @@ export class Chain {
       // Spam guards: free payments cost an attacker nothing, and each pending payment slows every later check.
       if (typeof tx.fee === 'number' && tx.fee < MIN_RELAY_FEE) return { error: `fee too low (the minimum is ${MIN_RELAY_FEE / 1e8} ${TICKER})` };
       let mine = 0;
-      for (const p of this.mempool.values()) if (p.from === tx.from && ++mine >= MAX_PENDING_PER_SENDER) {
+      if (!this.takesNoTurn(tx)) for (const p of this.mempool.values()) if (p.from === tx.from && !this.takesNoTurn(p) && ++mine >= MAX_PENDING_PER_SENDER) {
         return { error: `too many unconfirmed payments from this address (${MAX_PENDING_PER_SENDER}); wait for the next block` };
       }
     }
-    const overlay: Overlay = new Map();
+    const overlay: Overlay = new Overlay();
     for (const pending of this.mempool.values()) this.applyTx(pending, overlay);
     const err = this.applyTx(tx, overlay);
     if (err) return { error: err };
@@ -809,37 +910,102 @@ export class Chain {
     return { txid: id };
   }
 
+  /** Ends something that was asked for, so it needs no place in its sender's order (safe.ts). */
+  private takesNoTurn(tx: Tx): boolean {
+    const step = this.does(tx);
+    return !!step && settles(step);
+  }
+  /**
+   * The account a `stop` or `rescue` saves from a thief, or null for anything else. Nothing cheap may crowd these out: they
+   * come first, whatever their fee. Among themselves the account with the most coins comes first, so holding one back takes
+   * more coins, in each of many accounts, than it saves.
+   */
+  private saves(tx: Tx): string | null {
+    const step = this.does(tx);
+    return step?.do === 'stop' || step?.do === 'rescue' ? step.of : null;
+  }
+  private worth(address: string): number {
+    const a = this.accounts.get(address);
+    return (a?.balance ?? 0) + leaving(a);
+  }
+
   /** The lowest-fee pending payment that is its sender's last (so removing it strands nothing), not from `except`. */
-  private cheapestEvictable(except: string): string | null {
+  private cheapestEvictable(except: string, saving: string | null): string | null {
     const last = new Map<string, [string, Tx]>();
-    for (const e of this.mempool) last.set(e[1].from, e);
+    let least: { id: string; n: number } | null = null;
+    for (const e of this.mempool) {
+      const of = saving && this.takesNoTurn(e[1]) ? this.saves(e[1]) : null;
+      if (of && (!least || this.worth(of) < least.n)) least = { id: e[0], n: this.worth(of) };
+      if (!this.takesNoTurn(e[1])) last.set(e[1].from, e);
+    }
     let best: [string, Tx] | null = null;
-    for (const [from, e] of last) if (from !== except && (!best || e[1].fee < best[1].fee)) best = e;
-    return best ? best[0] : null;
+    for (const [from, e] of last) {
+      const of = this.saves(e[1]);
+      if (from === except) continue;
+      if (!of) { if (!best || e[1].fee < best[1].fee) best = e; } else if (saving && (!least || this.worth(of) < least.n)) least = { id: e[0], n: this.worth(of) };
+    }
+    if (best) return best[0];
+    // Only stops and rescues left: one for an account with fewer coins makes way.
+    return saving && least && least.n < this.worth(saving) ? least.id : null;
   }
 
   /** Next nonce to use for `address`, counting its transactions already waiting in the mempool. */
   pendingNonce(address: string): number {
-    let nonce = this.account(address, new Map()).nonce;
-    for (const tx of this.mempool.values()) if (addressFromPublicKey(tx.from) === address) nonce++;
+    let nonce = this.account(address, new Overlay()).nonce;
+    for (const tx of this.mempool.values()) if (addressFromPublicKey(tx.from) === address && !this.takesNoTurn(tx)) nonce++;
     return nonce;
   }
 
   // ---- mining -----------------------------------------------------------------
 
+  /** Stops and rescues that wait, in the order they should go into a block, each after what has to go before it. */
+  private urgentFirst(): Tx[] {
+    const urgent: { tx: Tx; n: number }[] = [], turns = new Map<string, Tx[]>();
+    if (!STEPS) return [];
+    for (const tx of this.mempool.values()) {
+      const of = this.saves(tx);
+      if (of) urgent.push({ tx, n: this.worth(of) });
+      if (this.takesNoTurn(tx)) continue;
+      const row = turns.get(tx.from);
+      if (row) row.push(tx);
+      else turns.set(tx.from, [tx]);
+    }
+    const out = new Set<Tx>();
+    // Stops first: each needs something asked for, which has been paid for. Rescues can go round for next to nothing.
+    // Last come those that bring other payments of their sender along.
+    const kind = (tx: Tx) => (this.takesNoTurn(tx) ? 0 : turns.get(tx.from)![0] === tx ? 1 : 2);
+    for (const { tx } of urgent.sort((a, b) => kind(a.tx) - kind(b.tx) || b.n - a.n)) {
+      // What its sender has waiting before it has to go before it.
+      if (!this.takesNoTurn(tx)) for (const t of turns.get(tx.from)!) { if (t === tx) break; out.add(t); }
+      out.add(tx);
+      if (out.size >= 4 * MAX_TXS_PER_BLOCK) break;
+    }
+    return [...out];
+  }
+
   /** `motto`: words to strike into the block, kept in its reward's memo for good (any node accepts up to 80 characters). */
   createTemplate(minerAddress: string, forPhone = false, motto = ''): MiningTemplate | { error: string } {
     if (!isValidAddress(minerAddress)) return { error: 'invalid miner address' };
     const height = this.height + 1;
-    const overlay: Overlay = new Map();
+    const overlay: Overlay = new Overlay();
     const included: Tx[] = [];
     let fees = 0;
     // Each sender's payments must go in nonce order, so pick the best-paying next payment among senders.
     const queues = new Map<string, Tx[]>();
-    for (const tx of this.mempool.values()) {
-      const q = queues.get(tx.from);
+    const early = this.urgentFirst();
+    for (const tx of early) {
+      if (included.length >= MAX_TXS_PER_BLOCK - 1) break;
+      if (this.applyTx(tx, overlay)) continue;
+      included.push(tx);
+      fees += tx.fee;
+    }
+    const taken = new Set(included);
+    for (const [id, tx] of this.mempool) {
+      if (taken.has(tx)) continue;
+      const key = this.takesNoTurn(tx) ? id : tx.from;
+      const q = queues.get(key);
       if (q) q.push(tx);
-      else queues.set(tx.from, [tx]);
+      else queues.set(key, [tx]);
     }
     const heads = [...queues.values()].map((q) => ({ q, i: 0 }));
     while (included.length < MAX_TXS_PER_BLOCK - 1 && heads.length) {
