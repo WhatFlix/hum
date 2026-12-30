@@ -13,7 +13,8 @@ import { addressFromPublicKey, BURN_ADDRESS, isValidAddress, SIGNATURE_BYTES, SI
 import { COINBASE, formatCoins, parseCoins, signTx, txId, type Tx } from './tx.ts';
 import { LockedError, Wallet } from './wallet.ts';
 import QRCode from 'qrcode';
-import { claimMemo, cleanMotto, isAvatar, MOTTO_MAX, NAME_PRICE, NAME_RE, NameIndex, profile } from './social.ts';
+import { claimMemo, cleanLine, cleanMotto, isAvatar, MOTTO_MAX, NAME_PRICE, NAME_RE, NameIndex, profile } from './social.ts';
+import { anyAlike, Payees, soundsOfficial } from './payees.ts';
 import { cleanIp, isLoopback } from './netguard.ts';
 import { PortMapper } from './upnp.ts';
 import { makeSharePackage } from './share.ts';
@@ -127,13 +128,17 @@ function copyChain() {
 setTimeout(copyChain, 60_000).unref();
 setInterval(copyChain, 15 * 60_000).unref();
 const names = new NameIndex(chain);
+const payees = new Payees(chain, () => wallet.keys.map((k) => k.address), join(args.data!, 'names-paid.json'), names);
 let profileCache: { key: string; value: unknown } | null = null;
 
+const ALIKE = 'Two of these addresses look almost the same, but they are different: one may be a copy made to trick you';
 /** "@name" or an address -> address. */
 function resolveRecipient(to: unknown): string {
   const t = String(to ?? '').trim();
   if (t.startsWith('@')) {
     const n = names.lookup(t);
+    const was = n ? [] : payees.movedFrom(t.slice(1).toLowerCase());
+    if (was.length) throw new HttpError(400, `${t.toLowerCase()} doesn't belong to anyone now. It used to belong to ${was.join(' and to ')}, ${was.length > 1 ? 'addresses' : 'an address'} you paid. Somebody else may have had the name for a while, so ask the person you mean for their address, in person or by phone${anyAlike(was) ? `. ${ALIKE}` : ''}`);
     if (!n) throw new HttpError(400, `nobody has claimed ${t.toLowerCase()} yet`);
     return n.address;
   }
@@ -212,6 +217,7 @@ function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number,
   if ('error' in r) throw new HttpError(400, r.error);
   // The owner may have paid again what one of these would pay.
   if (byOwner) early = early.filter((t: any) => t?.from !== key.publicKey);
+  if (byOwner) payees.add(to);
   p2p.broadcastTx(tx);
   return r.txid;
 }
@@ -583,7 +589,17 @@ const routes: Record<string, Handler> = {
     const fee = parseCoins(body?.fee ?? '0.0001');
     if (amount === null || amount <= 0) throw new HttpError(400, 'enter an amount like 1.5');
     if (fee === null) throw new HttpError(400, 'enter a fee like 0.0001');
+    const holder = names.nameOf(to);
+    const mine = !!wallet.get(to);
+    const like = payees.lookalike(to);
+    const name = holder?.name ?? null;
+    const moved = holder && !mine ? payees.movedFrom(holder.name, to) : [];
+    if (body?.accept !== to) {
+      if (moved.length) throw new HttpError(409, `stopped: @${name} now points to a different address. It used to belong to ${moved.join(' and to ')}, which you paid. Somebody else may have it now, or may have had it before: ask the person, in person or by phone, before you pay${moved.length && [to, ...moved].some((a, i, all) => all.some((b, j) => j > i && a !== b && a.slice(0, 12) === b.slice(0, 12))) ? `. ${ALIKE}` : ''}`);
+      if (like) throw new HttpError(409, `stopped: this address looks almost the same as ${payees.relation(like)}, but it is a different one. ${payees.eitherFake(to, like) ? 'One of the two may be a copy made to trick you, and it could be either. Ask the person which one is theirs, in person or by phone' : 'That is a common trick. Copy the address again from the person you are paying'}`);
+    }
     const txid = sendFrom(key, to, amount, fee, String(body?.memo ?? ''));
+    if (name && !mine) payees.remember(name, to);
     return { txid, amount: formatCoins(amount), fee: formatCoins(fee), to };
   },
 
