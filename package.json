@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node --no-warnings src/server.ts",
     "test": "node --no-warnings --test \"test/*.test.ts\"",
+    "test-browser": "node --no-warnings test/browser/seal.mjs",
     "public-node": "node --no-warnings src/public-node.ts",
     "mine": "node --no-warnings src/miner.ts",
     "selftest": "node --no-warnings src/miner.ts --selftest",

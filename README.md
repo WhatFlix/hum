@@ -111,10 +111,12 @@ contract or prediction already existed by that date.
 - **Nobody can see what you sealed.** The file never leaves your computer. The fingerprint is mixed with a secret, so
   nobody can test guesses against the chain. (They can see that your address sealed something, and when.)
 - **Keep two things:** the original, unchanged, and its proof (**Save proof**, a small text file with the seal code).
-  Groat also keeps your codes in `Groat Data/seals.json`, but your 24 words can't bring them back. That file is
-  not locked by the wallet password: anyone who can read the data folder can open every seal. Keep a
+  Groat also keeps your codes in `Groat Data/seals.json`, but your 24 words can't bring them back. If the wallet
+  has a password, that file is locked with it, and stays hidden until you unlock the wallet. If you forget the
+  password and rebuild the wallet from the 24 words, locked seals cannot be opened: keep the proof files. Keep a
   code to yourself until you want to show the original: anyone who has it can test guesses.
-- **To check one,** give the code and the original to the Seal tab of any Groat. Someone without Groat can open
+- **To check one,** give the code and the original to the Seal tab of any Groat, including the phone dashboard
+  once the wallet is unlocked. Someone without Groat can open
   `http://<a public node>:7778/check`; the file stays on their device, but they're trusting whoever runs that node.
 - **What it doesn't prove:** who made the thing, that it didn't exist earlier, or that nothing else was sealed. Someone
   can seal several predictions and show only the one that came true.

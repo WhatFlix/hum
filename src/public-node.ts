@@ -44,8 +44,9 @@ console.log(`Chain height ${chain.height}, tip ${chain.tip.hash.slice(0, 16)}...
 const pageFile = (name: string) => readFileSync(join(root, 'public', name));
 const CHECK: Record<string, [string, Buffer]> = {
   '/check': ['text/html', pageFile('check.html')], '/check.js': ['text/javascript', pageFile('check.js')], '/seal.js': ['text/javascript', pageFile('seal.js')],
+  '/favicon-32.png': ['image/png', pageFile('icons/favicon-32.png')], '/favicon.ico': ['image/png', pageFile('icons/favicon-32.png')],
 };
-const CHECK_POLICY = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CHECK_POLICY = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /** What someone sees who opens the address in a browser. */
 const page = () => `<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${COIN_NAME} public node</title>
@@ -69,7 +70,7 @@ const p2p = new P2P(chain, {
       }
       const check = Object.hasOwn(CHECK, url.pathname) ? CHECK[url.pathname] : undefined;
       if (check) {
-        res.writeHead(200, { 'content-type': `${check[0]}; charset=utf-8`, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': CHECK_POLICY });
+        res.writeHead(200, { 'content-type': check[0].startsWith('image/') ? check[0] : `${check[0]}; charset=utf-8`, 'cache-control': 'no-cache', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer', 'content-security-policy': CHECK_POLICY });
         res.end(check[1]);
         return true;
       }

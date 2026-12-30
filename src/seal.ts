@@ -4,8 +4,8 @@
 // secret, so nobody can tell from the chain what was sealed, or test guesses. Later the owner shows the file and the
 // seal code (transaction id and secret). Anyone can then work out the same fingerprint and see since when it's been in
 // the chain. The file itself never leaves the computer it's on. None of this changes what makes a block valid.
-import { createHash, randomBytes } from 'node:crypto';
-import { copyFileSync, readFileSync } from 'node:fs';
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto';
+import { copyFileSync, existsSync, readFileSync } from 'node:fs';
 import type { Chain } from './chain.ts';
 import { addressFromPublicKey } from './crypto.ts';
 import { cleanText, writeFileAtomic } from './safefile.ts';
@@ -89,25 +89,81 @@ export function sealName(raw: unknown): string {
 const isSeal = (s: any): s is Seal => !!s && HEX64.test(s.txid) && HEX64.test(s.sha256) && /^[0-9a-f]{32}$/.test(s.secret)
   && typeof s.name === 'string' && Number.isFinite(s.made) && (s.text === undefined || typeof s.text === 'string');
 
+const isLockedBook = (v: any): v is { lock: { iv: string; tag: string; data: string } } =>
+  !!v && typeof v.lock?.iv === 'string' && typeof v.lock?.tag === 'string' && typeof v.lock?.data === 'string';
+
+/** How the wallet lets the seal list use its password: locked, no password, or the AES key while unlocked. */
+export interface SealAccess {
+  locked(): boolean;
+  key(): Buffer | null;
+}
+
+const OPEN: SealAccess = { locked: () => false, key: () => null };
+
+function lockList(list: Seal[], key: Buffer): string {
+  const iv = randomBytes(12);
+  const c = createCipheriv('aes-256-gcm', key, iv);
+  const data = Buffer.concat([c.update(JSON.stringify(list), 'utf8'), c.final()]);
+  return JSON.stringify({ version: 1, lock: { iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), data: data.toString('base64') } }, null, 1);
+}
+
+function unlockList(value: { lock: { iv: string; tag: string; data: string } }, key: Buffer): Seal[] {
+  const d = createDecipheriv('aes-256-gcm', key, Buffer.from(value.lock.iv, 'base64'), { authTagLength: 16 });
+  d.setAuthTag(Buffer.from(value.lock.tag, 'base64'));
+  const list = JSON.parse(cleanText(Buffer.concat([d.update(Buffer.from(value.lock.data, 'base64')), d.final()]).toString('utf8')));
+  if (!Array.isArray(list) || list.some((s) => !isSeal(s))) throw new Error('damaged');
+  return list;
+}
+
+const looksPlain = (text: string) => {
+  try { return Array.isArray(JSON.parse(cleanText(text))); } catch { return false; }
+};
+
 /**
  * The owner's own seals. The secrets are only here and wherever the owner keeps the codes: the 24 words can't bring
  * them back. So a file that is there but can't be read is never replaced, and a damaged one is kept beside it.
+ * If the wallet has a password, the list is locked with the same key and stays hidden until the wallet is unlocked.
  */
 export class SealBook {
   private readonly file: string;
+  private readonly access: SealAccess;
   private list: Seal[] = [];
   /** What the owner should know: the list came from a backup, or can't be read at all right now. */
   problem: string | null = null;
   private unreadable = false;
+  private hidden = false;
 
-  constructor(file: string) {
+  constructor(file: string, access: SealAccess = OPEN) {
     this.file = file;
+    this.access = access;
     this.load();
+  }
+
+  /** After the wallet is locked, unlocked, or given a new password. */
+  sync() {
+    if (this.access.locked()) {
+      this.list = [];
+      this.hidden = true;
+      this.unreadable = false;
+      this.problem = existsSync(this.file) || existsSync(`${this.file}.bak`) ? 'unlock the wallet to see your seals' : null;
+      return;
+    }
+    // Unlocking reads the file again. A new password rewrites the list already in memory: the old key is gone.
+    if (this.hidden || this.unreadable) this.load();
+    if (!this.unreadable && !this.hidden) this.save();
   }
 
   private load() {
     this.unreadable = false;
+    this.hidden = false;
     this.problem = null;
+    if (this.access.locked()) {
+      this.list = [];
+      this.hidden = true;
+      this.problem = existsSync(this.file) || existsSync(`${this.file}.bak`) ? 'unlock the wallet to see your seals' : null;
+      return;
+    }
+    const key = this.access.key();
     for (const f of [this.file, `${this.file}.bak`]) {
       let text: string;
       try { text = readFileSync(f, 'utf8'); } catch (e: any) {
@@ -120,13 +176,32 @@ export class SealBook {
       }
       let value: unknown = null;
       try { value = JSON.parse(cleanText(text)); } catch { /* damaged */ }
-      if (Array.isArray(value)) {
+      if (isLockedBook(value)) {
+        if (!key) {
+          this.list = [];
+          this.problem = 'your seals are locked with a wallet password that is no longer on this wallet';
+          return;
+        }
+        try {
+          this.list = unlockList(value, key);
+          if (f !== this.file) {
+            this.problem = 'your list of seals was damaged and came back from its backup: the newest one may be missing';
+            this.repair();
+          }
+          return;
+        } catch { /* try the backup, or keep the damaged file */ }
+      } else if (Array.isArray(value)) {
         this.list = value.filter(isSeal);
         if (f !== this.file) this.problem = 'your list of seals was damaged and came back from its backup: the newest one may be missing';
         if (this.list.length === value.length) {
-          if (f !== this.file) this.repair();
+          if (f !== this.file || key) this.repair();
           return;
         }
+      }
+      // A locked file that will not open is left alone: rewriting it could throw the secrets away.
+      if (isLockedBook(value)) {
+        this.problem = 'your list of seals could not be opened with this wallet password';
+        continue;
       }
       // Something in it couldn't be used: keep it as it is, for whoever tries to rescue it.
       const kept = `${f}.damaged-${new Date().toISOString().replace(/[:.]/g, '-')}`;
@@ -142,12 +217,20 @@ export class SealBook {
   }
 
   get seals(): readonly Seal[] {
-    if (this.unreadable) this.load();
+    if (this.unreadable || this.hidden !== this.access.locked()) this.load();
     return this.list;
   }
 
   private save() {
-    writeFileAtomic(this.file, JSON.stringify(this.list, null, 1), { mode: 0o600, backup: true });
+    if (this.access.locked()) throw new Error('unlock the wallet to see your seals');
+    const key = this.access.key();
+    const body = key ? lockList(this.list, key) : JSON.stringify(this.list, null, 1);
+    writeFileAtomic(this.file, body, { mode: 0o600, backup: true });
+    // A password must not leave the previous plain copy sitting beside the locked file.
+    const bak = `${this.file}.bak`;
+    if (key && existsSync(bak)) {
+      try { if (looksPlain(readFileSync(bak, 'utf8'))) writeFileAtomic(bak, body, { mode: 0o600 }); } catch { /* next save */ }
+    }
   }
 
   /**
@@ -156,7 +239,7 @@ export class SealBook {
    */
   make(what: { sha256: string; name: string; text?: string }, pay: (memo: string, keep: (txid: string) => void) => void): Seal {
     if (this.seals.length >= BOOK_MAX) throw new Error(`this wallet already keeps ${BOOK_MAX.toLocaleString('en-GB')} seals`);
-    if (this.unreadable) throw new Error(this.problem!);
+    if (this.unreadable || this.hidden) throw new Error(this.problem!);
     const secret = randomBytes(16).toString('hex');
     let seal: Seal | undefined;
     try {
@@ -174,7 +257,7 @@ export class SealBook {
 
   /** Forgets one. Only for seals that never got into the chain. */
   remove(txid: string) {
-    if (this.unreadable) throw new Error(this.problem!);
+    if (this.unreadable || this.hidden) throw new Error(this.problem!);
     this.list = this.list.filter((s) => s.txid !== txid);
     this.save();
   }

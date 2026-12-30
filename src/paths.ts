@@ -32,7 +32,7 @@ KEEP IT. Deleting it deletes your wallet. Updating or reinstalling Groat never t
 - wallet.json          your keys: anyone with this file can spend your coins, unless you set a password on it
 - backups\\             automatic copies of your wallet and chain
 - blocks.jsonl         the blockchain (other nodes can give it back to you)
-- seals.json           the codes of what you sealed: your 24 words can't bring these back, and a wallet password does not lock this file
+- seals.json           the codes of what you sealed: your 24 words can't bring these back. A wallet password locks this file too
 
 If you lose this folder, you can still get your coins back with your 24-word
 recovery phrase (Wallet tab > Backup & restore), as long as the blockchain still
@@ -99,7 +99,7 @@ export function prepareDataDir(dir: string, log: (m: string) => void = console.l
   if (!existsSync(readme)) writeFileSync(readme, native(README));
   else try {
     // Written before there were seals: add to it, in case the owner has put notes of their own in it.
-    if (!readFileSync(readme, 'utf8').includes('seals.json')) appendFileSync(readme, native("\nAlso in this folder: seals.json, the codes of what you sealed. Your 24 words can't bring these back, and a wallet password does not lock this file.\n"));
+    if (!readFileSync(readme, 'utf8').includes('seals.json')) appendFileSync(readme, native("\nAlso in this folder: seals.json, the codes of what you sealed. Your 24 words can't bring these back. A wallet password locks this file too.\n"));
   } catch { /* only a note */ }
   mkdirSync(join(dir, 'backups'), { recursive: true });
 }

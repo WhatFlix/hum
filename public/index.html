@@ -2259,7 +2259,7 @@ async function loadSeals() {
       ${s.height === null && !s.waiting ? `<button class="btn ghost sm" type="button" data-unseal="${s.txid}">Remove</button>` : ''}
       <button class="btn ghost sm" type="button" data-copy="${esc(s.code)}">Copy code</button>
       <button class="btn ghost sm" type="button" data-proof="${i}">Save proof</button></div>`).join('')
-    : '<div class="empty">Nothing sealed yet</div>');
+    : (r.problem ? '' : '<div class="empty">Nothing sealed yet</div>'));
 }
 const showSeals = () => loadSeals().catch(() => { if (!sealsLoaded) $('seals').innerHTML = '<div class="empty">Can\'t reach your node. Your seals will show when it\'s back.</div>'; });
 /** Everything somebody needs to check it, as a small text file to keep with the original. */
