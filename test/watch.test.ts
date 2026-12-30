@@ -6,7 +6,7 @@ import { after, describe, test } from 'node:test';
 import { findCheckpoints } from '../src/checkpoints.ts';
 import { COIN } from '../src/config.ts';
 import { confirmationsFor } from '../src/perks.ts';
-import { cleanMotto, MOTTO_MAX } from '../src/social.ts';
+import { cleanLine, cleanMotto, MOTTO_MAX } from '../src/social.ts';
 import { txId } from '../src/tx.ts';
 import { NOTABLE_DEPTH, Watch, type ReorgNote } from '../src/watch.ts';
 import { add, cleanupAll, grow, makeBlock, pay, tempChain, tempDir, who } from './helpers.ts';
@@ -99,6 +99,15 @@ describe('mottoes', () => {
     assert.equal(cleanMotto('👨‍👩‍👧'), '👨‍👩‍👧');
     const long = cleanMotto('x'.repeat(MOTTO_MAX - 1) + '🦊🦊');
     assert.equal(long, 'x'.repeat(MOTTO_MAX - 1));
+  });
+
+  test('stranger text loses hidden marks, leftover joiners, and piles of accents', () => {
+    assert.equal(cleanLine('pay\u200b me'), 'pay me');
+    assert.equal(cleanLine('safe\u202egnp.exe'), 'safegnp.exe');
+    assert.equal(cleanLine('\u0301\u0301hello'), 'hello');
+    assert.equal(cleanLine('e\u0301\u0301\u0301'), 'e\u0301\u0301');
+    assert.equal(cleanLine('🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}'), '🏴\u{e0067}\u{e0062}\u{e0065}\u{e006e}\u{e0067}\u{e007f}');
+    assert.equal(cleanMotto('a\u200db'), 'ab');
   });
 });
 
