@@ -62,6 +62,7 @@ describe('chain watch', () => {
     assert.equal(confirmationsFor(COIN, w.deepest()), 1);
     assert.equal(confirmationsFor(2 * COIN, w.deepest()), 6 + NOTABLE_DEPTH);
     assert.equal(confirmationsFor(20 * COIN, 1e6), 30 + 360, 'never more than half an hour extra');
+    assert.equal(confirmationsFor(2_000 * COIN, 1e6), 360 + 360, 'never more than half an hour extra');
     assert.equal(w.deepest(Date.now() + 25 * 3_600_000), 0);
   });
 
