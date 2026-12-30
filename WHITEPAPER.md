@@ -102,11 +102,13 @@ Nodes talk to each other over HTTP with JSON messages, by default on port 7778. 
 - **Spam.** Nodes only pass on payments with a fee of at least 0.00001 GROAT, and hold at most 25 unconfirmed payments per sender. These are node policies, not block rules.
 - **Wallet separation.** The wallet and its keys are reachable only from the computer itself. A phone on the same home network can use the dashboard after entering a password or scanning a pairing code.
 
-## 8. Names and mottoes
+## 8. Names, mottoes and seals
 
 Anyone can claim a name like `@nova` by paying at least 1 GROAT to a burn address that nobody holds a key for, with the name in the memo. The first valid claim in the chain wins, and the burned coins are gone forever, which makes hoarding names expensive. Names are 3 to 15 characters from `a–z`, `0–9` and `_`. Wallets then let people pay `@nova` instead of a 77-character address.
 
 A miner can also strike a motto of up to 60 characters into the blocks they find, as old coins carried words around the edge. It sits in the memo of the block's reward, which the rules have always allowed, costs nothing, and can't be erased.
+
+A **seal** is an ordinary payment whose memo is `seal` and a 64-digit fingerprint. The fingerprint is the SHA-256 of a secret mixed with the SHA-256 of a file or a message, so the chain stores proof that something existed without storing the thing itself, and without letting a stranger test guesses. Later the owner shows the original and a code made of the payment id and the secret. The date is not the seal block's own timestamp: until block 500,000 a miner may date a block in the past, so the program uses the latest time among that block, the 1,000 before it and the 100 after it, once those 100 exist. The recipe is in `PROTOCOL.md` section 18. None of this changes which blocks are valid. The codes live in `seals.json`; if the wallet has a password, that file is locked with it. The 24 words cannot rebuild those codes.
 
 ## 9. Surviving power cuts and lost computers
 
@@ -127,7 +129,8 @@ We would rather list these than have someone discover them the hard way.
 7. **The chain is only as safe as its copies.** The recovery phrase rebuilds keys, not balances: those live in the chain. While few people run nodes, losing every copy of the chain would lose everyone's coins.
 8. **Wallet keys are only encrypted if you set a password.** Without one, anyone who copies the `Groat Data` folder can spend its coins. With one, a virus on the PC can still take them while the wallet is unlocked.
 9. **Rule changes need everyone.** The changes at block 500,000 keep the same chain and balances, but a node that hasn't been updated by then refuses the new blocks and is left behind on its own until it is.
-10. **No value.** Groat is not sold, listed or backed by anything. Nothing here is financial advice.
+10. **Seal dates are only as strong as mining.** A seal's date can still be pulled earlier if one party mines the 100 blocks after it alone, back toward the last block someone else mined. On a small network that is possible, especially when nobody else is mining. A seal also does not prove who made the thing, that it did not exist earlier, or that nothing else was sealed.
+11. **No value.** Groat is not sold, listed or backed by anything. Nothing here is financial advice.
 
 ## 11. Conclusion
 

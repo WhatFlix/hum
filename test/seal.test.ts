@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { after, describe, test } from 'node:test';
@@ -177,6 +177,56 @@ describe("the owner's list of seals", () => {
     writeFileSync(at, '\0'.repeat(200));
     assert.equal(new SealBook(at).seals.length, 1, 'all but the newest');
   });
+
+  test('locks with the wallet password, hides the list until unlock, and follows a new password', () => {
+    const at = join(tempDir(), 'seals.json');
+    let locked = false, key = randomBytes(32);
+    const access = { locked: () => locked, key: () => key };
+    const book = new SealBook(at, access);
+    const s = book.make(what, (_m, keep) => keep('ab'.repeat(32)));
+    const lockedText = readFileSync(at, 'utf8');
+    assert.equal(lockedText.includes(s.secret), false);
+    assert.equal(typeof JSON.parse(lockedText).lock.data, 'string');
+    locked = true;
+    book.sync();
+    assert.deepEqual([book.seals.length, /unlock/.test(book.problem!)], [0, true]);
+    assert.throws(() => book.make(what, () => assert.fail('must not pay')), /unlock/);
+    locked = false;
+    book.sync();
+    assert.equal(book.seals[0].secret, s.secret);
+    key = randomBytes(32);
+    book.sync();
+    assert.equal(readFileSync(at, 'utf8').includes(s.secret), false);
+    assert.equal(new SealBook(at, access).seals[0].secret, s.secret);
+    const other = new SealBook(at, { locked: () => false, key: () => randomBytes(32) });
+    assert.equal(other.seals.length, 0);
+    assert.match(other.problem ?? '', /could not be opened/);
+    assert.equal(readFileSync(at, 'utf8').includes('"lock"'), true);
+  });
+
+  test('encrypts a plain list once a password is on, and does not leave a plain backup', () => {
+    const at = join(tempDir(), 'seals.json');
+    const plain = new SealBook(at);
+    const s = plain.make(what, (_m, keep) => keep('ab'.repeat(32)));
+    assert.equal(JSON.parse(readFileSync(at, 'utf8'))[0].secret, s.secret);
+    const key = randomBytes(32);
+    const locked = new SealBook(at, { locked: () => false, key: () => key });
+    locked.sync();
+    assert.equal(readFileSync(at, 'utf8').includes(s.secret), false);
+    if (existsSync(at + '.bak')) assert.equal(readFileSync(at + '.bak', 'utf8').includes(s.secret), false);
+    assert.equal(locked.seals[0].secret, s.secret);
+  });
+
+  test('writes the list back in the clear when the password is removed', () => {
+    const at = join(tempDir(), 'seals.json');
+    let key: Buffer | null = randomBytes(32);
+    const book = new SealBook(at, { locked: () => false, key: () => key });
+    const s = book.make(what, (_m, keep) => keep('ab'.repeat(32)));
+    key = null;
+    book.sync();
+    assert.equal(JSON.parse(readFileSync(at, 'utf8'))[0].secret, s.secret);
+    assert.equal(new SealBook(at).seals[0].secret, s.secret);
+  });
 });
 
 describe('through the programs', () => {
@@ -239,7 +289,41 @@ describe('through the programs', () => {
     assert.equal((await call('/seal?id=__proto__', undefined, pubPort)).status, 404);
     const page = await fetch(`http://127.0.0.1:${pubPort}/check`);
     assert.match(page.headers.get('content-security-policy')!, /default-src 'none'; script-src 'self';/);
-    assert.match(await page.text(), /Check a Groat seal/);
+    assert.match(page.headers.get('content-security-policy')!, /img-src 'self'/);
+    const html = await page.text();
+    assert.match(html, /Check a Groat seal/);
+    assert.match(html, /favicon-32\.png/);
     for (const f of ['/check.js', '/seal.js']) assert.match((await fetch(`http://127.0.0.1:${pubPort}${f}`)).headers.get('content-type')!, /javascript/);
+    assert.match((await fetch(`http://127.0.0.1:${pubPort}/favicon-32.png`)).headers.get('content-type')!, /image\/png/);
+  });
+
+  test('a wallet password hides seal codes until unlock, and locks seals.json', async () => {
+    const dir = tempDir();
+    const main = new Wallet(join(dir, 'wallet.json')).main;
+    grow(new Chain(dir), main.address, 3);
+    const [port, p2p, phone] = [await freePort(), await freePort(), await freePort()];
+    await start('src/server.ts', port, '/api/info', ['--p2p-port', String(p2p), '--phone-port', String(phone), '--solo', '--data', dir]);
+    const call = async (path: string, body?: unknown) => {
+      const r = await fetch(`http://127.0.0.1:${port}${path}`, body === undefined ? {} : { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      return { status: r.status, body: await r.json() as any };
+    };
+    const made = await call('/api/seals', { text: 'keep this quiet' });
+    assert.equal(made.status, 200, JSON.stringify(made.body));
+    const { words } = (await call('/api/backup/phrase', {})).body;
+    assert.equal((await call('/api/backup/confirm', { answers: { 1: words[1], 2: words[2], 3: words[3] } })).status, 200);
+    assert.equal((await call('/api/backup/password', { next: 'correct horse battery' })).status, 200);
+    const lockedFile = readFileSync(join(dir, 'seals.json'), 'utf8');
+    assert.equal(lockedFile.includes(made.body.code.split('.')[1]), false);
+    assert.equal(typeof JSON.parse(lockedFile).lock.data, 'string');
+    assert.equal((await call('/api/backup/lock', {})).status, 200);
+    const hidden = await call('/api/seals');
+    assert.deepEqual([hidden.status, hidden.body.seals, /unlock/.test(hidden.body.problem)], [200, [], true]);
+    assert.equal((await call('/api/backup/unlock', { password: 'wrong password!!' })).status, 400);
+    assert.equal(readFileSync(join(dir, 'seals.json'), 'utf8'), lockedFile);
+    assert.equal((await call('/api/backup/unlock', { password: 'correct horse battery' })).status, 200);
+    const shown = await call('/api/seals');
+    assert.equal(shown.body.seals[0].code, made.body.code);
+    assert.equal((await call('/api/backup/password', { next: '', current: 'correct horse battery' })).status, 200);
+    assert.equal(JSON.parse(readFileSync(join(dir, 'seals.json'), 'utf8'))[0].secret, made.body.code.split('.')[1]);
   });
 });

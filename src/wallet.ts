@@ -563,6 +563,13 @@ export class Wallet {
     return this.hasPassword && !this.lock;
   }
 
+  /** AES key for other secrets in the data folder, such as seals.json. Null if this wallet has no password. */
+  secretsKey(): Buffer | null {
+    if (!this.hasPassword) return null;
+    this.needUnlocked();
+    return this.lock!.key;
+  }
+
   private needUnlocked() {
     if (this.locked) throw new LockedError();
   }

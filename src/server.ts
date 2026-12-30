@@ -228,7 +228,7 @@ function loadSeeds(): string[] {
   }
 }
 const perks = new PerkIndex(chain);
-const seals = new SealBook(join(args.data!, 'seals.json'));
+const seals = new SealBook(join(args.data!, 'seals.json'), { locked: () => wallet.locked, key: () => wallet.secretsKey() });
 const watch = new Watch(chain);
 watch.onNotable = (n) => {
   console.log(`Chain watch: ${n.depth} block(s) after #${n.fork} were replaced by a branch with more work; ${n.reversed.length} payment(s) did not survive`);
@@ -694,15 +694,19 @@ const routes: Record<string, Handler> = {
     return { txid, name, avatar };
   },
 
-  // Seals (seal.ts): the page sends a file's fingerprint, never the file
-  'GET /api/seals': () => ({
-    seals: seals.seals.map(({ secret, ...s }) => ({
-      ...s, code: sealCode(s.txid, secret), ...(sealedAt(chain, s.txid) ?? { height: null, time: null, settled: false }), waiting: chain.mempool.has(s.txid),
-    })).reverse(),
-    checkAt: p2p.publicNode()?.address ?? null,
-    problem: seals.problem,
-    settle: SEAL_SETTLE,
-  }),
+  // Seals (seal.ts): the page sends a file's fingerprint, never the file.
+  // Copy and Save proof need the codes, including on a signed-in phone. A password keeps them hidden until unlock.
+  'GET /api/seals': () => {
+    if (wallet.locked) return { seals: [], checkAt: p2p.publicNode()?.address ?? null, problem: 'unlock the wallet to see your seals', settle: SEAL_SETTLE };
+    return {
+      seals: seals.seals.map(({ secret, ...s }) => ({
+        ...s, code: sealCode(s.txid, secret), ...(sealedAt(chain, s.txid) ?? { height: null, time: null, settled: false }), waiting: chain.mempool.has(s.txid),
+      })).reverse(),
+      checkAt: p2p.publicNode()?.address ?? null,
+      problem: seals.problem,
+      settle: SEAL_SETTLE,
+    };
+  },
   'POST /api/seals': (body) => {
     const text = body?.text === undefined ? undefined : cleanSealText(String(body.text));
     if (text !== undefined && (!text || text.length > SEAL_TEXT_MAX)) throw new HttpError(400, text ? `that's over ${SEAL_TEXT_MAX.toLocaleString('en-GB')} characters: save it as a file and seal that` : 'write something to seal first');
@@ -835,23 +839,27 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
       if (next && others.some((k) => !accepted.has(k.address))) throw new HttpError(409, `if you forget the password, this wallet's 24 words won't bring back ${others.length === 1 ? 'the address' : 'the addresses'} ending ${others.map((k) => k.address.slice(-6)).join(', ')}: keep the words or backup file ${others.length === 1 ? 'it' : 'they'} came from, and tick the box to go on`);
       let r: { unprotected: string[] } | undefined;
       try { r = wallet.setPassword(next, String(body?.current ?? '')); } catch (e) { fail(e); }
+      seals.sync();
       console.log(next ? 'The wallet has a new password' : 'The wallet no longer has a password');
       return { ...r, otherFolders: next ? findOldHumData().filter((d) => d !== args.data) : [] };
     }
     case '/api/backup/unlock': {
       let r: { unprotected: string[] } | undefined;
       try { r = wallet.unlock(String(body?.password ?? '')); } catch (e) { fail(e); }
+      seals.sync();
       findCoins();
       console.log('Wallet unlocked');
       return { locked: false, ...r, warnings: walletWarnings() };
     }
     case '/api/backup/lock':
       try { wallet.lockNow(); } catch (e) { fail(e); }
+      seals.sync();
       console.log('Wallet locked');
       return { locked: true };
     case '/api/backup/forgot': {
       let r: { lost: string[] } | undefined;
       try { r = wallet.resetWithPhrase(String(body?.phrase ?? '')); } catch (e) { fail(e); }
+      seals.sync();
       findCoins();
       console.log('Wallet rebuilt from its recovery phrase, without a password');
       return r;
