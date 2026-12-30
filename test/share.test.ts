@@ -43,6 +43,8 @@ describe('friend package', () => {
       const files = readZip(readFileSync(r.path));
       assert.ok(![...files.keys()].some((n) => n.includes('/runtime/')));
       assert.match(files.get('Groat/START HERE.txt')!().toString(), /Install Node\.js/);
+      assert.ok(files.has('Groat/PROTOCOL.md'), 'the download includes the protocol description the README points to');
+      assert.match(files.get('Groat/PROTOCOL.md')!().toString(), /chain id `groat-1`/);
     } finally { rmSync(dir, { recursive: true, force: true }); }
   });
 
