@@ -4,22 +4,25 @@
 //   npm run up                start in the background (does nothing if already running)
 //   npm run up -- --no-miner  node only
 //   npm run down              stop everything
+//   npm run back              go back to the version from before the last update, also when the dashboard won't open
 //   npm run status            what's running, and what the node reports
 //   npm run autostart -- on   also start in the background whenever you log in to Windows
 //   npm run autostart -- off
 //
 // Logs: Groat Data/logs/node.log and miner.log (rotated at 5 MB). See paths.ts for where Groat Data is.
 // Mining power (0 = paused … 100 %) is set from the dashboard, not here.
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, type WriteStream } from 'node:fs';
 import { connect, createServer, type Socket } from 'node:net';
 import { writeFileAtomic } from './safefile.ts';
 import { homedir, tmpdir, totalmem, uptime } from 'node:os';
+import { createInterface } from 'node:readline';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { COIN_NAME, DEFAULT_P2P_PORT, DEFAULT_PORT } from './config.ts';
 import { DEFAULT_DATA_DIR } from './paths.ts';
+import { addRun, describeCopy, DISK_FULL, diskFull, failTrial, inCharge, leftBehind, nodeFor, onlyPins, onTrial, OUTSIDE, passTrial, PORT_TAKEN, putBack, readCurrent, runs, settleTrial, startTrial, tidyVersions, versionsDir } from './versions.ts';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const dataDir = DEFAULT_DATA_DIR;
@@ -43,6 +46,9 @@ interface State {
   started: string;
   miner: boolean;
   pids: Record<string, number>;
+  /** How often in a row the node stopped by its own fault, and what outside Groat keeps it from running now, if anything. */
+  faults?: number;
+  problem?: string;
 }
 
 const alive = (pid?: number) => {
@@ -152,15 +158,88 @@ function stopFrom(s: State) {
 
 async function nodeAnswers(): Promise<boolean> {
   try {
-    return (await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/info`, { signal: AbortSignal.timeout(1500) })).ok;
+    const res = await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/info`, { signal: AbortSignal.timeout(1500) });
+    return res.ok && typeof (await res.json() as any)?.height === 'number'; // another program can answer there too
   } catch {
     return false;
   }
 }
 
+/** Whether something is listening on the dashboard's port. */
+const portTaken = () => new Promise<boolean>((done) => {
+  const s = connect(DEFAULT_PORT, '127.0.0.1', () => { s.destroy(); done(true); });
+  s.setTimeout(1500, () => { s.destroy(); done(false); });
+  s.on('error', () => done(false));
+});
+
+/** Runs a command of another copy of Groat, and waits for it. */
+const runCopy = (folder: string, ...args: string[]) => spawnSync(nodeFor(folder), ['--no-warnings', join(folder, 'src', 'daemon.ts'), ...args], { cwd: folder, stdio: 'inherit', windowsHide: true }).status;
+/** `up` ends with this when a Groat it can't stop is in the way: no fault of the copy that was opened. */
+const IN_THE_WAY = 2;
+/** And with this when it did start, but something outside Groat keeps it from opening for now. */
+const WAITING = 3;
+
+/**
+ * The trial (see the stages in versions.ts): changes from this copy to another one, a new version or the one kept from
+ * before. It runs as the copy that works, so if the other one doesn't start, this one comes back. (A long chain takes
+ * minutes to load: it gets half an hour.) From then on, the other one's own background runner watches it.
+ */
+async function switchTo(folder: string, withMiner: boolean) {
+  const own = describeCopy(root), next = describeCopy(folder);
+  if (sameFolder(folder) || !runs(folder) || !next.version || (dirname(folder) !== versionsDir(dataDir) && folder !== readCurrent(dataDir)?.previous?.folder)) throw new Error(`${folder} isn't another copy of ${COIN_NAME}`);
+  startTrial(own, next, dataDir);
+  const code = runCopy(folder, 'up', ...(withMiner ? [] : ['--no-miner'])), nodes = new Set<number>();
+  // Something else is in the way: that would stop the old one too, so it's no reason to go back.
+  let ok = code === 0 || code === WAITING, blocked = code === IN_THE_WAY || diskFull(dataDir), seen = false;
+  for (let answered = 0, waited = 0, last = Date.now(); ok && answered < 3;) {
+    await new Promise((r) => setTimeout(r, 2_000));
+    waited += Math.min(Date.now() - last, 10_000); last = Date.now(); // a PC that sleeps meanwhile doesn't use up the time
+    const s = await running();
+    if (!s && seen) return; // Stop Groat was pressed meanwhile: the next start decides
+    if (s && !sameProgram(s.program, folder)) return; // someone started another copy
+    if (s) { seen = true; if (s.pids.node) nodes.add(s.pids.node); }
+    answered = s && await isOurNode(s) ? answered + 1 : 0;
+    blocked = !!s?.problem;
+    if ((s?.faults ?? nodes.size - 1) >= 3 || waited > 30 * 60_000) ok = false; // it keeps stopping, or never answers
+  }
+  if (ok || blocked) {
+    passTrial(dataDir);
+    if (process.platform === 'win32' && existsSync(startupScript)) runCopy(folder, 'autostart', 'on');
+    return tidyVersions(dataDir);
+  }
+  runCopy(folder, 'down');
+  failTrial(dataDir);
+  await up(withMiner);
+}
+const sameProgram = (a: string | undefined, b: string) => !!a && a.toLowerCase() === b.toLowerCase();
+
 async function up(withMiner: boolean) {
+  const option = withMiner ? [] : ['--no-miner'], inUse = readCurrent(dataDir), trial = inUse?.stage === 'trial' && !sameFolder(inUse.folder);
   const s = await running();
-  if (s && sameFolder(s.program) && s.version === version()) return console.log(`${COIN_NAME} is already running in the background (supervisor pid ${s.supervisor}).`);
+  if (s && trial && sameProgram(s.program, inUse.folder)) return console.log(`${COIN_NAME} is changing over to ${inUse.version}. That can take a few minutes. To stop it, double-click "Go back to the old ${COIN_NAME}".`);
+  if (trial) { settleTrial(dataDir); const c = readCurrent(dataDir); if (c?.trouble) console.log(c.trouble); }
+  const newer = inCharge(describeCopy(root), dataDir);
+  if (newer) {
+    const gone = !runs(newer), { version: name } = readCurrent(dataDir)!;
+    if (gone && s && sameProgram(s.program, newer)) return console.log(`${COIN_NAME} is already running in the background (supervisor pid ${s.supervisor}).`);
+    if (!gone) console.log(`Opening the version of ${COIN_NAME} in use, ${name}.`);
+    const code = gone ? 1 : runCopy(newer, 'up', ...option);
+    if (code === 0 || code === IN_THE_WAY || code === WAITING) process.exit(code);
+    if (diskFull(dataDir)) { console.error(OUTSIDE[DISK_FULL]); process.exit(1); }
+    const old = putBack("wouldn't open on this PC", dataDir); // antivirus took some of it away, say
+    if (!old) {
+      if (gone) console.error(`${COIN_NAME} ${name} is the version in use, but its files are gone from ${newer}. An antivirus program may have taken them away. ${COIN_NAME} doesn't change to another version by itself, so nothing was opened. To use the version that's left: double-click "Go back to the old ${COIN_NAME}". And phone the owner.`);
+      else console.error(`It didn't open. Try again in a moment. If it still won't: an antivirus program may have taken some of it away. Then double-click "Go back to the old ${COIN_NAME}", and phone the owner.`);
+      process.exit(1);
+    }
+    console.log(readCurrent(dataDir)!.trouble);
+    if (!sameFolder(old.folder)) process.exit(runCopy(old.folder, 'up', ...option) ?? 1);
+  }
+  if (s && sameFolder(s.program) && s.version === version()) {
+    console.log(`${COIN_NAME} is already running in the background (supervisor pid ${s.supervisor}).`);
+    if (s.problem) { console.log(`But it can't open now. ${s.problem}`); process.exit(WAITING); }
+    return;
+  }
   if (s) {
     // Another copy of Groat (usually the previous version, in another folder or updated in place) is running: this one takes over.
     await stopRunning(s);
@@ -189,18 +268,35 @@ async function up(withMiner: boolean) {
   if (await nodeAnswers()) {
     console.error(`Another ${COIN_NAME} is already running on this computer, probably an older version in another folder.`);
     console.error(`Double-click "Stop ${COIN_NAME}" in that folder (or restart the computer), then start this one again.`);
-    process.exit(1);
+    process.exit(IN_THE_WAY);
   }
+  const blocked = await portTaken() && !(await nodeAnswers());
   // Start-at-login follows whichever copy of Groat was started last, so an update doesn't bring the old one back.
-  if (process.platform === 'win32' && existsSync(startupScript) && !readFileSync(startupScript, 'utf16le').includes(fileURLToPath(import.meta.url))) autostart('on');
+  if (process.platform === 'win32' && !onTrial(root, dataDir) && existsSync(startupScript) && !readFileSync(startupScript, 'utf16le').includes(fileURLToPath(import.meta.url))) autostart('on');
   mkdirSync(logDir, { recursive: true });
   const child = spawn(process.execPath, ['--no-warnings', fileURLToPath(import.meta.url), 'supervise', withMiner ? '--miner' : '--no-miner'], {
     cwd: root, detached: true, stdio: 'ignore', windowsHide: true,
   });
   child.unref();
+  if (blocked) {
+    console.log(`${COIN_NAME} started in the background, but it can't open yet. ${OUTSIDE[PORT_TAKEN]}`);
+    process.exit(WAITING);
+  }
   console.log(`${COIN_NAME} started in the background${withMiner ? ' (node + miner)' : ' (node only)'}.`);
   console.log(`Dashboard: http://127.0.0.1:${DEFAULT_PORT}    Stop: npm run down`);
   console.log(`Your wallet, chain and logs: ${dataDir}`);
+}
+
+/** Goes back to the version from before the last update. It needs no dashboard, and works from any copy's folder. */
+async function back() {
+  const c = readCurrent(dataDir), withMiner = (await running())?.miner !== false, lacks = [c?.previous?.folder, root].filter((f) => c && f && leftBehind(f, c.folder, dataDir)), old = putBack('', dataDir, describeCopy(root)), behind = lacks.includes(old?.folder);
+  if (!old && c?.previous && c.previous.number > c.number) return console.log(`You already went back: ${c.version} is the version in use. Open it with "Start ${COIN_NAME}".`);
+  if (!old) { console.log(`There is no older version of ${COIN_NAME} on this PC to go back to.`); process.exit(1); }
+  console.log(`${old.number > c!.number ? 'Changing' : 'Going back'} to ${COIN_NAME} ${old.version}. Your coins, words and settings stay as they are.`);
+  if (behind) console.log(`It doesn't know ${COIN_NAME}'s newest rules, so it won't see new blocks. Don't stay on it: phone the owner.`);
+  if (onlyPins(old.folder)) console.log("Phones that open their wallet from this PC and chose a passphrase, or a PIN of more than 12 digits, can't pay until you're on the new version again. Their coins are safe.");
+  if (sameFolder(old.folder)) return up(withMiner);
+  process.exit(runCopy(old.folder, 'up', ...(withMiner ? [] : ['--no-miner'])) ?? 1);
 }
 
 async function down() {
@@ -228,6 +324,7 @@ async function status() {
   if (!s) return console.log(`${COIN_NAME} is not running in the background. Start it with: npm run up`);
   console.log(`${COIN_NAME} running since ${new Date(s.started).toLocaleString()}`);
   for (const [name, pid] of Object.entries(s.pids)) console.log(`  ${name.padEnd(6)} pid ${pid}  ${alive(pid) ? 'running' : 'restarting'}`);
+  if (s.problem) return console.log(`  ${s.problem}`);
   try {
     const i: any = await (await fetch(`http://127.0.0.1:${DEFAULT_PORT}/api/info`)).json();
     const rate = i.miners.reduce((t: number, m: any) => t + m.hashrate, 0);
@@ -335,10 +432,36 @@ async function supervise(withMiner: boolean) {
     return (text) => { stream?.write(text); };
   }
 
-  function run(name: string, script: string, delayMs = 0, cmd?: { exe: string; args: string[]; onOutput?: (text: string) => void; onExit?: () => void }, options: string[] = []) {
+  // Watching a new version (see the stages in versions.ts). One can answer at first and then keep stopping, and then its
+  // dashboard, with the way back on it, is gone too. So if the node stops three times in a row by its own fault, without
+  // running for ten minutes in between, the older version that was kept comes back.
+  function nodeEnded(startedAt: number, code: number | null, signal: string | null) {
+    if (stopping) return;
+    // Ended from outside, by a person or by the system: nobody's fault.
+    const outside = signal === 'SIGTERM' || signal === 'SIGKILL' || signal === 'SIGINT';
+    state.problem = outside ? undefined : OUTSIDE[code ?? 0] ?? (diskFull(dataDir) ? OUTSIDE[DISK_FULL] : undefined);
+    if (!outside && !state.problem) state.faults = Date.now() - startedAt < 10 * 60_000 ? (state.faults ?? 0) + 1 : 0;
+    save();
+    const c = readCurrent(dataDir);
+    if (!c?.stage || !sameFolder(c.folder) || (state.faults ?? 0) < (c.stage === 'trial' ? 6 : 3)) return; // while it's on trial, switchTo decides first
+    attempt(() => {
+      const old = putBack('kept stopping on this PC', dataDir);
+      if (old) spawn(nodeFor(old.folder), ['--no-warnings', join(old.folder, 'src', 'daemon.ts'), 'up', ...(withMiner ? [] : ['--no-miner'])], { cwd: old.folder, detached: true, stdio: 'ignore', windowsHide: true })
+        .on('error', () => { /* Start Groat opens it */ }).unref(); // it stops this runner, and takes over
+    });
+  }
+  const TICK = 20;
+  setInterval(async () => {
+    if (!(await isOurNode(state)) || stopping) return;
+    if (state.problem) { delete state.problem; save(); }
+    attempt(() => { const c = readCurrent(dataDir); if (c?.stage && sameFolder(c.folder)) addRun(TICK, dataDir); });
+  }, TICK * 1_000).unref();
+
+  function run(name: string, script: string, delayMs = 0, cmd?: { exe: string; args: string[]; /** gets each whole line after a start, until it says it has what it wanted */ onLine?: (line: string) => boolean; onExit?: () => void }, options: string[] = []) {
     const out = logStream(name);
     let fails = 0;
-    const again = (startedAt: number) => {
+    const again = (startedAt: number, code: number | null = null, signal: string | null = null) => {
+      if (name === 'node') nodeEnded(startedAt, code, signal);
       fails = Date.now() - startedAt < 60_000 ? fails + 1 : 0; // failing straight away? back off
       const wait = Math.min(60_000, 3_000 * 2 ** Math.min(fails, 5));
       out(`[${new Date().toISOString()}] restarting ${name} in ${wait / 1000}s\n`);
@@ -359,19 +482,21 @@ async function supervise(withMiner: boolean) {
         return again(startedAt);
       }
       children.set(name, child);
-      const seen = (d: Buffer) => { out(d); cmd?.onOutput?.(String(d)); };
-      child.stdout?.on('data', seen);
-      child.stderr?.on('data', seen);
+      let had = false;
+      for (const s of [child.stdout, child.stderr]) if (s) {
+        s.on('data', out);
+        if (cmd?.onLine) createInterface({ input: s }).on('line', (line) => { if (!had && child.exitCode === null && child.signalCode === null) had = cmd.onLine!(line); });
+      }
       child.on('error', (e) => {
         out(`\n[${new Date().toISOString()}] ${name} could not start: ${e.message}\n`);
         if (!child.pid) again(startedAt); // it never ran, so there will be no 'exit'
       });
       if (child.pid) state.pids[name] = child.pid; else delete state.pids[name];
       save();
-      child.on('exit', (code) => {
+      child.on('exit', (code, signal) => {
         cmd?.onExit?.();
-        out(`\n[${new Date().toISOString()}] ${name} exited (code ${code})\n`);
-        again(startedAt);
+        out(`\n[${new Date().toISOString()}] ${name} exited (code ${code ?? signal})\n`);
+        again(startedAt, code, signal);
       });
     };
     setTimeout(start, delayMs);
@@ -386,9 +511,11 @@ async function supervise(withMiner: boolean) {
     run('tunnel', '', 5_000, {
       exe: tunnelExe,
       args: ['tunnel', '--no-autoupdate', '--url', `http://127.0.0.1:${DEFAULT_P2P_PORT}`],
-      onOutput: (text) => {
-        const m = /https:\/\/[a-z0-9-]+\.trycloudflare\.com/.exec(text);
+      // Only the first address after a start is the tunnel's (api. is where it asks for one): later lines can hold whatever a visitor asked for.
+      onLine: (line) => {
+        const m = /https:\/\/(?!api\.)[a-z0-9-]+\.trycloudflare\.com(?![\w.-])/.exec(line);
         if (m) attempt(() => writeFileAtomic(tunnelFile, JSON.stringify({ url: m[0], since: new Date().toISOString() })));
+        return !!m;
       },
       onExit: () => attempt(() => rmSync(tunnelFile, { force: true })),
     });
@@ -401,8 +528,10 @@ const [cmd, arg] = process.argv.slice(2);
 switch (cmd) {
   case 'up': await up(arg !== '--no-miner'); break;
   case 'down': await down(); break;
+  case 'back': await back(); break;
   case 'status': await status(); break;
   case 'autostart': autostart(arg); break;
+  case 'switch': await switchTo(arg, process.argv[4] !== '--no-miner'); break; // used by Update Groat (updater.ts)
   case 'supervise': await supervise(arg !== '--no-miner'); break;
-  default: console.log('usage: daemon.ts up [--no-miner] | down | status | autostart [on|off]');
+  default: console.log('usage: daemon.ts up [--no-miner] | down | back | status | autostart [on|off]');
 }
