@@ -28,15 +28,22 @@ export function isAvatar(s: string): boolean {
 /** Longest motto a miner can strike into the blocks it finds. */
 export const MOTTO_MAX = 60;
 
+// Invisible characters that belong to an emoji: the joiner and colour mark inside one, and the letters of the England,
+// Scotland and Wales flags. Every other invisible or direction-changing one goes.
+const HIDDEN = /((?<=[\p{Extended_Pictographic}\p{Emoji_Modifier}\ufe0f])\u200d(?=\p{Extended_Pictographic})|(?<=[\p{Extended_Pictographic}0-9#*])\ufe0f|(?<=\u{1f3f4})\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073})\u{e007f})|[\p{C}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+
 /**
- * Cleans up a motto: one line, no invisible or direction-changing characters (they could make text read as something
- * else), cut to length without splitting an emoji. Mottoes from other miners go through this too before they're shown.
+ * Text from a stranger, ready to show: one line, no invisible or direction-changing characters (they could make it read
+ * as something else), and no piles of accents (they could cover the lines around it).
  */
+export function cleanLine(raw: unknown): string {
+  return String(raw ?? '').replace(/\s+/gu, ' ').replace(HIDDEN, '$1').replace(/(\p{M}{2})\p{M}+/gu, '$1').replace(/ +/g, ' ').trim().replace(/^\p{M}+/u, '');
+}
+
+/** Cleans up a motto and cuts it to length without splitting an emoji. Other miners' mottoes go through this too. */
 export function cleanMotto(raw: unknown): string {
-  const text = String(raw ?? '').replace(/\s+/gu, ' ')
-    .replace(/[\p{Cc}\p{Cs}\p{Co}\p{Cn}\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu, '').trim();
   let out = '';
-  for (const { segment } of graphemes.segment(text)) {
+  for (const { segment } of graphemes.segment(cleanLine(raw))) {
     if (out.length + segment.length > MOTTO_MAX) break;
     out += segment;
   }
