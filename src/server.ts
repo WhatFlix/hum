@@ -23,7 +23,8 @@ import { Pocket } from './pocket.ts';
 import { Pool } from './pool.ts';
 import { cleanSealText, findSeal, parseSealCode, sealCode, SealBook, sealedAt, sealMark, sealName, SEAL_SETTLE, SEAL_TEXT_MAX, textFingerprint } from './seal.ts';
 import { Watch } from './watch.ts';
-import { counterSign, inviteSheet } from './kit.ts';
+import { counterSign, inviteSheet, KIT_SCRIPT } from './kit.ts';
+import { pageFile, pagePolicy } from './policy.ts';
 import { checkOffer, confirmationsFor, endMemo, offerMemo, PerkIndex } from './perks.ts';
 import { isSale, recentSales } from './sales.ts';
 
@@ -901,7 +902,7 @@ async function shareForFriend() {
 // ---- server --------------------------------------------------------------------
 
 const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
-const indexHtml = () => readFileSync(join(root, 'public', 'index.html'));
+const indexHtml = () => pageFile(readFileSync(join(root, 'public', 'index.html'), 'utf8'));
 
 // ---- installable app (PWA) ---------------------------------------------------------
 // The manifest, icons and service worker are public (no wallet data), so a phone can add the
@@ -1064,7 +1065,7 @@ async function pairLink() {
 function pair(res: ServerResponse, code: string | null) {
   const exp = code ? pairCodes.get(code) : undefined;
   if (!code || !exp || exp < Date.now()) {
-    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': pagePolicy(LOGIN_SCRIPT) });
     res.end(loginPage('That QR code has expired or was already used. Make a new one on your PC, or enter the password.'));
     return;
   }
@@ -1072,13 +1073,14 @@ function pair(res: ServerResponse, code: string | null) {
   // A page (not a redirect) moves on to the app, so the browser treats the next load as same-site
   // and sends the new SameSite=Strict cookie with it.
   res.writeHead(200, {
-    'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store',
+    'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': pagePolicy(PAIR_SCRIPT),
     'set-cookie': newSession(),
   });
   res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>${COIN_NAME}</title>
 <body style="background:#06070b;color:#eee;font:16px system-ui;display:grid;place-items:center;min-height:90vh">Connected ✓ Opening ${COIN_NAME}…
-<script>location.replace('/')</script></body>`);
+<script>${PAIR_SCRIPT}</script></body>`);
 }
+const PAIR_SCRIPT = "location.replace('/')";
 
 const loginPage = (notice = '') => `<!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover"><meta name="theme-color" content="#06070b">
@@ -1096,10 +1098,9 @@ button{width:100%;margin-top:14px;padding:14px;border:0;border-radius:12px;font:
 #e{color:#fb7185;font-size:14px;min-height:21px;margin-top:10px}
 </style></head><body><form id="f"><h1><img src="/icons/icon-192.png" alt="" width="40" height="40" style="vertical-align:-11px;border-radius:10px;margin-right:8px">${COIN_NAME}</h1><p>${notice ? `<b style="color:#fbbf24">${notice}</b><br><br>` : ''}Scan the QR code on your PC (Network tab → Connect your phone), or enter your phone password.</p>
 <input id="p" type="password" autocomplete="current-password" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="xxxx-xxxx-xxxx" required autofocus>
-<button>Unlock</button><div id="e"></div></form><script>
-document.getElementById('f').onsubmit=async(e)=>{e.preventDefault();const r=await fetch('/login',{method:'POST',headers:{'content-type':'application/json'},
-body:JSON.stringify({password:document.getElementById('p').value})});if(r.ok)location.reload();else document.getElementById('e').textContent=(await r.json()).error;};
-</script></body></html>`;
+<button>Unlock</button><div id="e"></div></form><script>${LOGIN_SCRIPT}</script></body></html>`;
+const LOGIN_SCRIPT = `document.getElementById('f').onsubmit=async(e)=>{e.preventDefault();const r=await fetch('/login',{method:'POST',headers:{'content-type':'application/json'},
+body:JSON.stringify({password:document.getElementById('p').value})});if(r.ok)location.reload();else document.getElementById('e').textContent=(await r.json()).error;};`;
 
 // ---- server --------------------------------------------------------------------
 
@@ -1113,7 +1114,11 @@ function isHomeLan(raw: string): boolean {
 async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean) {
   // Never shown inside another website's frame (stops "clickjacking" the dashboard's buttons).
   res.setHeader('x-frame-options', 'DENY');
-  res.setHeader('content-security-policy', "frame-ancestors 'none'");
+  res.setHeader('content-security-policy', pagePolicy()); // pages with a script of their own replace it
+  res.setHeader('x-content-type-options', 'nosniff');
+  res.setHeader('referrer-policy', 'same-origin');
+  res.setHeader('cross-origin-resource-policy', 'same-origin');
+  if (!phone) res.setHeader('cross-origin-opener-policy', 'same-origin'); // browsers ignore it over a phone's plain http
   try {
     // The phone dashboard is for your home network only, even if a router port gets opened by mistake.
     if (phone) {
@@ -1153,7 +1158,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
       if (method === 'GET' && url.pathname === '/pair') return pair(res, url.searchParams.get('c'));
       if (!signedIn(req)) {
         if (!page) throw new HttpError(401, 'sign in first');
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': pagePolicy(LOGIN_SCRIPT) });
         res.end(loginPage());
         return;
       }
@@ -1162,8 +1167,9 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     }
 
     if (page) {
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
-      res.end(indexHtml());
+      const { html, policy } = indexHtml();
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': policy });
+      res.end(html);
       return;
     }
     if (!phone && method === 'POST' && url.pathname === '/api/phone/signout') {
@@ -1189,7 +1195,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     if (!phone && method === 'GET' && url.pathname.startsWith('/kit/')) {
       const html = await kitPage(url.pathname, url);
       if (html) {
-        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' });
+        res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'content-security-policy': pagePolicy(KIT_SCRIPT) });
         res.end(html);
         return;
       }
