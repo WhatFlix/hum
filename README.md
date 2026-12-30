@@ -442,8 +442,9 @@ What protects a node that strangers can reach ([src/p2p.ts](src/p2p.ts), [src/ne
 With a small server running a public node, friends can join while your PC is off, and nobody needs your home address.
 It has no wallet, miner or dashboard: just the chain, on port 7778. It needs Groat 1.5.0 or newer on the server, and 1.5.1 or newer on the PCs.
 
-1. Rent a server with **Ubuntu 24.04**, a public IPv4 address and **4 GB of memory**. The chain is kept in memory and grows by
-   roughly 15 MB a day, so 4 GB lasts about six months before it needs more.
+1. Rent a server with **Ubuntu 24.04**, a public IPv4 address and **4 GB of memory**. The chain is kept in memory. From 1.5.1,
+   blocks older than a day are kept in compact form, about a third of the memory 1.5.0 used, so the same 4 GB lasts longer
+   than the six months that older versions needed.
 2. While creating it, paste all of [server/setup.sh](server/setup.sh) into the box called **user data** or **cloud config**.
    It installs itself in a few minutes, updates itself daily, and goes back to the old version if a new one doesn't work.
    (On a server you already have: `sudo bash setup.sh`.) If the provider has its own firewall, allow TCP port 7778.
