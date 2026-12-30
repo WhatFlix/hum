@@ -205,6 +205,7 @@ function shopView(tx: Tx, height?: number) {
 }
 
 function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}) {
+  if (watch.alarm) throw new HttpError(409, 'payments are stopped until you have read the red warning at the top of the page. Don\'t see it? Reload the page (Ctrl+R or F5)');
   if (wallet.locked) throw new LockedError();
   const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
   keep(txId(tx)); // before it's sent: see SealBook.make
@@ -229,7 +230,7 @@ function loadSeeds(): string[] {
 }
 const perks = new PerkIndex(chain);
 const seals = new SealBook(join(args.data!, 'seals.json'), { locked: () => wallet.locked, key: () => wallet.secretsKey() });
-const watch = new Watch(chain);
+const watch = new Watch(chain, join(args.data!, 'chain-watch.json'), (a) => !!wallet.get(a));
 watch.onNotable = (n) => {
   console.log(`Chain watch: ${n.depth} block(s) after #${n.fork} were replaced by a branch with more work; ${n.reversed.length} payment(s) did not survive`);
   for (const p of n.reversed) if (wallet.get(p.to)) console.log(`Chain watch: a payment of ${formatCoins(p.amount)} ${TICKER} to you (${p.txid.slice(0, 16)}...) was taken back`);
@@ -456,6 +457,11 @@ const routes: Record<string, Handler> = {
   'GET /api/watch': () => {
     const r = watch.report(new Set(wallet.keys.map((k) => k.address)), p2p.list());
     return { ...r, miners: r.miners.map((m) => ({ ...m, name: names.nameOf(m.address)?.name ?? null })) };
+  },
+  'POST /api/watch/looked': (body) => {
+    if (!watch.look(body?.id)) throw new HttpError(409, watch.alarm ? 'something changed while you were reading: please look again' : 'there is no warning to clear');
+    console.log('Chain watch: somebody looked at the alarm; the till and payments go on');
+    return { ok: true };
   },
   /** Mottoes struck lately, newest first, one line per miner and motto. */
   'GET /api/mottoes': () => {
