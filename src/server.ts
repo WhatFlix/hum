@@ -11,7 +11,7 @@ import { normalizePeer, P2P } from './p2p.ts';
 import { difficultyForBits, targetHex, type Block } from './block.ts';
 import { addressFromPublicKey, BURN_ADDRESS, isValidAddress, SIGNATURE_BYTES, SIGNATURE_SCHEME } from './crypto.ts';
 import { COINBASE, formatCoins, parseCoins, signTx, txId, type Tx } from './tx.ts';
-import { LockedError, Wallet } from './wallet.ts';
+import { LockedError, Wallet, WRONG } from './wallet.ts';
 import QRCode from 'qrcode';
 import { claimMemo, cleanMotto, isAvatar, MOTTO_MAX, NAME_PRICE, NAME_RE, NameIndex, profile } from './social.ts';
 import { cleanIp, isLoopback } from './netguard.ts';
@@ -36,6 +36,7 @@ const { values: args } = parseArgs({
     'p2p-host': { type: 'string', default: '::' }, // all addresses, IPv4 and IPv6
     peers: { type: 'string', default: '' }, // comma-separated host:port list to connect to
     solo: { type: 'boolean', default: false }, // mine even before joining the real chain: only for throwaway test chains
+    'lock-after': { type: 'string', default: '15' }, // minutes without use before a wallet with a password locks itself; 0 = never
     'phone-port': { type: 'string', default: String(DEFAULT_PORT + 2) }, // password-protected dashboard for phones on your Wi-Fi; 0 = off
   },
 });
@@ -206,6 +207,7 @@ function shopView(tx: Tx, height?: number) {
 
 function sendFrom(key: (typeof wallet.keys)[number], to: string, amount: number, fee: number, memo: string, byOwner = true, keep: (txid: string) => void = () => {}) {
   if (wallet.locked) throw new LockedError();
+  if (byOwner) lastUsed = performance.now();
   const tx = signTx({ from: key.publicKey, to, amount, fee, nonce: chain.pendingNonce(key.address), memo }, key);
   keep(txId(tx)); // before it's sent: see SealBook.make
   const r = chain.submitTx(tx);
@@ -810,7 +812,10 @@ function dynamicRoute(method: string, path: string, url: URL): unknown {
 
 async function backupRoute(method: string, path: string, body: any): Promise<unknown> {
   if (method !== 'POST') return undefined;
-  const fail = (e: unknown): never => { throw new HttpError(400, (e as Error).message); };
+  const fail = (e: unknown): never => { throw e instanceof HttpError || e instanceof LockedError ? e : new HttpError(400, (e as Error).message); };
+  if (['/api/backup/phrase', '/api/backup/confirm', '/api/backup/file'].includes(path)) {
+    try { askPassword(body?.current); } catch (e) { fail(e); }
+  }
   switch (path) {
     case '/api/backup/phrase':
       return { words: wallet.phraseWords(), confirmed: !!wallet.phraseConfirmed };
@@ -823,7 +828,11 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
       let r: { added: number; replaced?: boolean } | undefined;
       const had = new Set(wallet.keys.map((k) => k.address));
       try {
-        r = body?.phrase !== undefined ? wallet.restorePhrase(body.phrase, seen) : wallet.importBackup(body?.file, String(body?.password ?? ''), seen);
+        // Somebody else's words must never quietly become this wallet: they could take everything it earns.
+        const replacing = (from: string, to: string) => {
+          if (body?.replace !== from) throw new HttpError(409, 'this would replace your wallet with another one. Only go on if you wrote those words down, or saved that file, yourself', { replace: { from, to } });
+        };
+        r = body?.phrase !== undefined ? wallet.restorePhrase(body.phrase, seen, replacing) : wallet.importBackup(body?.file, String(body?.password ?? ''), seen, replacing);
       } catch (e) { fail(e); }
       console.log(`Wallet restored: ${r!.added} address(es) added`);
       return { ...r, uncovered: wallet.keys.filter((k) => !covered(k) && !had.has(k.address)).length, password: wallet.hasPassword, mainAddress: wallet.main.address };
@@ -838,14 +847,16 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
       const others = wallet.keys.filter((k) => !covered(k));
       if (next && others.some((k) => !accepted.has(k.address))) throw new HttpError(409, `if you forget the password, this wallet's 24 words won't bring back ${others.length === 1 ? 'the address' : 'the addresses'} ending ${others.map((k) => k.address.slice(-6)).join(', ')}: keep the words or backup file ${others.length === 1 ? 'it' : 'they'} came from, and tick the box to go on`);
       let r: { unprotected: string[] } | undefined;
-      try { r = wallet.setPassword(next, String(body?.current ?? '')); } catch (e) { fail(e); }
+      const save = () => wallet.setPassword(next, String(body?.current ?? ''));
+      try { r = wallet.hasPassword ? tryPassword(save) : save(); } catch (e) { fail(e); }
+      lastUsed = performance.now(); // or a wallet just given a password could lock at once
       seals.sync();
       console.log(next ? 'The wallet has a new password' : 'The wallet no longer has a password');
       return { ...r, otherFolders: next ? findOldHumData().filter((d) => d !== args.data) : [] };
     }
     case '/api/backup/unlock': {
       let r: { unprotected: string[] } | undefined;
-      try { r = wallet.unlock(String(body?.password ?? '')); } catch (e) { fail(e); }
+      try { r = wallet.locked ? tryPassword(() => wallet.unlock(String(body?.password ?? ''))) : { unprotected: [] }; } catch (e) { fail(e); }
       seals.sync();
       findCoins();
       console.log('Wallet unlocked');
@@ -873,10 +884,65 @@ async function backupRoute(method: string, path: string, body: any): Promise<unk
 
 class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  more: Record<string, unknown>;
+  constructor(status: number, message: string, more: Record<string, unknown> = {}) {
     super(message);
     this.status = status;
+    this.more = more;
   }
+}
+
+// A wallet with a password locks itself again once it hasn't been used for a while. Not while the pool is on: it couldn't
+// pay the phones.
+const lockAfter = Number(args['lock-after']) >= 0 ? Number(args['lock-after']) : 15;
+let lastUsed = performance.now();
+if (lockAfter) setInterval(() => {
+  if (!wallet.hasPassword || wallet.locked || pool.enabled || performance.now() - lastUsed < lockAfter * 60_000) return;
+  wallet.lockNow();
+  seals.sync();
+  console.log(`Wallet locked: not used for ${lockAfter} minutes`);
+}, Math.min(15_000, lockAfter * 30_000)).unref();
+
+// Wrong passwords are counted in a file, so that restarting Groat doesn't give fresh tries.
+const wrongFile = join(args.data!, 'wrong-passwords.json');
+let wrongPasswords = 0, waitUntil = 0;
+/** How long to wait after this many wrong ones, in milliseconds. */
+const waitAfter = (wrong: number) => (wrong < 3 ? 0 : Math.min(15 * 60_000, 5000 * 2 ** (wrong - 3)));
+{
+  const v = readJsonSafe<any>(wrongFile, null).value;
+  if (Number.isSafeInteger(v?.wrong) && v.wrong > 0) {
+    wrongPasswords = v.wrong;
+    // If the clock was set back since, the whole wait starts again.
+    const passed = Date.now() - v.last;
+    waitUntil = performance.now() + waitAfter(v.wrong) - (passed > 0 ? passed : 0);
+  }
+}
+function countWrong(wrong: number) {
+  if (wrong === wrongPasswords) return;
+  wrongPasswords = wrong;
+  waitUntil = performance.now() + waitAfter(wrong);
+  try { writeFileAtomic(wrongFile, JSON.stringify({ wrong, last: Date.now() })); } catch (e) { console.error(`Could not save the number of wrong passwords: ${(e as Error).message}`); }
+}
+/** Tries the wallet's password. From the third wrong one in a row, each means a longer wait: 5 seconds, 10, 20, up to 15 minutes. */
+function tryPassword<T>(attempt: () => T): T {
+  const wait = Math.ceil((waitUntil - performance.now()) / 1000);
+  if (wait > 0) throw new HttpError(429, `too many wrong passwords: wait ${wait > 90 ? `${Math.ceil(wait / 60)} minutes` : `${wait} second${wait === 1 ? '' : 's'}`}, then try again`);
+  let r: T;
+  try { r = attempt(); } catch (e) {
+    if ((e as Error).message.startsWith(WRONG)) countWrong(wrongPasswords + 1);
+    throw e;
+  }
+  countWrong(0);
+  lastUsed = performance.now();
+  return r;
+}
+
+/** Whatever shows or copies the keys needs the password typed again: an unlocked wallet isn't enough. */
+function askPassword(given: unknown) {
+  if (wallet.locked) throw new LockedError();
+  if (!wallet.hasPassword) return;
+  if (typeof given !== 'string' || !given) throw new HttpError(403, 'type your wallet password first');
+  tryPassword(() => wallet.checkPassword(given));
 }
 
 // ---- friend package ---------------------------------------------------------------
@@ -1201,7 +1267,7 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
   } catch (e) {
     const status = e instanceof HttpError ? e.status : e instanceof LockedError ? 423 : 500;
     if (status === 500) console.error(e);
-    send(res, status, { error: e instanceof Error ? e.message : String(e) });
+    send(res, status, { error: e instanceof Error ? e.message : String(e), ...(e instanceof HttpError ? e.more : {}) });
   }
 }
 

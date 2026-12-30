@@ -198,7 +198,9 @@ test('a big backup restores on the PC, while the phone port keeps its small limi
   const big = new Wallet(join(tempDir(), 'wallet.json')).exportBackup('') as any;
   big.padding = 'x'.repeat(1_200_000);
   const { call, phone } = await startNode(tempDir());
-  assert.equal((await call('/api/backup/restore', { file: big })).status, 200);
+  const main = (await call('/api/backup')).body.mainAddress;
+  assert.equal((await call('/api/backup/restore', { file: big })).status, 409);
+  assert.equal((await call('/api/backup/restore', { file: big, replace: main })).status, 200);
   assert.equal((await call('/api/wallet/new', { label: 'x'.repeat(1_200_000) })).status, 413);
   assert.equal(await call('/api/backup/restore', { file: big }, phone).then((r) => r.status, () => 413), 413);
 });

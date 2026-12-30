@@ -321,6 +321,7 @@ describe('through the programs', () => {
     assert.equal((await call('/api/backup/unlock', { password: 'wrong password!!' })).status, 400);
     assert.equal(readFileSync(join(dir, 'seals.json'), 'utf8'), lockedFile);
     assert.equal((await call('/api/backup/unlock', { password: 'correct horse battery' })).status, 200);
+    assert.equal((await call('/api/backup/phrase', {})).status, 403);
     const shown = await call('/api/seals');
     assert.equal(shown.body.seals[0].code, made.body.code);
     assert.equal((await call('/api/backup/password', { next: '', current: 'correct horse battery' })).status, 200);

@@ -58,7 +58,9 @@ const SCRYPT = { n: 2 ** 17, r: 8, p: 1 }; // 128 MB and about half a second per
 export class LockedError extends Error {
   constructor() { super('the wallet is locked: enter its password on your PC first (Wallet tab)'); }
 }
-const WRONG = 'wrong password';
+export const WRONG = 'wrong password';
+/** Asked before a restore gives the wallet another Main address. It stops the restore by throwing. */
+export type Replacing = (from: string, to: string) => void;
 
 const isLocked = (v: any): v is LockedFile => !!v && typeof v.lock?.data === 'string' && Array.isArray(v.keys);
 
@@ -685,6 +687,12 @@ export class Wallet {
     return { unprotected: this.convertCopies(null) };
   }
 
+  /** Throws unless this is the password. The wallet must be unlocked. */
+  checkPassword(password: string) {
+    this.needUnlocked();
+    if (this.lock && !timingSafeEqual(passwordKey(String(password), this.lock.salt, this.lock), this.lock.key)) throw new Error(WRONG);
+  }
+
   /** Forgets the keys until the password is entered again. */
   lockNow() {
     if (!this.hasPassword) throw new Error('this wallet has no password');
@@ -701,7 +709,7 @@ export class Wallet {
   setPassword(next: string, current = ''): { unprotected: string[] } {
     this.needUnlocked();
     const old = this.lock;
-    if (old && !timingSafeEqual(passwordKey(String(current), old.salt, old), old.key)) throw new Error(WRONG);
+    this.checkPassword(current);
     if (!old && !next) throw new Error('this wallet has no password');
     // The words are the only way back from a forgotten password, so they come first.
     if (next && !this.phraseConfirmed) throw new Error('write down your 24-word recovery phrase first: it is the only way back in if you forget the password');
@@ -980,8 +988,9 @@ export class Wallet {
   /** The owner typed back the words asked for, so they have it written down. */
   confirmPhrase(answers: Record<string, string>): boolean {
     const words = this.phraseWords();
-    const entries = Object.entries(answers ?? {});
-    const ok = entries.length >= 3 && entries.every(([i, w]) => words[Number(i)] === String(w).trim().toLowerCase());
+    const entries = Object.entries(answers ?? {}).filter(([i]) => /^\d{1,2}$/.test(i));
+    // Three different words, or one could be asked for three times under other names until it's found.
+    const ok = new Set(entries.map(([i]) => Number(i))).size >= 3 && entries.every(([i, w]) => words[Number(i)] === String(w).trim().toLowerCase());
     if (ok) this.change(() => { this.phraseConfirmed = new Date().toISOString(); this.save(); });
     return ok;
   }
@@ -1034,11 +1043,12 @@ export class Wallet {
    * Restores from a recovery phrase. A wallet that has never been used takes the phrase as its own;
    * otherwise the phrase is added beside it, so nothing already here is lost either way.
    */
-  restorePhrase(text: string, seen: (address: string) => boolean): { added: number; replaced: boolean } {
+  restorePhrase(text: string, seen: (address: string) => boolean, replacing?: Replacing): { added: number; replaced: boolean } {
     this.needUnlocked();
     const bytes = phraseBytes(text);
     if (this.phrases.some((p) => p.equals(bytes))) return { added: this.rescan(seen), replaced: false };
     const fresh = this.untouched(seen);
+    const main = this.main.address;
     return this.change(() => {
       this.restored = new Date().toISOString();
       if (fresh) {
@@ -1047,6 +1057,7 @@ export class Wallet {
         this.phraseConfirmed = new Date().toISOString(); // they just typed it in
       } else this.phrases.push(bytes);
       const added = this.look(seen) + (fresh ? 1 : 0);
+      if (this.main.address !== main) replacing?.(main, this.main.address);
       this.save();
       return { added, replaced: fresh };
     });
@@ -1069,7 +1080,7 @@ export class Wallet {
   }
 
   /** Adds every key and phrase from a backup file. Never removes anything. */
-  importBackup(file: any, password: string, seen: (address: string) => boolean): { added: number } {
+  importBackup(file: any, password: string, seen: (address: string) => boolean, replacing?: Replacing): { added: number } {
     this.needUnlocked();
     const kind = file?.groat ?? file?.hum; // Hum was Groat's earlier name; its backups work too
     if (kind !== 'wallet-backup' && !Array.isArray(file?.keys)) throw new Error("that isn't a Groat wallet backup file");
@@ -1093,7 +1104,7 @@ export class Wallet {
     } else {
       w = kind === 'wallet-backup' ? file.wallet : file; // a plain backup, or a copy of wallet.json itself
     }
-    return this.change(() => this.merge(w, seen));
+    return this.change(() => this.merge(w, seen, replacing));
   }
 
   /** Adds the phrases and keys in `w` that aren't here yet. Returns where each of its phrases is now. */
@@ -1117,7 +1128,8 @@ export class Wallet {
     return phraseMap;
   }
 
-  private merge(w: Partial<WalletFile>, seen: (address: string) => boolean): { added: number } {
+  private merge(w: Partial<WalletFile>, seen: (address: string) => boolean, replacing?: Replacing): { added: number } {
+    const main = this.main.address;
     // On a wallet that has never been used (a new install), the backup simply becomes the wallet.
     // (One with a password never does: its owner's 24 words must stay the way back in.)
     const fresh = !this.hasPassword && this.untouched(seen);
@@ -1140,6 +1152,7 @@ export class Wallet {
     }
     this.ownMain();
     this.look(seen);
+    if (this.main.address !== main) replacing?.(main, this.main.address);
     this.save();
     return { added: this.keys.length - before };
   }
