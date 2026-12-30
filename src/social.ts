@@ -61,15 +61,16 @@ export interface NameEntry { name: string; address: string; avatar: string; heig
 export class NameIndex {
   private byName = new Map<string, NameEntry>();
   private byAddress = new Map<string, string>();
+  private held = new Map<string, Set<string>>(); // address -> every name it has had
   private readonly chain: Chain;
-  private readonly follower: Follower<{ byName: Map<string, NameEntry>; byAddress: Map<string, string> }>;
+  private readonly follower: Follower<{ byName: Map<string, NameEntry>; byAddress: Map<string, string>; held: Map<string, Set<string>> }>;
 
   constructor(chain: Chain) {
     this.chain = chain;
     this.follower = new Follower(chain, {
-      fresh: () => ({ byName: new Map(), byAddress: new Map() }),
-      get: () => ({ byName: this.byName, byAddress: this.byAddress }),
-      set: (s) => { this.byName = s.byName; this.byAddress = s.byAddress; },
+      fresh: () => ({ byName: new Map(), byAddress: new Map(), held: new Map() }),
+      get: () => ({ byName: this.byName, byAddress: this.byAddress, held: this.held }),
+      set: (s) => { this.byName = s.byName; this.byAddress = s.byAddress; this.held = s.held; },
       apply: (b) => this.apply(b),
     });
   }
@@ -87,6 +88,7 @@ export class NameIndex {
       if (taken && taken.address !== owner) continue;
       const old = this.byAddress.get(owner);
       if (old && old !== claim.name) this.byName.delete(old);
+      this.held.set(owner, (this.held.get(owner) ?? new Set()).add(claim.name));
       this.byName.set(claim.name, { name: claim.name, address: owner, avatar: claim.avatar, height: block.height, txid: txId(tx) });
       this.byAddress.set(owner, claim.name);
     }
@@ -108,13 +110,20 @@ export class NameIndex {
     return n ? this.byName.get(n) : undefined;
   }
 
-  /** A name claim waiting in the mempool from one of `addresses`. */
-  pendingClaim(addresses: Set<string>): { name: string; avatar: string } | null {
+  /** Whether this address holds the name, or ever did. */
+  had(address: string, name: string): boolean {
+    this.sync();
+    return !!this.held.get(address)?.has(name);
+  }
+
+  /** The newest name claim waiting in the mempool from one of `addresses`: the one that will count. */
+  pendingClaim(addresses: Set<string>): { name: string; avatar: string; txid: string } | null {
+    let newest: { tx: Tx; name: string; avatar: string } | null = null;
     for (const tx of this.chain.mempool.values()) {
       const c = parseClaim(tx);
-      if (c && addresses.has(addressFromPublicKey(tx.from))) return c;
+      if (c && addresses.has(addressFromPublicKey(tx.from)) && !(newest && newest.tx.nonce > tx.nonce)) newest = { tx, ...c };
     }
-    return null;
+    return newest && { name: newest.name, avatar: newest.avatar, txid: txId(newest.tx) };
   }
 }
 
