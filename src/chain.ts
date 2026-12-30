@@ -1,5 +1,5 @@
-import { closeSync, copyFileSync, existsSync, fsyncSync, ftruncateSync, mkdirSync, openSync, readFileSync, readSync } from 'node:fs';
-import { appendDurable } from './safefile.ts';
+import { closeSync, copyFileSync, existsSync, fsyncSync, ftruncateSync, linkSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, rmdirSync, rmSync, statSync, truncateSync } from 'node:fs';
+import { appendDurable, removeQuietly, renameRetry } from './safefile.ts';
 import { randomBytes } from 'node:crypto';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -161,6 +161,66 @@ export function emaBits(bits: number, gap: number): number {
   return targetToBits(target);
 }
 
+/** The earliest time block `height` may carry: later than the middle one of the last 11, and after the upgrade not before the last. A block rule. */
+export function earliestTime(height: number, headerAt: (h: number) => { time: number }, upgradeHeight = UPGRADE_HEIGHT): number {
+  const times = Array.from({ length: Math.min(11, height) }, (_, i) => headerAt(height - 1 - i).time), last = times[0];
+  const past = times.sort((a, b) => a - b)[Math.floor(times.length / 2)] + 1;
+  return height >= upgradeHeight ? Math.max(past, last) : past;
+}
+
+/** What's wrong with a block's list of payments as a whole, or null. A block rule. */
+function listProblem(txs: Tx[], root: string, height: number): string | null {
+  if (txs.length < 1 || txs.length > MAX_TXS_PER_BLOCK) return 'bad transaction count';
+  const ids = txs.map(txId);
+  if (new Set(ids).size !== ids.length) return 'duplicate transaction';
+  if (merkleRoot(ids) !== root) return 'merkle root mismatch';
+  if (txs[0].from !== COINBASE || checkTx(txs[0])) return 'first transaction must be a valid coinbase';
+  return txs[0].nonce === height ? null : 'coinbase nonce must equal block height';
+}
+
+/**
+ * Everything in a block that can be judged without knowing anybody's balance: a block that passes this, with its proof of
+ * work, holds nothing its miner didn't put there. (Links, times and difficulty are judged from the headers.)
+ */
+export function blockProblem({ header, txs }: Block, height: number): string | null {
+  if (header.version !== BLOCK_VERSION) return 'unsupported version';
+  const problem = listProblem(txs, header.merkleRoot, height);
+  if (problem) return problem;
+  let fees = 0;
+  for (const [i, tx] of txs.entries()) {
+    const err = i && (tx.from === COINBASE ? 'coinbase not allowed here' : checkTx(tx));
+    if (err) return `transaction ${i}: ${err}`;
+    fees += tx.fee;
+  }
+  return txs[0].amount === blockReward(height) + fees ? null : 'coinbase pays the wrong amount';
+}
+
+/** What a chain can be opened with (all but `strict` are for tests: other checkpoints or limits than the real ones). */
+interface ChainOptions {
+  checkpoints?: ReadonlyArray<readonly [number, string]>; maxReorgDepth?: number; keepBodies?: number; upgradeHeight?: number; packEvery?: number;
+  /** refuse a file with anything wrong in it (BadChain), instead of repairing it */
+  strict?: boolean;
+}
+class BadChain extends Error {
+  chain: Chain;
+  constructor(chain: Chain, message: string) { super(message); this.chain = chain; }
+}
+
+/** Folders in the data folder for a chain being put together (see Chain.adopt) and for branches being downloaded (see p2p.ts). */
+const BUILD = 'branch';
+export const BRANCHES = 'branches';
+/** As many branches as are downloaded at once stay for the next start, the newest ones, so that a long download can go on then (see P2P.pickUp). */
+function tidyBranches(dir: string) {
+  try {
+    const age = (n: string) => (/^[0-9a-f]{32}\.jsonl$/.test(n) ? statSync(join(dir, n)).mtimeMs : 0);
+    const files = readdirSync(dir).map((n) => [age(n), n] as const).sort((a, b) => b[0] - a[0]);
+    for (const [i, [at, n]] of files.entries()) if (!at || i >= 6) rmSync(join(dir, n), { recursive: true, force: true });
+    rmdirSync(dir); // only works if it's empty
+  } catch { /* none, or in the way of nothing */ }
+}
+/** Blocks from height `from` on, as they are written in a chain file. */
+export const blockLines = (blocks: Block[], from: number) => blocks.map((b, i) => JSON.stringify({ ...b, height: from + i }) + '\n').join('');
+
 /** What a switch to another branch did (see Chain.onReorg). */
 export interface Reorg {
   /** height of the last block both branches share */
@@ -173,7 +233,7 @@ export interface Reorg {
 
 export class Chain {
   readonly blocks: Block[] = [];
-  private readonly store = new BlockStore({ blocks: this.blocks, bodyFromDisk: (h) => this.readBody(this.fileEnd[h - 1], this.fileEnd[h], this.store.hash(h)) });
+  private store: BlockStore = new BlockStore({ blocks: this.blocks, bodyFromDisk: (h) => this.readBody(this.fileEnd[h - 1], this.fileEnd[h], this.store.hash(h)) });
   readonly accounts = new Map<string, Account>();
   readonly mempool = new Map<string, Tx>();
   /** txid → where it was mined */
@@ -201,7 +261,9 @@ export class Chain {
   /** Work handed to phones (pocket wallet mining), kept apart so they can't push out the PC miner's templates. */
   private readonly phoneTemplates = new Map<string, { block: Block; created: number }>();
   private readonly minerReports = new Map<string, MinerReport>();
-  private readonly blocksFile: string;
+  private blocksFile: string;
+  readonly dir: string;
+  private readonly opts: ChainOptions;
   /** Transactions whose signature already checked out. Signature checks dominate validation cost. */
   private readonly verified = new WeakSet<Tx>();
   /** Byte offset in blocks.jsonl just after block h's line (genesis isn't in the file, so [0] = 0). */
@@ -219,13 +281,25 @@ export class Chain {
   private readonly fresh = new Map<string, number>();
   /** Called after we switched to another branch that undid some of our blocks. */
   onReorg: (r: Reorg) => void = () => {};
+  /**
+   * Called just before such a switch, with what it will undo and the id of the last block it will remove, in case the
+   * power goes half-way; and with null if it didn't happen after all.
+   */
+  onSwitching: (r: (Reorg & { tip: string }) | null) => void = () => {};
+  /**
+   * Blocks from this height on were handed to us in one go, after we were new or away, so we never saw them being mined.
+   * Until this is null again, the limit on undoing doesn't protect them: whoever reached a new node first could otherwise
+   * fill it with a made-up chain a day long, and it would refuse the real, heavier one for good. (Set by p2p.ts.)
+   */
+  trialFrom: number | null = null;
   private readonly keepBodies: number;
   /** A failed save may have left part of a line at the end of blocks.jsonl, to be cut off before the next one. */
   private tornEnd = false;
   private saveLogged = 0;
 
-  /** `opts` is for tests: other checkpoints or rewrite limit than the real ones. */
-  constructor(dataDir: string, opts: { checkpoints?: ReadonlyArray<readonly [number, string]>; maxReorgDepth?: number; keepBodies?: number; upgradeHeight?: number; packEvery?: number } = {}) {
+  constructor(dataDir: string, opts: ChainOptions = {}) {
+    this.dir = dataDir;
+    this.opts = opts;
     this.upgradeHeight = opts.upgradeHeight ?? UPGRADE_HEIGHT;
     this.checkpoints = new Map(opts.checkpoints ?? CHECKPOINTS);
     this.maxReorgDepth = opts.maxReorgDepth ?? MAX_REORG_DEPTH;
@@ -233,6 +307,9 @@ export class Chain {
     this.packEvery = opts.packEvery ?? PACK_EVERY;
     mkdirSync(dataDir, { recursive: true });
     this.blocksFile = join(dataDir, 'blocks.jsonl');
+    // Left behind if Groat was stopped in the middle of a download or a switch.
+    for (const d of [BUILD, 'branch-given']) try { rmSync(join(dataDir, d), { recursive: true, force: true }); } catch { /* in the way of nothing */ }
+    tidyBranches(join(dataDir, BRANCHES));
     const genesis = makeGenesis(loadGenesisSpec());
     this.commit(genesis.block, genesis.overlay, 0);
     this.load();
@@ -294,6 +371,7 @@ export class Chain {
       appendDurable(this.blocksFile, '\n');
       ok = take(carry, pos + 1);
     }
+    if (problem && this.opts.strict) throw new BadChain(this, `block ${this.height + 1}: ${problem}`);
     if (problem) {
       this.damaged = true;
       // Keep every block before the damage and carry on: the rest is downloaded again from other
@@ -326,8 +404,7 @@ export class Chain {
 
   /** The earliest time the next block may carry. */
   earliestTime(): number {
-    const past = this.medianTimePast() + 1;
-    return this.height + 1 >= this.upgradeHeight ? Math.max(past, this.tip.header.time) : past;
+    return earliestTime(this.height + 1, (h) => this.blocks[h].header, this.upgradeHeight);
   }
 
   /** Mining rewards of `address` that the next block may not spend yet (always 0 before the upgrade). */
@@ -350,8 +427,7 @@ export class Chain {
 
   /** Median timestamp of the last 11 blocks; a new block must be later than this. */
   medianTimePast(): number {
-    const times = this.blocks.slice(-11).map((b) => b.header.time).sort((a, b) => a - b);
-    return times[Math.floor(times.length / 2)];
+    return earliestTime(this.height + 1, (h) => this.blocks[h].header, Infinity) - 1;
   }
 
   private account(address: string, overlay: Overlay): Account {
@@ -403,14 +479,9 @@ export class Chain {
     if (opts.checkClock && header.time > now() + MAX_FUTURE_DRIFT) return FUTURE_BLOCK;
 
     const txs: Tx[] = raw.txs.map(normalizeTx);
-    if (txs.length < 1 || txs.length > MAX_TXS_PER_BLOCK) return 'bad transaction count';
-    const ids = txs.map(txId);
-    if (new Set(ids).size !== ids.length) return 'duplicate transaction';
-    if (merkleRoot(ids) !== header.merkleRoot) return 'merkle root mismatch';
-
+    const problem = listProblem(txs, header.merkleRoot, height);
+    if (problem) return problem;
     const [coinbase, ...rest] = txs;
-    if (coinbase.from !== COINBASE || checkTx(coinbase)) return 'first transaction must be a valid coinbase';
-    if (coinbase.nonce !== height) return 'coinbase nonce must equal block height';
 
     const overlay: Overlay = new Map();
     let fees = 0;
@@ -440,7 +511,7 @@ export class Chain {
     try {
       if (this.tornEnd) this.truncateFile(end);
       this.tornEnd = false;
-      appendDurable(this.blocksFile, line);
+      appendDurable(this.blocksFile, line, !this.switching); // a switch waits for the disk once, at its end
       return Buffer.byteLength(line);
     } catch (e: any) {
       this.tornEnd = true;
@@ -613,12 +684,90 @@ export class Chain {
   reorgRefusal(fork: number): { error: string; invalid: boolean } | null {
     if (fork >= this.height) return null; // only adds blocks: nothing of ours is undone
     if (fork < this.lastCheckpoint) return { error: `branch rewrites history before checkpoint ${this.lastCheckpoint}`, invalid: true };
+    if (this.trialFrom !== null && fork >= this.trialFrom) return null; // however deep it is: see adopt
     if (this.height - fork > this.maxReorgDepth) {
       return { error: `branch would undo ${this.height - fork} of our blocks (the limit is ${this.maxReorgDepth}, about a day); not switching`, invalid: false };
     }
     // After a switch to a shorter branch our own height is lower, but what's needed to go back was already let go of.
     if (fork + 1 < this.undoFrom) return { error: 'branch goes back further than this node can undo; not switching', invalid: false };
     return null;
+  }
+
+  /** Whether switching to a branch after block `fork` takes more undo records than we have: then it's put together on disk (see adopt). */
+  tooDeep(fork: number): boolean {
+    return fork < this.height && (this.height - fork > this.maxReorgDepth || fork + 1 < this.undoFrom);
+  }
+
+  /** How long blocks.jsonl is, in bytes. */
+  get fileSize(): number {
+    return this.fileEnd.at(-1) ?? 0;
+  }
+
+  /**
+   * Switches to the chain made of ours up to block `fork` and the branch that `add` writes behind it in a file, whose proof
+   * of work the caller has checked. It's put together in a folder of its own and read from its first block (every rule is
+   * checked again) before ours is touched, and takes the place of our file in one step. So it needs no undo records,
+   * however deep it goes, and a power cut leaves one chain or the other. Ours is kept as blocks-replaced.jsonl.
+   */
+  adopt(fork: number, add: (file: string) => void): ReturnType<Chain['tryReorg']> {
+    const refusal = this.reorgRefusal(fork);
+    if (refusal) return refusal;
+    const dir = join(this.dir, BUILD), file = join(dir, 'blocks.jsonl');
+    try {
+      let next: Chain;
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        mkdirSync(dir, { recursive: true });
+        if (existsSync(this.blocksFile)) copyFileSync(this.blocksFile, file);
+        appendDurable(file, '');
+        truncateSync(file, this.fileEnd[fork]);
+        add(file);
+        appendDurable(file, '');
+        next = new Chain(dir, { ...this.opts, strict: true });
+      } catch (e: any) {
+        // The first part is our own: if that doesn't read as the chain we have, nobody else is to blame.
+        if (e instanceof BadChain && e.chain.blocks[fork]?.hash !== this.blocks[fork].hash) return { error: `this node's own chain file is damaged (${e.message}). Close Groat there and start it again to repair it`, later: true };
+        return e instanceof BadChain ? { error: e.message, invalid: true } : { error: `the other branch could not be put together (${e?.message ?? e})`, later: true };
+      }
+      if (next.totalWork <= this.totalWork) return { error: 'branch does not have more work than our chain' };
+      while (fork < this.height && next.blocks[fork + 1]?.hash === this.blocks[fork + 1].hash) fork++; // others may have brought some of it since
+      const depth = this.height - fork;
+      const lost: Reorg['reversed'] = [];
+      for (let height = fork + 1; height <= this.height && lost.length < MAX_MEMPOOL; height++) {
+        if (this.txCountAt(height) > 1) for (const tx of this.blocks[height].txs.slice(1)) if (!next.txIndex.has(txId(tx))) lost.push({ tx, height });
+      }
+      const pending = [...this.mempool.values()];
+      if (depth) this.onSwitching({ fork, depth, reversed: lost, tip: this.tip.hash });
+      try {
+        const old = join(this.dir, 'blocks-replaced.jsonl');
+        removeQuietly(old);
+        try { if (existsSync(this.blocksFile)) linkSync(this.blocksFile, old); } catch { copyFileSync(this.blocksFile, old); } // not every disk can link
+        renameRetry(file, this.blocksFile);
+      } catch (e: any) {
+        this.onSwitching(null);
+        return { error: `blocks.jsonl could not be replaced (${e?.message ?? e})`, later: true };
+      }
+      // `next` reads old payments back through its own file name: the file is now ours.
+      next.blocksFile = this.blocksFile;
+      const { blocks, store, accounts, txIndex, addressIndex, heightOf, work, undo, undoFrom, packedTo, supply, fresh, fileEnd, bodyCache } = next;
+      Object.assign(this, { blocks, store, accounts, txIndex, addressIndex, heightOf, work, undo, undoFrom, packedTo, supply, fresh, fileEnd, bodyCache, tornEnd: false });
+      this.mempool.clear();
+      return this.settle(fork, depth, lost, pending);
+    } finally {
+      try { rmSync(dir, { recursive: true, force: true }); } catch { /* cleared before the next one */ }
+    }
+  }
+
+  /** The end of every switch: payments only the old branch had go back to waiting, and what couldn't is reported. */
+  private settle(fork: number, depth: number, lost: Reorg['reversed'], pending: Tx[]): ReturnType<Chain['tryReorg']> {
+    const restored = lost.filter(({ tx }) => 'txid' in this.submitTx(tx, true)).map(({ tx }) => tx);
+    this.refill(pending);
+    if (this.trialFrom !== null) this.trialFrom = Math.min(this.trialFrom, fork); // what came with the branch is on trial too
+    if (depth) {
+      const reversed = lost.filter(({ tx }) => !this.mempool.has(txId(tx)));
+      try { this.onReorg({ fork, depth, reversed }); } catch (e: any) { console.error(`Reorg report failed: ${e?.message ?? e}`); }
+    }
+    return { disconnected: depth, restored };
   }
 
   /** Removes the tip block and restores the accounts it changed. */
@@ -673,6 +822,10 @@ export class Chain {
       branchWork += workForBits(bits);
     }
     if (branchWork <= this.totalWork) return { error: 'branch does not have more work than our chain' };
+    if (this.tooDeep(fork)) {
+      if (!powChecked && blocks.some((b) => { const id = Chain.hashOf(b); return !id || !meetsTarget(powHash(b.header), b.header.bits); })) return { error: 'proof of work does not meet the target', invalid: true };
+      return this.adopt(fork, (file) => appendDurable(file, blockLines(blocks, fork + 1)));
+    }
 
     // Pending payments are pruned as blocks come and go; keep them so they can be put back afterwards.
     const pending = [...this.mempool.values()];
@@ -680,10 +833,14 @@ export class Chain {
     const cut = this.fileEnd[fork];
     if (this.height > fork) {
       for (let h = fork + 1; h <= this.height; h++) this.unshed(this.blocks[h]); // read back before they're cut off the file
+      const paid = this.blocks.slice(fork + 1).flatMap((b) => b.txs.slice(1).map((tx) => ({ tx, height: b.height })));
+      const kept = new Set(paid.length ? blocks.flatMap((b) => { try { return b.txs.slice(1).map(txId); } catch { return []; } }) : []);
+      this.onSwitching({ fork, depth: this.height - fork, reversed: paid.filter(({ tx }) => !kept.has(txId(tx))), tip: this.tip.hash });
       // Another program (antivirus, backup) may have the file open. Then nothing has changed yet: try again shortly.
       // If the power goes after this, we restart at the fork point and download the rest again.
       try { this.truncateFile(cut); } catch (e: any) {
         this.tornEnd = true;
+        this.onSwitching(null);
         return { error: `blocks.jsonl is in use by another program (${e?.message ?? e})`, later: true };
       }
     }
@@ -703,6 +860,8 @@ export class Chain {
         // With no room even for our own blocks, we stop at the last one saved: their payments go back to waiting.
         for (const o of old) if (!this.heightOf.has(o.hash)) this.refill(o.txs.slice(1));
         this.refill(pending);
+        this.sync();
+        if (old.length) this.onSwitching(null);
         if (err === SAVE_FAILED) return { error: err, later: true };
         // A block dated a little ahead of our clock isn't proof of a bad peer: our clock may be slow,
         // or the block will simply be fine in a minute. Only real rule breaks count as invalid.
@@ -710,20 +869,14 @@ export class Chain {
         return { error: `block ${fork + 1 + i}: ${err}`, invalid: true };
       }
     }
-    const restored: Tx[] = [];
-    if (old.length > 0) {
-      // Payments from the abandoned branch go back to the mempool to be mined again.
-      for (const o of old) for (const tx of o.txs.slice(1)) {
-        if (!this.txIndex.has(txId(tx)) && 'txid' in this.submitTx(tx, true)) restored.push(tx);
-      }
-    }
-    this.refill(pending);
-    if (old.length > 0) {
-      const reversed = old.flatMap((o) => o.txs.slice(1).map((tx) => ({ tx, height: o.height })))
-        .filter(({ tx }) => { const id = txId(tx); return !this.txIndex.has(id) && !this.mempool.has(id); });
-      try { this.onReorg({ fork, depth: old.length, reversed }); } catch (e: any) { console.error(`Reorg report failed: ${e?.message ?? e}`); }
-    }
-    return { disconnected: old.length, restored };
+    this.sync();
+    const lost = old.flatMap((o) => o.txs.slice(1).map((tx) => ({ tx, height: o.height }))).filter(({ tx }) => !this.txIndex.has(txId(tx)));
+    return this.settle(fork, old.length, lost, pending);
+  }
+
+  /** Waits until all that was added to blocks.jsonl is on the disk. */
+  private sync() {
+    try { appendDurable(this.blocksFile, ''); } catch { /* the next block tries again */ }
   }
 
   /** Puts payments back into the mempool (in their original order); ones that no longer apply are dropped. */

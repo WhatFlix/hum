@@ -50,6 +50,7 @@ export const RETARGET_FIX_HEIGHT = 0;
  * Blocks before it are judged by the old rules, so the chain and every balance carry on. But a node that hasn't been
  * updated by then refuses the new blocks and is left behind, so it must be far enough ahead for everyone to update.
  * (500,000 is about 29 days after launch at 5 s a block.) Never change it once a release carries it and it has passed.
+ * (versions.ts finds the heights of rule changes by their names, so give the next one a name that ends in _HEIGHT too.)
  */
 export const UPGRADE_HEIGHT = 500_000;
 /** Per-block difficulty: how many seconds late halves the difficulty (or early doubles it). */
@@ -107,5 +108,7 @@ export const POCKET_HOME = 'https://whatflix.github.io/hum/';
 export const DEFAULT_PORT = Number(process.env.GROAT_PORT) || 7777;
 /** Port other nodes connect to. Unlike the wallet port, it listens on your network. */
 export const DEFAULT_P2P_PORT = DEFAULT_PORT + 1;
-/** Peers this node remembers and keeps in touch with (at most 2 per network, see p2p.ts). */
-export const MAX_PEERS = 48;
+/** Peers this node remembers and keeps in touch with (at most 2 per network, see p2p.ts), and how many of them may be
+ *  strangers on the internet: the other places are only for those you add yourself and PCs at home. */
+export const MAX_PEERS = 56;
+export const MAX_STRANGERS = 48;
