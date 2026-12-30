@@ -17,7 +17,8 @@ import { claimMemo, cleanMotto, isAvatar, MOTTO_MAX, NAME_PRICE, NAME_RE, NameIn
 import { cleanIp, isLoopback } from './netguard.ts';
 import { PortMapper } from './upnp.ts';
 import { makeSharePackage } from './share.ts';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { Updater } from './updater.ts';
 import { DEFAULT_DATA_DIR, findOldHumData, prepareDataDir } from './paths.ts';
 import { Pocket } from './pocket.ts';
 import { Pool } from './pool.ts';
@@ -900,6 +901,26 @@ async function shareForFriend() {
 
 // ---- server --------------------------------------------------------------------
 
+function copyStarter(): ((folder: string) => void) | null {
+  let s: any;
+  try { s = JSON.parse(readFileSync(join(args.data!, 'daemon.json'), 'utf8')); } catch { return null; }
+  if (s?.pids?.node !== process.pid || args.data !== DEFAULT_DATA_DIR) return null;
+  return (folder) => spawn(process.execPath, ['--no-warnings', join(root, 'src', 'daemon.ts'), 'switch', folder, ...(s.miner === false ? ['--no-miner'] : [])], { cwd: root, detached: true, stdio: 'ignore', windowsHide: true }).unref();
+}
+const updater = new Updater({ data: args.data!, start: copyStarter });
+if (!args.solo && p2p.enabled) updater.watch(); // a throwaway test chain doesn't call anyone
+
+async function updateRoute(method: string, path: string, body: any) {
+  try {
+    if (`${method} ${path}` === 'POST /api/update/look') await updater.look();
+    else if (`${method} ${path}` === 'POST /api/update/known') updater.known(body.tag, body.at);
+    else if (`${method} ${path}` === 'POST /api/update/install') await updater.install(body.hash);
+    else if (`${method} ${path}` === 'POST /api/update/back') await updater.back();
+    else if (`${method} ${path}` !== 'GET /api/update') return undefined;
+  } catch (e) { throw new HttpError(409, (e as Error).message); }
+  return updater.status();
+}
+
 const allowedHosts = new Set([`127.0.0.1:${port}`, `localhost:${port}`]);
 const indexHtml = () => readFileSync(join(root, 'public', 'index.html'));
 
@@ -931,9 +952,9 @@ function serveStatic(path: string, res: ServerResponse): boolean {
     res.end(JSON.stringify(manifest()));
     return true;
   }
-  if (path === '/seal.js') {
+  if (path === '/seal.js' || path === '/update.js') {
     res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8', 'cache-control': 'no-cache' });
-    res.end(readFileSync(join(root, 'public', 'seal.js')));
+    res.end(readFileSync(join(root, 'public', path.slice(1))));
     return true;
   }
   if (path === '/sw.js') {
@@ -1176,6 +1197,11 @@ async function handle(req: IncomingMessage, res: ServerResponse, phone: boolean)
     if (url.pathname.startsWith('/api/backup/')) {
       if (phone) throw new HttpError(403, 'open Groat on your PC to see or change backups');
       const r = await backupRoute(method, url.pathname, body);
+      if (r !== undefined) return send(res, 200, r);
+    }
+    if (url.pathname === '/api/update' || url.pathname.startsWith('/api/update/')) {
+      if (phone) throw new HttpError(403, 'open Groat on your PC to update it');
+      const r = await updateRoute(method, url.pathname, body);
       if (r !== undefined) return send(res, 200, r);
     }
     // Pairing codes are only ever made on the PC itself.

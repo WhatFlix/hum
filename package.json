@@ -16,6 +16,7 @@
     "selftest": "node --no-warnings src/miner.ts --selftest",
     "up": "node --no-warnings src/daemon.ts up",
     "down": "node --no-warnings src/daemon.ts down",
+    "back": "node --no-warnings src/daemon.ts back",
     "status": "node --no-warnings src/daemon.ts status",
     "autostart": "node --no-warnings src/daemon.ts autostart",
     "checkpoints": "node --no-warnings src/checkpoints.ts",
