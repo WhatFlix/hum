@@ -28,8 +28,12 @@ export function confirmationsFor(amount: number, deepest = 0): number {
   if (amount <= COIN) return 1;
   const extra = Math.min(MAX_EXTRA_CONFIRMATIONS, deepest);
   if (amount <= 10 * COIN) return 6 + extra; // about 30 seconds
-  return 30 + extra; // about 2½ minutes
+  if (amount <= 100 * COIN) return 30 + extra; // about 2½ minutes
+  if (amount <= 1_000 * COIN) return 120 + extra; // about 10 minutes
+  return 360 + extra; // about half an hour: a switch that undoes more than that stops everything (see DEEP_SWITCH in watch.ts)
 }
+/** The same as a table, for the wallet's pages: up to this amount (null: any), wait for this many blocks. */
+export const waitTable = (deepest = 0) => [COIN, 10 * COIN, 100 * COIN, 1_000 * COIN, null].map((upTo) => ({ upTo, blocks: confirmationsFor(upTo ?? Infinity, deepest) }));
 /** At most half an hour more: beyond that a shop is better off reading the warning than waiting. */
 const MAX_EXTRA_CONFIRMATIONS = 360;
 export const PERK_ID_LEN = 12;

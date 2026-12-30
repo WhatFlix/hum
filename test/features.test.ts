@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { after, describe, test } from 'node:test';
 import { COIN } from '../src/config.ts';
 import { BURN_ADDRESS } from '../src/crypto.ts';
-import { checkOffer, confirmationsFor, endMemo, MIN_STAMP_SPEND, offerMemo, PerkIndex, useMemo } from '../src/perks.ts';
+import { checkOffer, confirmationsFor, endMemo, MIN_STAMP_SPEND, offerMemo, PerkIndex, useMemo, waitTable } from '../src/perks.ts';
 import { claimMemo, NAME_PRICE, NameIndex } from '../src/social.ts';
 import { add, cleanupAll, grow, makeBlock, pay, tempChain, who, type Who } from './helpers.ts';
 
@@ -103,6 +103,11 @@ describe('perks', () => {
     assert.equal(confirmationsFor(COIN + 1), 6);
     assert.equal(confirmationsFor(10 * COIN), 6);
     assert.equal(confirmationsFor(10 * COIN + 1), 30);
+    assert.equal(confirmationsFor(100 * COIN), 30);
+    assert.equal(confirmationsFor(100 * COIN + 1), 120);
+    assert.equal(confirmationsFor(1_000 * COIN), 120);
+    assert.equal(confirmationsFor(1_000 * COIN + 1), 360);
+    assert.deepEqual(waitTable().map((r) => r.blocks), [1, 6, 30, 120, 360]);
   });
 
   test('payments at or above the minimum earn stamps; a full card can be used once', () => {
