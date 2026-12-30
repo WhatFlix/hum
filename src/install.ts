@@ -11,6 +11,7 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { COIN_NAME } from './config.ts';
 import { DEFAULT_DATA_DIR, PROGRAM_DIR, prepareDataDir } from './paths.ts';
+import { FILE_LIST, LIBRARY_LIST, programFiles, sameAsCommit, writeList } from './files.ts';
 import { starters } from './share.ts';
 
 const target = resolve(process.argv[2] ?? join(homedir(), COIN_NAME));
@@ -37,9 +38,9 @@ mkdirSync(target, { recursive: true });
 if (!existsSync(join(target, 'package.json'))) cpSync(join(PROGRAM_DIR, 'package.json'), join(target, 'package.json'));
 
 // Program files only: never data folders, logs or old snapshots.
-// "licenses" carries Node.js's licence, without which friend packages leave the built-in Node.js out.
+// "licenses" carries Node.js's licence, without which friend packages leave the built-in Node.js out; "runtime" is Node.js.
 // Everything is copied in full first, while the old copy keeps running, and only then swapped in.
-const dirs = ['src', 'public', 'node_modules', 'licenses'].filter((d) => existsSync(join(PROGRAM_DIR, d)));
+const dirs = ['src', 'public', 'node_modules', 'licenses', 'runtime'].filter((d) => existsSync(join(PROGRAM_DIR, d)));
 const at = (dir: string, end = '') => join(target, dir + end);
 const remove = (p: string) => rmSync(p, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
 for (const d of dirs) {
@@ -85,9 +86,18 @@ try {
   if (existsSync(at('src'))) start();
   process.exit(1);
 }
-for (const f of ['package.json', 'package-lock.json', 'genesis.json', 'seeds.json', 'README.md', 'WHITEPAPER.md', 'LICENSE']) {
+for (const f of ['package.json', 'package-lock.json', 'genesis.json', 'seeds.json', 'README.md', 'WHITEPAPER.md', 'PROTOCOL.md', 'LICENSE', LIBRARY_LIST]) {
   if (existsSync(join(PROGRAM_DIR, f))) cpSync(join(PROGRAM_DIR, f), join(target, f));
 }
+// The list of Groat's own files, so that this copy can be passed on to a friend (files.ts). It's left out if this copy can't
+// vouch for them: when it was changed, or has no list itself.
+remove(join(target, FILE_LIST));
+try {
+  const own = new Set(programFiles(PROGRAM_DIR).map((f) => f.name));
+  if (existsSync(join(PROGRAM_DIR, '.git')) && !sameAsCommit(PROGRAM_DIR)) throw new Error('changed since the last commit');
+  const files = [...own].filter((n) => n !== FILE_LIST && existsSync(join(target, n))).map((name) => ({ name, data: readFileSync(join(target, name)) }));
+  writeFileSync(join(target, FILE_LIST), writeList(files));
+} catch { /* this copy just can't make friend packages */ }
 for (const s of starters()) {
   writeFileSync(join(target, s.name), s.data);
   if (s.exec) try { chmodSync(join(target, s.name), 0o755); } catch { /* Windows */ }
