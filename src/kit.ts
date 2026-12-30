@@ -50,11 +50,14 @@ h2 { font-size: 22px; margin: 26px 0 8px; }
 @media print { body { background: #fff; } .bar { display: none; } .sheet { margin: 0; padding: 0; box-shadow: none; width: auto; min-height: 0; } .pagebreak { break-before: page; } }
 `;
 
+/** The only script on these pages (see policy.ts). */
+export const KIT_SCRIPT = "document.getElementById('print').onclick = () => print();";
+
 function page(title: string, body: string): string {
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title><link rel="icon" href="/icons/favicon-32.png"><style>${STYLE}</style></head><body>
-<div class="bar">Print it (or "Save as PDF" to send) <button type="button" onclick="print()">🖨️ Print</button></div>
-${body}</body></html>`;
+<div class="bar">Print it (or "Save as PDF" to send) <button type="button" id="print">🖨️ Print</button></div>
+${body}<script>${KIT_SCRIPT}</script></body></html>`;
 }
 
 const brand = `<div class="brand"><img src="/icons/icon-192.png" alt="">${COIN_NAME}</div>`;
