@@ -17,6 +17,14 @@ afterEach(() => { (fs as any).writeSync = realWrite; syncBuiltinESMExports(); })
 after(cleanupAll);
 
 const confirm = (w: Wallet) => { const words = w.phraseWords(); assert.ok(w.confirmPhrase({ 0: words[0], 5: words[5], 23: words[23] })); return words.join(' '); };
+
+test('confirming the phrase needs three different words', () => {
+  const w = new Wallet(join(tempDir(), 'wallet.json'));
+  const words = w.phraseWords();
+  assert.equal(w.confirmPhrase({ 0: words[0], again: words[0], once_more: words[0] }), false);
+  assert.equal(w.confirmPhrase({ 0: words[0], 1: words[1] }), false);
+  assert.ok(w.confirmPhrase({ 0: words[0], 5: words[5], 23: words[23] }));
+});
 /** A wallet with its words written down and a second address, and everything secret in it. */
 function made() {
   const file = join(tempDir(), 'wallet.json');
@@ -199,7 +207,8 @@ test('a node with a locked wallet still gives out mining work and takes payments
   assert.equal((await call('/api/backup/unlock', { password: 'not the password' })).status, 400);
   assert.equal((await call('/api/backup/unlock', { password: PW })).status, 200);
   assert.match((await call('/api/wallet/send', send)).body.error, /insufficient funds/); // signed; there's just nothing in it
-  assert.equal((await call('/api/backup/phrase', {})).body.words.join(' '), words.join(' '));
+  assert.equal((await call('/api/backup/phrase', {})).status, 403);
+  assert.equal((await call('/api/backup/phrase', { current: PW })).body.words.join(' '), words.join(' '));
   assert.equal((await call('/api/backup/lock', {})).status, 200);
   assert.equal((await call('/api/wallet/send', send)).status, 423);
   assert.deepEqual(await call('/api/backup/forgot', { phrase: words.join(' ') }), { status: 200, body: { lost: [] } });
