@@ -47,7 +47,7 @@ differ, don't open it.
   24 words you restored are marked OTHER WORDS, and the same button moves theirs.
 - **Updating.** Unzip the new version anywhere and start it: it stops the old one by itself and uses the
   same Groat Data. From 1.5.1 the wallet and chain carry on. Seal codes live in `seals.json`; keep the
-  proof files too, because the 24 words can't rebuild them. If the wallet has a password, 1.6.0 locks a
+  proof files too, because the 24 words can't rebuild them. If the wallet has a password, 1.6.1 locks a
   plain `seals.json` the first time it can open it.
 - **Coming from Hum.** The first start copies your Hum wallet (same keys, same recovery phrase) into
   Groat Data, and stops Hum and its start-at-login. Your addresses now begin with `groat`. Hum's chain is

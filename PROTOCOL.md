@@ -1,6 +1,6 @@
 # Groat protocol description
 
-This document describes the rules of the Groat chain, chain id `groat-1`, as implemented in version 1.6.0 of the code. It is meant to be complete enough to write an independent checker without reading that code. If this document and the code disagree, tell the project: one of them is wrong.
+This document describes the rules of the Groat chain, chain id `groat-1`, as implemented in version 1.6.1 of the code. It is meant to be complete enough to write an independent checker without reading that code. If this document and the code disagree, tell the project: one of them is wrong.
 
 Contents:
 
