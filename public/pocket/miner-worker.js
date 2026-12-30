@@ -6,7 +6,9 @@
 // The memory-filling core runs in hash-wasm's WebAssembly engine, created ONCE per thread and reused for
 // every guess (creating one per guess runs the browser out of memory). The BLAKE2b steps around it come
 // from argon2d.js, which also has a plain-JavaScript Argon2d for browsers without WebAssembly.
-importScripts('argon2d.js'); // next to this file, wherever the wallet is served from
+const PART = 'argon2d.js'; // next to this file, wherever the wallet is served from
+const scripts = self.trustedTypes?.createPolicy('groat', { createScriptURL: (u) => { if (u !== PART) throw new TypeError('not our script'); return u; } });
+importScripts(scripts ? scripts.createScriptURL(PART) : PART);
 
 const M = 2048; // KiB
 const TAG = 32;
