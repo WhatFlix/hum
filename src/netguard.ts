@@ -81,7 +81,8 @@ function isUnroutable(ip: string): boolean {
   // elsewhere. Everything else (::, ::/96 and 64:ff9b::/96 IPv4 embeddings, multicast...) is never dialled.
   if (isIP(ip) !== 6) return false;
   if (ip === '::1' || /^f[cd]/.test(ip) || /^fe[89ab]/.test(ip)) return false;
-  return !/^[23][0-9a-f]{0,3}:/.test(ip) || ip.startsWith('2001:db8:');
+  // 2002::/16 and 2001:0::/32 (6to4, Teredo) carry an IPv4 address inside, which may well be one of a home network.
+  return !/^[23][0-9a-f]{0,3}:/.test(ip) || /^(2001:db8|2002):/.test(ip) || groups6(ip).slice(0, 2).join(':') === '2001:0';
 }
 
 export function isPublicIp(raw: string): boolean {
@@ -95,6 +96,14 @@ export function subnetKey(raw: string): string {
   const a = v4(ip);
   if (a) return `${a[0]}.${a[1]}.${a[2]}`;
   return groups6(ip).slice(0, 3).join(':');
+}
+
+/** The wider network (/16 for IPv4, /32 for IPv6): whoever rents a few dozen servers often gets them all from one of these. */
+export function rangeKey(raw: string): string {
+  const ip = cleanIp(raw);
+  const a = v4(ip);
+  if (a) return `${a[0]}.${a[1]}`;
+  return isIP(ip) === 6 ? groups6(ip).slice(0, 2).join(':') : ip;
 }
 
 export function splitHostPort(address: string): { host: string; port: number } {

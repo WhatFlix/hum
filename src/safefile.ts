@@ -4,7 +4,7 @@
 // zero bytes. Here every save goes to a temporary file first, is forced onto the disk (fsync), and only
 // then replaces the real file in one step (rename). After a power cut you get either the old version or
 // the new one, never a mix. Important files also keep a backup copy that loading falls back to.
-import { appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, rmSync, writeSync } from 'node:fs';
+import { appendFileSync, closeSync, copyFileSync, existsSync, fsyncSync, openSync, readFileSync, readSync, renameSync, rmSync, writeSync } from 'node:fs';
 
 /**
  * Writes every byte of `data`, or throws. One writeSync call may write only part of it and still report success:
@@ -42,7 +42,7 @@ export function writeFileAtomic(file: string, data: string | Buffer, opts: { mod
  * Windows refuses to replace a file that another program (antivirus, backup, cloud sync) has open at that
  * moment. That usually lasts milliseconds, so try again for about a second before giving up.
  */
-function renameRetry(from: string, to: string) {
+export function renameRetry(from: string, to: string) {
   for (let i = 0; ; i++) {
     try {
       return renameSync(from, to);
@@ -53,15 +53,42 @@ function renameRetry(from: string, to: string) {
   }
 }
 
-/** Appends `data` and waits until it is on the disk (so a power cut loses at most what was being written). */
-export function appendDurable(file: string, data: string) {
+/** Appends `data` and waits until it is on the disk (so a power cut loses at most what was being written), unless `wait` is false. */
+export function appendDurable(file: string, data: string, wait = true) {
   const fd = openSync(file, 'a');
   try {
     writeAll(fd, Buffer.from(data));
-    fsyncSync(fd);
+    if (wait) fsyncSync(fd);
   } finally {
     closeSync(fd);
   }
+}
+
+/** Adds what is in file `from` to the end of `to`, a piece at a time. */
+export function appendFrom(from: string, to: string) {
+  const a = openSync(from, 'r');
+  try {
+    const b = openSync(to, 'a');
+    try {
+      const piece = Buffer.alloc(4 * 1024 * 1024);
+      for (let n; (n = readSync(a, piece, 0, piece.length, null)) > 0;) writeAll(b, piece.subarray(0, n));
+    } finally { closeSync(b); }
+  } finally { closeSync(a); }
+}
+
+/** The lines of a file, a piece at a time. What follows the last newline was cut off, and is left out. */
+export function* linesOf(file: string): Generator<Buffer> {
+  const fd = openSync(file, 'r');
+  try {
+    const piece = Buffer.alloc(4 * 1024 * 1024);
+    let rest = Buffer.alloc(0);
+    for (let n; (n = readSync(fd, piece, 0, piece.length, null)) > 0;) {
+      const all = Buffer.concat([rest, piece.subarray(0, n)]);
+      let at = 0;
+      for (let end; (end = all.indexOf(10, at)) !== -1; at = end + 1) yield all.subarray(at, end);
+      rest = all.subarray(at);
+    }
+  } finally { closeSync(fd); }
 }
 
 /**
