@@ -4,7 +4,7 @@
 // Print them from the browser (Ctrl+P), or "Save as PDF" to send.
 import { COIN, COIN_NAME, TICKER } from './config.ts';
 
-export const DOWNLOAD_URL = 'https://github.com/WhatFlix/hum/releases/latest/download/Groat.zip';
+export const DOWNLOAD_URL = 'https://github.com/WhatFlix/hum/releases/latest';
 
 const esc = (s: string) => s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 const coins = (u: number) => (u / COIN).toFixed(8).replace(/\.?0+$/, '');
@@ -82,7 +82,7 @@ export function counterSign(d: CounterData): string {
   ${perks ? `<h2>Perks</h2><div class="perks">${perks}</div><p style="font-size:14px;color:#4b4858;margin:4px 0">Your stamps appear in your pocket wallet. With a full card, tap <b>Use</b> and show us the screen.</p>` : ''}
   <h2>New to ${COIN_NAME}?</h2>
   <p class="big">Ask at the counter: we'll show you a code to get the free pocket wallet on your phone. It takes 2 minutes. Keep the 24 words it gives you safe: they are your wallet.</p>
-  <div class="note">Payments are final and can't be reversed. ${COIN_NAME} is an experiment between friends: it isn't for sale and may never be worth anything.
+  <div class="note">You can't take a payment back. ${COIN_NAME} is an experiment between friends: it isn't for sale and may never be worth anything.
     <div class="mono" style="margin-top:6px">${esc(d.address)}</div></div>
 </div>
 <div class="sheet pagebreak">
@@ -143,12 +143,13 @@ export function inviteSheet(d: InviteData): string {
     <div class="box">
       <h2 style="margin-top:4px">💻 On a PC or Mac</h2>
       <ol class="steps">
-        <li>Install <b>Node.js 24.7</b> or newer from nodejs.org.</li>
-        <li>Download ${COIN_NAME}: <span class="mono">${esc(DOWNLOAD_URL)}</span></li>
-        <li>Unzip it and double-click <b>Start ${COIN_NAME}</b>.</li>
+        <li><b>Phone me first</b>, on the number you already have. We'll do this together on the call.</li>
+        <li>Download ${COIN_NAME} (on Windows, <b>Groat-Windows.zip</b>): <span class="mono">${esc(DOWNLOAD_URL)}</span></li>
+        <li>Before you open it, we compare its fingerprint. I read it aloud from my own ${COIN_NAME}, never from a web page.</li>
+        <li>If it matches: on Mac and Linux, install <b>Node.js 24.7</b> or newer from nodejs.org. Then unzip ${COIN_NAME} and double-click <b>Start ${COIN_NAME}</b>.</li>
         ${d.nodeAddress ? `<li>To join my network: <b>Network → Link another PC</b>, and add <span class="mono">${esc(d.nodeAddress)}</span></li>` : ''}
       </ol>
-      <p style="font-size:13px;color:#4b4858">Or ask me for the friend package: it connects to me by itself. Your PC can mine ${TICKER}, which is how new coins are made.</p>
+      <p style="font-size:13px;color:#4b4858"><b>A ${COIN_NAME} file that arrives in chat is fake until you have phoned me.</b> Later versions only come from inside ${COIN_NAME}. Your PC can mine ${TICKER}, which is how new coins are made.</p>
     </div>
   </div>
   <h2>Getting your first ${TICKER}</h2>
