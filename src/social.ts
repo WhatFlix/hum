@@ -28,15 +28,22 @@ export function isAvatar(s: string): boolean {
 /** Longest motto a miner can strike into the blocks it finds. */
 export const MOTTO_MAX = 60;
 
+// Invisible characters that belong to an emoji: the joiner and colour mark inside one, and the letters of the England,
+// Scotland and Wales flags. Every other invisible or direction-changing one goes.
+const HIDDEN = /((?<=[\p{Extended_Pictographic}\p{Emoji_Modifier}\ufe0f])\u200d(?=\p{Extended_Pictographic})|(?<=[\p{Extended_Pictographic}0-9#*])\ufe0f|(?<=\u{1f3f4})\u{e0067}\u{e0062}(?:\u{e0065}\u{e006e}\u{e0067}|\u{e0073}\u{e0063}\u{e0074}|\u{e0077}\u{e006c}\u{e0073})\u{e007f})|[\p{C}\p{Default_Ignorable_Code_Point}\u2800]/gu;
+
 /**
- * Cleans up a motto: one line, no invisible or direction-changing characters (they could make text read as something
- * else), cut to length without splitting an emoji. Mottoes from other miners go through this too before they're shown.
+ * Text from a stranger, ready to show: one line, no invisible or direction-changing characters (they could make it read
+ * as something else), and no piles of accents (they could cover the lines around it).
  */
+export function cleanLine(raw: unknown): string {
+  return String(raw ?? '').replace(/\s+/gu, ' ').replace(HIDDEN, '$1').replace(/(\p{M}{2})\p{M}+/gu, '$1').replace(/ +/g, ' ').trim().replace(/^\p{M}+/u, '');
+}
+
+/** Cleans up a motto and cuts it to length without splitting an emoji. Other miners' mottoes go through this too. */
 export function cleanMotto(raw: unknown): string {
-  const text = String(raw ?? '').replace(/\s+/gu, ' ')
-    .replace(/[\p{Cc}\p{Cs}\p{Co}\p{Cn}\u061c\u200b\u200e\u200f\u2028-\u202e\u2060-\u206f\ufeff]/gu, '').trim();
   let out = '';
-  for (const { segment } of graphemes.segment(text)) {
+  for (const { segment } of graphemes.segment(cleanLine(raw))) {
     if (out.length + segment.length > MOTTO_MAX) break;
     out += segment;
   }
@@ -61,15 +68,16 @@ export interface NameEntry { name: string; address: string; avatar: string; heig
 export class NameIndex {
   private byName = new Map<string, NameEntry>();
   private byAddress = new Map<string, string>();
+  private held = new Map<string, Set<string>>(); // address -> every name it has had
   private readonly chain: Chain;
-  private readonly follower: Follower<{ byName: Map<string, NameEntry>; byAddress: Map<string, string> }>;
+  private readonly follower: Follower<{ byName: Map<string, NameEntry>; byAddress: Map<string, string>; held: Map<string, Set<string>> }>;
 
   constructor(chain: Chain) {
     this.chain = chain;
     this.follower = new Follower(chain, {
-      fresh: () => ({ byName: new Map(), byAddress: new Map() }),
-      get: () => ({ byName: this.byName, byAddress: this.byAddress }),
-      set: (s) => { this.byName = s.byName; this.byAddress = s.byAddress; },
+      fresh: () => ({ byName: new Map(), byAddress: new Map(), held: new Map() }),
+      get: () => ({ byName: this.byName, byAddress: this.byAddress, held: this.held }),
+      set: (s) => { this.byName = s.byName; this.byAddress = s.byAddress; this.held = s.held; },
       apply: (b) => this.apply(b),
     });
   }
@@ -87,6 +95,7 @@ export class NameIndex {
       if (taken && taken.address !== owner) continue;
       const old = this.byAddress.get(owner);
       if (old && old !== claim.name) this.byName.delete(old);
+      this.held.set(owner, (this.held.get(owner) ?? new Set()).add(claim.name));
       this.byName.set(claim.name, { name: claim.name, address: owner, avatar: claim.avatar, height: block.height, txid: txId(tx) });
       this.byAddress.set(owner, claim.name);
     }
@@ -108,13 +117,20 @@ export class NameIndex {
     return n ? this.byName.get(n) : undefined;
   }
 
-  /** A name claim waiting in the mempool from one of `addresses`. */
-  pendingClaim(addresses: Set<string>): { name: string; avatar: string } | null {
+  /** Whether this address holds the name, or ever did. */
+  had(address: string, name: string): boolean {
+    this.sync();
+    return !!this.held.get(address)?.has(name);
+  }
+
+  /** The newest name claim waiting in the mempool from one of `addresses`: the one that will count. */
+  pendingClaim(addresses: Set<string>): { name: string; avatar: string; txid: string } | null {
+    let newest: { tx: Tx; name: string; avatar: string } | null = null;
     for (const tx of this.chain.mempool.values()) {
       const c = parseClaim(tx);
-      if (c && addresses.has(addressFromPublicKey(tx.from))) return c;
+      if (c && addresses.has(addressFromPublicKey(tx.from)) && !(newest && newest.tx.nonce > tx.nonce)) newest = { tx, ...c };
     }
-    return null;
+    return newest && { name: newest.name, avatar: newest.avatar, txid: txId(newest.tx) };
   }
 }
 

@@ -20,6 +20,7 @@ export const WINDOW_MS = 10 * 60_000;
 export const CONFIRMS = 360; // 30 minutes: deep enough that a fork can't take back a block the pool paid out for
 export const PAYOUT_MIN = COIN / 20; // 0.05
 export const PAYOUT_FEE = 10_000; // 0.0001, taken from the payout
+export const PAYOUT_MEMO = 'pool payout';
 export const SHARE_SECONDS = 20;
 export const MIN_SHARE_WORK = 32; // easiest share: about 32 hashes (each check costs the node one hash)
 const MAX_PAYOUTS_PER_ROUND = 10;
@@ -326,7 +327,7 @@ export class Pool {
       }
       const amount = owed - PAYOUT_FEE;
       try {
-        const txid = this.d.pay(to, amount, PAYOUT_FEE, 'pool payout');
+        const txid = this.d.pay(to, amount, PAYOUT_FEE, PAYOUT_MEMO);
         delete this.state.owed[to];
         this.state.payouts.push({ txid, to, amount, at: now, status: 'sent' });
         sent++;
