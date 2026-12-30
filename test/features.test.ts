@@ -5,6 +5,7 @@ import { COIN } from '../src/config.ts';
 import { BURN_ADDRESS } from '../src/crypto.ts';
 import { checkOffer, confirmationsFor, endMemo, MIN_STAMP_SPEND, offerMemo, PerkIndex, useMemo } from '../src/perks.ts';
 import { claimMemo, NAME_PRICE, NameIndex } from '../src/social.ts';
+import { txId } from '../src/tx.ts';
 import { add, cleanupAll, grow, makeBlock, pay, tempChain, who, type Who } from './helpers.ts';
 
 after(cleanupAll);
@@ -59,6 +60,29 @@ describe('@names', () => {
     assert.equal(names.lookup('gone')?.address, a.addr);
     assert.equal(c.tryReorg(structuredClone(grow(other, who().addr, 2)), true).error, undefined);
     assert.equal(names.lookup('gone'), undefined);
+    assert.equal(names.had(a.addr, 'gone'), false, 'a name undone by a fork was never held');
+  });
+
+  test('an address still counts as having held a name after it claims another', () => {
+    const { c, a, b, names } = setup();
+    mine(c, claim(a, 'first', 0));
+    mine(c, claim(a, 'second', 1));
+    assert.equal(names.had(a.addr, 'first'), true);
+    assert.equal(names.had(a.addr, 'second'), true);
+    assert.equal(names.had(b.addr, 'first'), false);
+    mine(c, claim(b, 'first', 0));
+    assert.equal(names.had(a.addr, 'first'), true, 'the old holder still had it');
+    assert.equal(names.had(b.addr, 'first'), true);
+  });
+
+  test('the newest waiting name claim is the one that will count', () => {
+    const { c, a, names } = setup();
+    const early = claim(a, 'early', 0), later = claim(a, 'later', 1);
+    assert.ok(!('error' in c.submitTx(early)));
+    assert.ok(!('error' in c.submitTx(later)));
+    const pending = names.pendingClaim(new Set([a.addr]));
+    assert.equal(pending?.name, 'later');
+    assert.equal(pending?.txid, txId(later));
   });
 });
 
