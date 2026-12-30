@@ -8,7 +8,7 @@ import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { meetsTarget, powHashBytes, serializeHeader } from '../src/block.ts';
 import { POW } from '../src/config.ts';
 import { addressFromPublicKey, derivedKeyPair } from '../src/crypto.ts';
-import { BanList, cleanIp, isPublicIp, RateLimiter } from '../src/netguard.ts';
+import { BanList, cleanIp, isPublicIp, rangeKey, RateLimiter } from '../src/netguard.ts';
 import { PerkIndex } from '../src/perks.ts';
 import { Pocket } from '../src/pocket.ts';
 import { NameIndex } from '../src/social.ts';
@@ -196,6 +196,16 @@ describe('network guards', () => {
     assert.equal(isPublicIp('8.8.8.8'), true);
     assert.equal(isPublicIp('127.0.0.1'), false);
     assert.equal(isPublicIp('fe80::1'), false);
+    assert.equal(isPublicIp('2002:c0a8:0101::1'), false, '6to4 can hide a home IPv4 address');
+    assert.equal(isPublicIp('2001:0:4136:e378:8000:63bf:3fff:fdd2'), false, 'Teredo can hide a home IPv4 address');
+    assert.equal(isPublicIp('2001:db8::1'), false);
+    assert.equal(isPublicIp('2606:4700:4700::1111'), true);
+  });
+
+  test('range keys group addresses that often come from one renter', () => {
+    assert.equal(rangeKey('8.8.8.8'), '8.8');
+    assert.equal(rangeKey('8.8.4.4'), '8.8');
+    assert.equal(rangeKey('2606:4700:4700::1111'), '2606:4700');
   });
 
   test('rate limiter allows a burst, then refuses', () => {
