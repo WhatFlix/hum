@@ -10,9 +10,9 @@
 //   /wallet                      the app (public/pocket/)
 //   /wallet/lib/...              the crypto libraries it runs on, from node_modules
 //   /wallet/api/info             coin name, chain id, height, fee rules
-//   /wallet/api/account?a=...    balance, next nonce, recent payments of one address
+//   /wallet/api/account?a=...    balance, next nonce, recent payments of one address (&ids=: these too, if they are in the chain)
 //   /wallet/api/name?n=...       the address behind an @name
-//   /wallet/api/qr?d=...         a QR code (SVG) for a payment request or address
+//   /wallet/api/qr?d=...         a QR code (SVG) for a payment request (the wallet now draws its own; kept for older copies)
 //   /wallet/api/perks?shop=&a=   a shop's running perks, and how many stamps one customer has
 
 import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -26,7 +26,7 @@ import { ADDRESS_PREFIX, CHAIN_ID, COIN, COINBASE_MATURITY, COIN_NAME, MAX_MEMO_
 import { addressFromPublicKey, isValidAddress } from './crypto.ts';
 import { senderKey, callerIp } from './netguard.ts';
 import type { NameIndex } from './social.ts';
-import type { Perk, PerkIndex } from './perks.ts';
+import { waitTable, type Perk, type PerkIndex } from './perks.ts';
 import type { Pool } from './pool.ts';
 import { COINBASE, txId, type Tx } from './tx.ts';
 
@@ -107,26 +107,46 @@ const TYPES: Record<string, string> = {
 
 /**
  * Strict policy: only this node's own scripts and styles run, and the page only talks back to this node.
- * Memos and @names come from strangers; even if one slipped past escaping, it couldn't run or phone home.
+ * Memos and @names come from strangers; even if one slipped past escaping, it couldn't run or phone home. The last two
+ * rules (Trusted Types) make the browser refuse to turn text into page code or start a script, apart from the miner's own.
  */
 const SECURITY_HEADERS = {
   'content-security-policy':
-    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+    "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types groat",
   'x-content-type-options': 'nosniff',
   'referrer-policy': 'no-referrer',
   'x-frame-options': 'DENY',
+  'permissions-policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), hid=(), display-capture=()', // scanning uses a photo, not the live camera
 };
 
 /**
  * The policy for the wallet's permanent home (a static copy on a web host, which can't send headers, so it goes
  * in a <meta> tag). Same as a node's, except the page talks to whichever node it's connected to, over https.
  */
-const HOSTED_POLICY = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; manifest-src 'self'; base-uri 'none'; form-action 'none'";
+const HOSTED_POLICY = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self' https: http://localhost:* http://127.0.0.1:*; manifest-src 'self'; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types groat";
 
 /**
- * Writes the phone wallet as a static website into `outDir` (emptied first): the wallet's permanent home.
+ * The phone wallet as a static website: every file of the wallet's permanent home, by its path.
  * Its keys are saved with that site's address, so they survive any node's link changing.
  */
+export function pocketSite(): Map<string, Buffer> {
+  const files = new Map<string, Buffer>();
+  for (const name of readdirSync(appDir)) {
+    if (!/^[a-z0-9-]+\.(html|js|css|webmanifest|png)$/.test(name)) continue;
+    let data = readFileSync(join(appDir, name));
+    if (name === 'index.html') {
+      const html = data.toString('utf8');
+      const marked = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="${HOSTED_POLICY}">\n<meta name="groat-hosted" content="${CHAIN_ID}">\n<meta name="referrer" content="no-referrer">`);
+      if (marked === html) throw new Error('index.html has no <meta charset="utf-8"> to anchor the hosted tags');
+      data = Buffer.from(marked);
+    }
+    files.set(name, data);
+  }
+  const libs = loadLibs();
+  for (const [rel, data] of [...libs, ...libLicences(libs.keys())]) files.set(`lib/${rel}`, data);
+  return files;
+}
+/** Writes that website into `outDir` (emptied first). */
 export function buildPocketSite(outDir: string): { files: number; bytes: number } {
   // Only ever empty a folder this function made (it leaves a marker), so a wrong path can't wipe anything else.
   const marker = join(outDir, '.groat-pocket-site');
@@ -143,20 +163,7 @@ export function buildPocketSite(outDir: string): { files: number; bytes: number 
     files++;
     bytes += Buffer.byteLength(data);
   };
-  for (const name of readdirSync(appDir)) {
-    if (!/^[a-z0-9-]+\.(html|js|css|webmanifest|png)$/.test(name)) continue;
-    let data: Buffer | string = readFileSync(join(appDir, name));
-    if (name === 'index.html') {
-      const html = data.toString('utf8');
-      const marked = html.replace('<meta charset="utf-8">', `<meta charset="utf-8">\n<meta http-equiv="Content-Security-Policy" content="${HOSTED_POLICY}">\n<meta name="groat-hosted" content="${CHAIN_ID}">\n<meta name="referrer" content="no-referrer">`);
-      if (marked === html) throw new Error('index.html has no <meta charset="utf-8"> to anchor the hosted tags');
-      data = marked;
-    }
-    put(name, data);
-  }
-  const libs = loadLibs();
-  for (const [rel, data] of libs) put(`lib/${rel}`, data);
-  for (const [rel, data] of libLicences(libs.keys())) put(`lib/${rel}`, data);
+  for (const [rel, data] of pocketSite()) put(rel, data);
   put('.nojekyll', ''); // serve every file as it is (GitHub Pages would otherwise run Jekyll over it)
   writeFileSync(marker, 'Built by Groat (npm run pocket-site). Rebuilding replaces everything in this folder.\n');
   return { files, bytes };
@@ -170,6 +177,8 @@ export class Pocket {
   private readonly perks: PerkIndex;
   /** Set by the server: the height this node must reach before anyone mines on it, or 0. */
   joiningUntil: () => number = () => 0;
+  /** Set by the server: the deepest fork of the last day, and whether so much was just replaced that payments are stopped. */
+  replaced: () => { deepest: number; alarm: boolean } = () => ({ deepest: 0, alarm: false });
   /** Set by the server: tells peers about a block a phone found. */
   onBlockFound: () => void = () => {};
   /** The current work per phone address, reused until the tip changes. */
@@ -235,6 +244,12 @@ export class Pocket {
     seen.set(address, now);
   }
 
+  /** How long to wait for a payment now, and whether a big piece of the chain was just replaced. */
+  private waiting() {
+    const { deepest, alarm } = this.replaced();
+    return { waits: waitTable(deepest), replaced: alarm };
+  }
+
   private api(route: string, url: URL, ip: string): unknown {
     const chain = this.chain;
     switch (route) {
@@ -242,7 +257,7 @@ export class Pocket {
         return {
           coin: COIN_NAME, ticker: TICKER, unit: COIN, chainId: CHAIN_ID, addressPrefix: ADDRESS_PREFIX,
           height: chain.height, tipTime: chain.tip.header.time, blockTime: TARGET_BLOCK_TIME,
-          minFee: MIN_RELAY_FEE, maxMemo: MAX_MEMO_LENGTH, maturity: COINBASE_MATURITY,
+          minFee: MIN_RELAY_FEE, maxMemo: MAX_MEMO_LENGTH, maturity: COINBASE_MATURITY, ...this.waiting(),
         };
       case 'account': {
         const a = url.searchParams.get('a') ?? '';
@@ -254,11 +269,18 @@ export class Pocket {
           const { height, index } = locs.at(i)!;
           history.push(this.view(chain.txAt(height, index)!, height));
         }
+        // Payments the wallet signed itself and asks about by id, also when 50 newer ones have come since.
+        for (const id of (url.searchParams.get('ids') ?? '').split(',').slice(0, 10)) {
+          const l = /^[0-9a-f]{64}$/.test(id) && !history.some((t) => t.txid === id) ? chain.txIndex.get(id) : undefined;
+          const row = l && this.view(chain.txAt(l.height, l.index)!, l.height);
+          if (row && (row.from === a || row.to === a)) history.push(row);
+        }
         const pending = [...chain.mempool.values()]
           .filter((tx) => tx.to === a || addressFromPublicKey(tx.from) === a)
           .map((tx) => this.view(tx));
         const cards = this.perks.cardsFor(a).map(({ perk, have }) => this.perkView(perk, have));
-        return { address: a, name: this.names.nameOf(a)?.name ?? null, balance: acct.balance, maturing: Math.min(acct.balance, chain.maturing(a)), nonce: chain.pendingNonce(a), height: chain.height, pending, history, cards };
+        return {
+          ...this.waiting(), address: a, name: this.names.nameOf(a)?.name ?? null, balance: acct.balance, maturing: Math.min(acct.balance, chain.maturing(a)), nonce: chain.pendingNonce(a), height: chain.height, pending, history, cards };
       }
       case 'perks': {
         const shop = url.searchParams.get('shop') ?? '';

@@ -1,9 +1,10 @@
 // Groat Pocket: a phone wallet whose keys never leave the phone.
 //
-// The recovery phrase's 32 bytes are kept in this browser's storage, encrypted with the PIN
+// The recovery phrase's 32 bytes are kept in this browser's storage, encrypted with the PIN or passphrase
 // (scrypt N=2^15 + AES-256-GCM). They are decrypted only for a moment, to sign a payment or show the
 // words, and never sent anywhere. Keys are made exactly like the PC wallet's (see src/crypto.ts), so the
-// same 24 words work in both. The node this page came from only sees public data and signed payments.
+// same 24 words work in both. The node this page came from only sees public data and signed payments, and nothing it
+// answers is trusted: see safe.js.
 
 import { ml_dsa65 } from './lib/@noble/post-quantum/ml-dsa.js';
 import { hmac } from './lib/@noble/hashes/hmac.js';
@@ -15,6 +16,8 @@ import { wordlist } from './lib/@scure/bip39/wordlists/english.js';
 import { stayAwake } from './awake.js';
 // The number changes with the file, so a phone never pairs this page with an older saved copy of the game.
 import { LIVES, mountGame, paintCoin } from './game.js?v=2';
+import { qrSvg } from './qr.js';
+import { Book, cleanAccount, cleanPerk, cleanText, cleanWork, lockText, nodeSays, ownView, passphraseProblem, pinProblem, RULES } from './safe.js';
 
 const STORE = 'groat.pocket.v1';
 const FEE = 10_000; // 0.0001, the same fee the PC dashboard uses
@@ -22,7 +25,8 @@ const SPKI_PREFIX = hexToBytes('308207b2300b0609608648016503040312038207a100'); 
 const KDF = { N: 2 ** 15, r: 8, p: 1, dkLen: 32 };
 const enc = new TextEncoder();
 
-let info = null; // the node's /wallet/api/info
+let info = null; // this coin's rules (fixed in safe.js), and the height the node reports
+const book = new Book(localStorage, loadStore); // the names and addresses you have paid, and the payments signed here
 let acct = null; // the latest /wallet/api/account for our address
 let online = true;
 let seenTx = null; // txids already shown, to spot new incoming payments
@@ -39,7 +43,7 @@ function h(tag, attrs = {}, ...kids) {
     else if (k === 'class') el.className = v;
     else el.setAttribute(k, v === true ? '' : v);
   }
-  for (const kid of kids.flat()) if (kid !== null && kid !== undefined && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
+  for (const kid of kids.flat(Infinity)) if (kid !== null && kid !== undefined && kid !== false) el.append(kid instanceof Node ? kid : String(kid));
   return el;
 }
 // Line icons, drawn on a 24 by 24 grid.
@@ -145,9 +149,11 @@ function parseAmount(s) {
   return u > 0n && u <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(u) : null;
 }
 /** Every address starts with this. Fixed here, not taken from the node, so a node can't change what an address looks like. */
-const ADDRESS_PREFIX = 'groat';
-const short = (a) => (a.length > 20 ? `${a.slice(0, ADDRESS_PREFIX.length + 6)}…${a.slice(-4)}` : a);
-const tk = () => info?.ticker ?? 'GROAT';
+const ADDRESS_PREFIX = RULES.addressPrefix;
+const short = (a) => (a.length > 20 ? `${a.slice(0, ADDRESS_PREFIX.length + 6)}…${a.slice(-6)}` : a);
+const tk = () => RULES.ticker;
+/** A whole address in groups of four, so two people can read it to each other. */
+const groups = (a) => `${ADDRESS_PREFIX} ${a.slice(ADDRESS_PREFIX.length).match(/.{1,4}/g).join(' ')}`;
 
 function ago(t) {
   if (!t) return 'waiting…';
@@ -197,13 +203,30 @@ function isAddress(a) {
 function loadStore() {
   try { return JSON.parse(localStorage.getItem(STORE) ?? 'null'); } catch { return null; }
 }
-async function saveWallet(entropy, pin) {
+const ownWords = () => loadStore()?.lock === 'words'; // locked with a passphrase, not a PIN
+const lockName = () => (ownWords() ? 'passphrase' : 'PIN');
+const LockName = () => (ownWords() ? 'Passphrase' : 'PIN');
+/** A field for the PIN or passphrase. A passphrase can be shown while you type it. */
+function lockField(words, attrs = {}) {
+  const input = h('input', words
+    ? { class: 'phrase', type: 'password', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', maxlength: '200', ...attrs }
+    : { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '20', ...attrs });
+  const eye = words ? h('button', { class: 'btn', type: 'button', onclick: () => {
+    const hidden = input.getAttribute('type') === 'password';
+    input.setAttribute('type', hidden ? 'text' : 'password');
+    eye.textContent = hidden ? 'Hide' : 'Show';
+  } }, 'Show') : null;
+  return { input, box: words ? h('div', { class: 'row2' }, input, eye) : input };
+}
+async function saveWallet(entropy, pin, lock) {
   const salt = randomBytes(16), iv = randomBytes(12);
-  const key = await scryptAsync(enc.encode(pin), salt, KDF);
+  const key = await scryptAsync(enc.encode(lockText(pin)), salt, KDF);
   const ct = gcm(key, iv).encrypt(entropy);
+  if (toHex(gcm(key, iv).decrypt(ct)) !== toHex(entropy)) throw new Error('this browser could not lock the wallet'); // before the old copy is replaced
   wipe(key);
   const address = addressOf(keyFromEntropy(entropy).spki);
-  const store = { v: 1, address, kdf: { ...KDF, salt: toB64(salt) }, iv: toB64(iv), ct: toB64(ct), created: new Date().toISOString() };
+  const store = { v: 1, lock, address, kdf: { ...KDF, salt: toB64(salt) }, iv: toB64(iv), ct: toB64(ct), created: new Date().toISOString() };
+  if (!loadStore()) book.save(); // from now on it knows every payment made here
   localStorage.setItem(STORE, JSON.stringify(store));
   if (JSON.parse(localStorage.getItem(STORE)).ct !== store.ct) throw new Error('this browser did not save the wallet');
   navigator.storage?.persist?.().catch(() => {}); // ask the browser not to clear it when space runs low
@@ -212,9 +235,13 @@ async function saveWallet(entropy, pin) {
 /** Decrypts the phrase bytes with the PIN; throws "wrong PIN". The caller must wipe() the result. */
 async function unlock(pin) {
   const s = loadStore();
-  const key = await scryptAsync(enc.encode(pin), fromB64(s.kdf.salt), { N: s.kdf.N, r: s.kdf.r, p: s.kdf.p, dkLen: 32 });
+  const key = await scryptAsync(enc.encode(lockText(pin)), fromB64(s.kdf.salt), { N: s.kdf.N, r: s.kdf.r, p: s.kdf.p, dkLen: 32 });
   try {
-    return gcm(key, fromB64(s.iv)).decrypt(fromB64(s.ct));
+    const entropy = gcm(key, fromB64(s.iv)).decrypt(fromB64(s.ct));
+    if (!s.lock && !pinProblem(lockText(pin))) { // made before new PINs needed 8 digits, but this one is fine as it is
+      try { localStorage.setItem(STORE, JSON.stringify({ ...s, lock: 'pin' })); } catch { /* it only stops the reminder */ }
+    }
+    return entropy;
   } catch {
     throw new Error('wrong PIN');
   } finally {
@@ -227,8 +254,7 @@ async function unlock(pin) {
 // marked by <meta name="groat-hosted" content="<chain id>">), it talks to the node you connected it to. The
 // keys live with the page's address, so they stay put when a node's link changes: just reconnect.
 
-const HOME_CHAIN = document.querySelector('meta[name="groat-hosted"]')?.getAttribute('content') || '';
-const HOSTED = !!HOME_CHAIN;
+const HOSTED = !!document.querySelector('meta[name="groat-hosted"]')?.getAttribute('content');
 const NODE_KEY = 'groat.pocket.node';
 let node = HOSTED ? savedNode() : '';
 
@@ -258,16 +284,31 @@ const at = (path) => node + path;
 
 // ---- talking to the node ----------------------------------------------------------------------------
 
-async function get(path) {
-  const r = await fetch(at(path), { cache: 'no-store' });
+/** Ends a request after `ms`, also in older browsers, which have no AbortSignal.timeout. */
+function limit(ms) {
+  if (AbortSignal.timeout) return AbortSignal.timeout(ms);
+  const c = new AbortController();
+  setTimeout(() => c.abort(), ms);
+  return c.signal;
+}
+async function get(path, ms) {
+  const r = await fetch(at(path), { cache: 'no-store', ...(ms ? { signal: limit(ms) } : {}) }).catch((e) => { throw ms ? new Error("the node can't be reached right now") : e; });
   const body = await r.json().catch(() => ({}));
-  if (!r.ok) throw Object.assign(new Error(body.error ?? `the node answered ${r.status}`), { status: r.status });
+  if (!r.ok) throw Object.assign(new Error(body.error ? nodeSays(body.error) : `the node answered ${r.status}`), { status: r.status });
   return body;
 }
-function setOnline(ok) {
+/** The node's word on our own account, checked for sense and against the payments signed here. */
+async function askAccount(address, ms) {
+  const ids = book.asks();
+  const a = cleanAccount(await get(`/wallet/api/account?a=${address}${ids.length ? `&ids=${ids}` : ''}`, ms), address);
+  if (info) Object.assign(info, { waits: a.waits, replaced: a.replaced }); // both can change while the page is open
+  book.settle(a);
+  return a;
+}
+function setOnline(ok, odd = false) {
   online = ok;
   const b = $('netBanner');
-  b.textContent = ok ? '' : HOSTED
+  b.textContent = ok ? '' : odd ? "This node sent numbers that can't be right, so they aren't shown. Your coins and keys are safe. Don't pay anyone until this goes away." : HOSTED
     ? `Can't reach your node (${hostOf(node)}) right now. Your coins and keys are safe. If its link changed, scan its new code: ⚙ → Node → Change node.`
     : "Can't reach the node right now. Your coins and keys are safe; it will update when it's back.";
   b.classList.toggle('hidden', ok);
@@ -276,25 +317,28 @@ async function refresh() {
   const s = loadStore();
   if (!s) return;
   try {
-    const a = await get(`/wallet/api/account?a=${s.address}`);
+    const a = await askAccount(s.address);
     setOnline(true);
     const ids = [...a.pending, ...a.history].map((t) => t.txid);
     if (seenTx) {
       const fresh = [...a.pending, ...a.history].filter((t) => !seenTx.has(t.txid) && t.to === s.address && t.from !== s.address && t.from !== 'coinbase');
-      for (const t of fresh) toast(`Received ${fmt(t.amount)} ${tk()}${t.fromName ? ` from @${t.fromName}` : ''}`, 4000);
+      for (const t of fresh) {
+        const name = book.known(t.from);
+        toast(`${t.height === null ? 'On its way:' : 'Received'} ${fmt(t.amount)} ${tk()}${name ? ` from @${name}` : ''}`, 4000);
+      }
     }
     seenTx = new Set(ids);
     acct = a;
     if (screen === 'home') renderHome();
-  } catch {
-    setOnline(false);
+  } catch (e) {
+    setOnline(false, e.odd);
   }
 }
 function startPolling() {
   clearInterval(pollTimer);
   pollTimer = setInterval(() => { if (!document.hidden) refresh(); }, 5000);
 }
-document.addEventListener('visibilitychange', () => { if (!document.hidden) refresh(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { tellSent(); refresh(); } });
 
 // ---- screens -------------------------------------------------------------------------------------------
 
@@ -332,15 +376,16 @@ function moved() {
   if (way.busy && step() < way.depth) stay();
   else matchHistory();
 }
-/** Undoes a press of the back button: the step it left is still ahead, so nothing needs adding. */
+/** Undoes a press of the back button: the step it left is still ahead, so nothing needs adding. A refused link leaves two steps for one page, and go(0) would reload it. */
 function stay() {
   way.moving = setTimeout(() => { way.moving = 0; }, 1000);
-  history.go(way.depth - step());
+  history.go(way.depth - step() || 1);
 }
 window.addEventListener('popstate', () => {
-  if (!screen) return;
+  if (!screen || linkArrived()) return; // browsers say this for an opened # link too: hashchange deals with it
   if (way.moving) return moved(); // our own doing, not the back button
   if (way.busy) { toast(way.busy); return stay(); }
+  if (way.depth && step() === way.depth) return history.go(-1); // the step a refused link made
   way.leaving = true;
   while (way.back && way.depth > step()) way.back();
   way.leaving = false;
@@ -363,6 +408,12 @@ function iphoneInBrowser() {
   return ios && !standalone;
 }
 
+/** The same words wherever they are shown, so that a page saying anything else stands out. */
+const promises = () => h('div', { class: 'warnbox promises' },
+  h('p', {}, h('b', {}, 'Pocket money only. '), 'Keep larger amounts in the PC wallet: whoever manages to change this page could take what this wallet holds.'),
+  h('p', {}, h('b', {}, 'This page will never ask you to download anything. '), 'If it ever does, close it and phone the person who runs your node.'),
+  h('p', {}, h('b', {}, 'Nobody will ever ask for your 24 words. '), 'Not Groat, not a friend, not a helper. Anyone who asks is trying to take your coins.'));
+
 function welcome() {
   screen = 'welcome';
   $('menuBtn').classList.add('hidden');
@@ -377,7 +428,8 @@ function welcome() {
       h('button', { class: 'btn primary', type: 'button', onclick: () => createStart() }, 'Create a new wallet'),
       h('button', { class: 'btn', type: 'button', onclick: restoreStart }, 'I have 24 words'),
     ),
-    location.protocol === 'https:' ? null : h('div', { class: 'warnbox' }, h('b', {}, 'Pocket money only. '), 'This page reaches your node over plain http, so keep larger amounts in the PC wallet.'),
+    promises(),
+    location.protocol === 'https:' ? null : h('div', { class: 'warnbox' }, h('b', {}, 'Only on Wi-Fi you trust. '), 'This page comes from your node without encryption, so someone on the same Wi-Fi could change it.'),
     HOSTED ? h('div', { class: 'card' },
       h('p', { class: 'small muted' }, 'Connected to the node:'),
       h('div', { class: 'addr-box mono' }, hostOf(node)),
@@ -393,7 +445,7 @@ function createStart(entropy = randomBytes(32)) {
   screen = 'create';
   show(
     head('Your recovery phrase', welcome),
-    h('p', { class: 'muted' }, 'These 24 words are your wallet. If this phone is lost, broken or wiped, they bring every coin back.'),
+    h('p', { class: 'muted' }, 'These 24 words are your wallet. If this phone is lost, broken or wiped, they bring every coin back. Use new words here, not the ones from your PC wallet.'),
     h('div', { class: 'words' }, words.map((w) => h('span', {}, w))),
     h('div', { class: 'warnbox' }, h('b', {}, 'Write them on paper. '), "Don't screenshot, email or save them online. Anyone who sees them can take your coins."),
     h('button', { class: 'btn primary', type: 'button', onclick: () => quiz(entropy, words) }, "I've written them down"),
@@ -428,6 +480,7 @@ function restoreStart() {
   show(
     head('Restore a wallet', welcome),
     h('p', { class: 'muted' }, 'Type your 24 words in order, separated by spaces. A phrase from the PC wallet works too: it gives the same Main address.'),
+    h('div', { class: 'warnbox' }, h('b', {}, 'Only type words you wrote down yourself. '), 'If someone asked you for your words, or sent you these ones, stop here: it is a trick to take your coins.'),
     ta, err,
     h('button', { class: 'btn primary', type: 'button', onclick: () => {
       const phrase = ta.value.trim().toLowerCase().split(/\s+/).join(' ');
@@ -438,20 +491,30 @@ function restoreStart() {
   );
 }
 
-function choosePin(entropy, from, depth) {
+/** A web browser on a computer, where programs can copy a page's storage: only a passphrase is safe enough there. */
+const onComputer = () => !/Android|iPhone|iPad|iPod|Mobile/.test(navigator.userAgent) && !(navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+/** Four words from the same list as recovery phrases: about 17 million million to choose from. */
+function madeUp() {
+  const words = Array.from(crypto.getRandomValues(new Uint16Array(4)), (n) => wordlist[n % 2048]).join(' ');
+  return passphraseProblem(words) ? madeUp() : words; // now and then the same word twice
+}
+
+function choosePin(entropy, from, depth, words = onComputer() || ownWords()) {
   screen = 'pin';
-  const a = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '12' });
-  const b = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'new-password', maxlength: '12' });
+  const again = { autocomplete: 'new-password' };
+  const a = lockField(words, again), b = lockField(words, again);
   const err = h('div', { class: 'err' });
+  const made = h('div', { class: 'addr-box hidden' }), madeNote = h('p', { class: 'small hidden' }, 'Write these four words down, then type them below, twice.');
   const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
-    if (!/^\d{6,12}$/.test(a.value)) return (err.textContent = 'Use 6 to 12 digits.');
-    if (/^(\d)\1+$/.test(a.value) || '0123456789012'.includes(a.value) || '9876543210987'.includes(a.value)) return (err.textContent = 'Too easy to guess. Pick another PIN.');
-    if (a.value !== b.value) return (err.textContent = "The two PINs don't match.");
+    const wrong = words ? passphraseProblem(a.input.value, entropyToMnemonic(entropy, wordlist)) : pinProblem(a.input.value);
+    if (wrong) return (err.textContent = wrong);
+    if (lockText(a.input.value) !== lockText(b.input.value)) return (err.textContent = `The two ${words ? 'passphrases' : 'PINs'} don't match.`);
+    err.textContent = '';
     go.disabled = true;
     go.replaceChildren(h('span', { class: 'spin' }), ' Locking your wallet…');
     way.busy = 'Locking your wallet…';
     try {
-      try { await saveWallet(entropy, a.value); } finally { way.busy = ''; }
+      try { await saveWallet(entropy, a.input.value, words ? 'words' : 'pin'); } finally { way.busy = ''; }
       wipe(entropy);
       seenTx = null;
       toast('Wallet ready');
@@ -464,17 +527,44 @@ function choosePin(entropy, from, depth) {
       err.textContent = `Couldn't save: ${e.message}. Private browsing can block saving.`;
     }
   } }, 'Save');
+  const pick = (w) => { if (w !== words && !way.busy) choosePin(entropy, from, depth, w); };
   show(
-    head('Choose a PIN', from, depth),
-    h('p', { class: 'muted' }, 'You enter it to pay or to see your words. It locks the wallet on this phone; your 24 words still work without it.'),
-    h('label', {}, 'PIN (6 to 12 digits)', a),
-    h('label', {}, 'Same PIN again', b),
+    head(words ? 'Choose a passphrase' : 'Choose a PIN', from, depth),
+    onComputer() ? h('p', { class: 'muted' }, 'This looks like a computer. Other programs on a computer can copy what a web page saves, so here the wallet needs a passphrase, not a PIN.')
+      : h('div', { class: 'seg', role: 'group', 'aria-label': 'PIN or passphrase' },
+        [[false, 'PIN', 'Quick, 8 digits or more'], [true, 'Passphrase', 'Stronger, a few words']].map(([w, name, what]) =>
+          h('button', { type: 'button', class: w === words ? 'on' : '', 'aria-pressed': String(w === words), onclick: () => pick(w) }, h('b', {}, name), h('span', {}, what)))),
+    words ? h('p', { class: 'muted' }, 'You type it to pay or to see your 24 words. Write it on paper too, apart from your 24 words.')
+      : h('div', { class: 'warnbox' }, h('b', {}, 'A PIN only protects against someone picking up your phone. '), 'It does not stop someone who copies what is saved on it. A passphrase does that much better.'),
+    words ? [h('button', { class: 'btn', type: 'button', onclick: () => {
+      made.textContent = madeUp();
+      made.classList.remove('hidden');
+      madeNote.classList.remove('hidden');
+      err.textContent = '';
+    } }, 'Make one up for me (safest)'), made, madeNote] : null,
+    h('label', {}, words ? 'Passphrase (four different words, or at least 16 characters)' : 'PIN (at least 8 digits)', a.box),
+    h('label', {}, words ? 'Same passphrase again' : 'Same PIN again', b.box),
+    h('p', { class: 'small muted' }, 'Use one you use nowhere else. If you forget it, your 24 words still bring the wallet back.'),
     err, go,
   );
-  a.focus();
+  a.input.focus();
 }
 
-function home() {
+// Wallets made before new PINs needed 8 digits keep working. They get an offer now and then, never a demand.
+const LATER_KEY = 'groat.pocket.lockLater';
+function strongerCard(s) {
+  if (s.lock === 'words' || (s.lock && !onComputer()) || Date.now() < Number(localStorage.getItem(LATER_KEY) || 0)) return null;
+  return h('div', { class: 'tipbox' },
+    h('b', {}, 'A stronger lock for this wallet. '),
+    onComputer() ? 'A PIN is too easy to guess for someone who copies files from this computer. A passphrase is much harder.' : 'New PINs now have at least 8 digits, or you can use a passphrase. Your old PIN keeps working if you leave it.',
+    h('div', { class: 'row2 even' },
+      h('button', { class: 'btn', type: 'button', onclick: () => { localStorage.setItem(LATER_KEY, String(Date.now() + 30 * 86_400_000)); home(true); } }, 'Not now'),
+      h('button', { class: 'btn', type: 'button', onclick: () => changeLock() }, 'Make it stronger')));
+}
+const changeLock = () => askPin(ownWords() ? 'Change passphrase' : 'Change PIN', (entropy) => choosePin(entropy, settings, 2));
+
+function home(redraw) {
+  if (redraw === true) homeKey = '';
   screen = 'home';
   $('menuBtn').classList.remove('hidden');
   renderHome();
@@ -483,17 +573,21 @@ function home() {
 function renderHome() {
   const s = loadStore();
   const a = acct && acct.address === s.address ? acct : null;
-  const key = JSON.stringify([a && { ...a, height: 0 }, online, mine.on, Math.floor(Date.now() / 60_000)]);
+  const own = a ? ownView(a, book.sent) : null; // the node's word, less what this phone knows it signed
+  const balance = a ? Math.max(0, a.balance - own.off) : 0;
+  const key = JSON.stringify([a && { ...a, height: 0 }, own, book.paid.size, revealed.size, online, mine.on, Math.floor(Date.now() / 60_000)]);
   if (screen === shown && key === homeKey) return updateMineCard();
   const pendingIn = a ? a.pending.filter((t) => t.to === s.address && t.from !== s.address).reduce((t, x) => t + x.amount, 0) : 0;
-  const list = a ? [...a.pending, ...a.history] : [];
+  const mineIds = new Set(book.sent.map((t) => t.txid));
+  const list = a ? [...a.pending, ...a.history].filter((t, i) => i < 30 || mineIds.has(t.txid)) : []; // your own are never left out
   const y = shown === 'home' ? window.scrollY : 0; // a refresh keeps your place
   show(
     h('section', { class: 'hero' },
       h('button', { class: 'coin-btn', type: 'button', 'aria-label': mine.on ? 'Mining. Open the mining page' : 'Mine on this phone', onclick: mineScreen }, heroCoin(132, mine.on)),
-      a?.name ? h('div', { class: 'name' }, `@${a.name}`) : null,
-      h('div', { class: `amt balance${a && fmt(a.balance).length > 9 ? ' long' : ''}` }, a ? money(a.balance) : '—', h('span', { class: 'tk' }, tk())),
+      a?.name ? h('div', { class: 'name' }, `Your name: @${a.name}`) : null,
+      h('div', { class: `amt balance${a && fmt(balance).length > 9 ? ' long' : ''}` }, a ? money(balance) : '—', h('span', { class: 'tk' }, tk())),
       pendingIn ? h('div', { class: 'pending-note' }, `+${fmt(pendingIn)} arriving in a few seconds`) : null,
+      own?.off ? h('div', { class: 'pending-note out' }, `${fmt(own.off)} already taken off for payments not in a block yet`) : null,
       a?.maturing ? h('div', { class: 'pending-note' }, `${fmt(a.maturing)} just mined, ready to spend within ${maturityMinutes()} minutes`) : null,
       h('button', { class: 'addr', type: 'button', 'aria-label': 'Copy your address', onclick: () => copyText(s.address) }, short(s.address), icon('copy')),
     ),
@@ -501,16 +595,15 @@ function renderHome() {
       h('button', { class: 'btn', type: 'button', onclick: () => receive() }, icon('down'), 'Receive'),
       h('button', { class: 'btn primary', type: 'button', onclick: () => send() }, icon('up'), 'Send'),
     ),
-    a?.cards?.length ? h('section', { class: 'sec' },
-      h('h2', {}, 'Perks'),
-      a.cards.map((c) => perkCard(c)),
-    ) : null,
+    strongerCard(s),
+    a?.cards.length ? perks(a.cards) : null,
     h('section', { class: 'sec' },
       h('h2', {}, 'Activity'),
       !a ? h('p', { class: 'muted' }, online ? 'Loading…' : 'Waiting for the node.')
-        : list.length === 0 ? h('p', { class: 'muted' }, 'Nothing yet. Tap Receive to get paid, or Mine to earn your first.')
-        : list.slice(0, 30).map((t) => txRow(t, s.address)),
+        : list.length + own.hidden.length === 0 ? h('p', { class: 'muted' }, 'Nothing yet. Tap Receive to get paid, or Mine to earn your first.')
+        : [own.hidden.map((t) => txRow({ ...t, from: s.address, time: t.at / 1000 }, s.address)), list.map((t) => txRow(t, s.address))],
     ),
+    h('p', { class: 'small muted center note' }, 'Pocket money only. This page will never ask you to download anything, and nobody will ever ask for your 24 words.'),
   );
   homeKey = key;
   window.scrollTo(0, y);
@@ -597,10 +690,13 @@ function stopMining() {
 // The screen stays on while you mine, but only on the wallet, mining and game pages: anywhere else, such as the page with
 // your 24 words, the phone sleeps and locks as usual.
 const awake = stayAwake(() => mine.on && ['home', 'mine', 'play'].includes(screen), () => updateMineCard());
+const WORKER = new URL('miner-worker.js?v=2', import.meta.url).href;
+// Browsers that support it (Trusted Types) refuse to start any script this rule doesn't pass: only our own miner.
+const scripts = window.trustedTypes?.createPolicy('groat', { createScriptURL: (u) => { if (u !== WORKER) throw new TypeError('not our script'); return u; } });
 function spawnWorkers() {
   for (const w of mine.workers) w.terminate();
   mine.workers = Array.from({ length: threadCount() }, () => {
-    const w = new Worker(new URL('miner-worker.js', import.meta.url));
+    const w = new Worker(scripts ? scripts.createScriptURL(WORKER) : WORKER);
     w.onmessage = (e) => {
       if (e.data.type === 'hashes') { mine.hashes += e.data.n; tune.hashes += e.data.n; }
       if (e.data.type === 'found') submitFound(e.data);
@@ -626,7 +722,7 @@ async function getWork(stopping = false) {
     mine.rates = [...mine.rates, mine.rate].slice(-45);
   }
   try {
-    const w = await get(`/wallet/api/work?a=${s.address}&rate=${stopping ? 0 : Math.round(mine.rate)}${mine.slow ? `&slow=${encodeURIComponent(mine.slow)}` : ''}&cores=${navigator.hardwareConcurrency || 0}&threads=${mine.workers.length}${tune.results.length ? `&tune=${tune.results.join(',')}${tune.on ? '' : ',done'}` : ''}`);
+    const w = cleanWork(await get(`/wallet/api/work?a=${s.address}&rate=${stopping ? 0 : Math.round(mine.rate)}${mine.slow ? `&slow=${encodeURIComponent(mine.slow)}` : ''}&cores=${navigator.hardwareConcurrency || 0}&threads=${mine.workers.length}${tune.results.length ? `&tune=${tune.results.join(',')}${tune.on ? '' : ',done'}` : ''}`));
     setOnline(true);
     mine.waiting = false;
     awake.check(); // it may have been refused before (battery saver)
@@ -654,7 +750,7 @@ async function submitFound(m) {
     const body = await r.json().catch(() => ({}));
     if (r.ok) {
       mine.found++;
-      toast(`⛏ You mined block #${body.height}! +${fmt(reward)} ${tk()}`, 5000);
+      toast(`⛏ You mined block #${Number(body.height) || '?'}! +${fmt(reward)} ${tk()}`, 5000);
       if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(120);
     }
   } catch { /* the next work fetch shows whether the node is reachable */ }
@@ -672,7 +768,7 @@ async function submitShare(m) {
       $('mCoin')?.animate?.([{ filter: 'drop-shadow(0 0 0 #ffd166)' }, { filter: 'drop-shadow(0 0 22px #ffd166)' }, { filter: 'drop-shadow(0 0 0 #ffd166)' }], { duration: 1100 });
       if (body.height) {
         mine.found++;
-        toast(`⛏ Your phone found block #${body.height} for the pool!`, 5000);
+        toast(`⛏ Your phone found block #${Number(body.height) || '?'} for the pool!`, 5000);
         if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(120);
         getWork();
       }
@@ -846,12 +942,24 @@ function playScreen() {
   updateMineCard();
 }
 
+/** Perks come from the node, words and all. Those of shops you've never paid stay hidden until you ask, like strangers' notes. */
+function perks(cards) {
+  const known = cards.filter((c) => book.paid.has(c.shop)), others = cards.filter((c) => !known.includes(c));
+  return h('section', { class: 'sec' },
+    h('h2', {}, 'Perks'),
+    known.map(perkCard),
+    !others.length ? null : !revealed.has('perks') ? h('button', { class: 'hid', type: 'button', onclick: () => { revealed.add('perks'); home(true); } }, 'A shop you have not paid from this phone has a perk. Tap to read')
+      : [h('p', { class: 'small caution' }, 'From shops you have not paid from this phone. Groat never sends updates, links or help in a perk.'), others.map(perkCard)]);
+}
+/** What a shop wrote about its perk, always as the shop's words. */
+const theySay = (c) => (c.reward ? [h('span', {}, 'The shop says: '), h('q', { dir: 'auto' }, c.reward)] : 'The shop gives no plain description.');
+const shopName = (c) => (book.known(c.shop) ? `@${book.known(c.shop)}` : short(c.shop));
 function perkCard(c) {
   const full = c.have >= c.stamps;
   const dots = Array.from({ length: c.stamps }, (_, i) => h('i', { class: i < Math.min(c.have, c.stamps) ? 'on' : '' }));
   return h('div', { class: `perkcard${full ? ' full' : ''}` },
     h('div', { class: 'top' },
-      h('div', {}, h('div', { class: 'rw' }, c.reward), h('div', { class: 'muted small' }, `${c.shopAvatar ?? '🏪'} ${c.shopName ? '@' + c.shopName : short(c.shop)}`)),
+      h('div', {}, h('div', { class: 'rw' }, `${c.shopAvatar ?? '🏪'} Perk at ${shopName(c)}`), h('div', { class: 'muted small' }, theySay(c))),
       full ? h('button', { class: 'btn primary sm', type: 'button', onclick: () => usePerk(c) }, 'Use') : h('div', { class: 'muted small' }, `${c.have}/${c.stamps}`),
     ),
     h('div', { class: 'stamps' }, dots),
@@ -861,25 +969,44 @@ function perkCard(c) {
 
 // Using a perk: a tiny payment to the shop with the note "perk use <id>", which its till shows to the staff.
 function usePerk(c) {
-  confirmPay({ to: c.shop, name: c.shopName, amount: 1, memo: `perk use ${c.id}`, perk: c });
+  confirmPay({ to: c.shop, name: book.known(c.shop), amount: 1, memo: `perk use ${c.id}`, perk: c });
 }
 
 function shownMemo(memo) {
   if (/^perk use /.test(memo)) return '🎟️ Used a perk';
   if (/^perk (new|end) /.test(memo)) return '🎟️ Perk update';
-  return memo;
+  if (memo === 'pool payout') return 'Pool payout';
+  return '';
+}
+/** " since 26 December" if the list of who you paid is younger than the wallet, or `else_`. */
+const sinceThen = (else_ = '') => (book.since ? ` since ${new Date(book.since).toLocaleDateString('en-GB', { day: 'numeric', month: 'long' })}` : else_);
+const revealed = new Set(); // hidden notes you've tapped to read
+/** The note on a payment. One you didn't write here, or from someone never paid from here, stays hidden until you ask: anyone can write anything there. */
+function noteLine(t, me) {
+  if (t.state) return h('div', { class: 'memo open' }, h('small', {}, {
+    count: "This node doesn't show it. It can still arrive, so count it as paid.",
+    refused: `${t.refused ? "The node said it didn't take it" : "This node doesn't show it"}, so it is not taken off your balance. It could still arrive.`,
+    replaced: "By this node's list another payment took its place, perhaps from another device with your 24 words, so it is not taken off your balance.",
+    off: 'You said it never arrived, so it is not taken off your balance. It still could.',
+  }[t.state]), t.state === 'count' ? h('button', { class: 'hid', type: 'button', onclick: () => { book.neverCame(t.txid); home(true); } }, 'It never arrived: stop counting it') : null);
+  const fixed = shownMemo(t.memo), mine = t.from === me;
+  if (fixed || !t.memo) return h('div', { class: 'memo' }, fixed || (t.height === null ? 'Confirming…' : ''));
+  if (mine ? book.sent.some((s) => s.txid === t.txid && s.memo === t.memo) : book.paid.has(t.from)) return h('div', { class: 'memo', dir: 'auto' }, t.memo);
+  const old = mine && book.before(t.time);
+  if (!revealed.has(t.txid)) return h('button', { class: 'memo hid', type: 'button', onclick: () => { revealed.add(t.txid); home(true); } }, old ? 'Note from before this wallet kept its own list. Tap to read' : mine ? 'Note hidden: it was not written on this phone. Tap to read' : `Note hidden: you have not paid them from this phone${sinceThen()}. Tap to read`);
+  return h('div', { class: 'memo open' }, h('div', { dir: 'auto' }, t.memo), h('small', {}, `${old ? "From before this wallet kept its own list, so it can't tell if you wrote it." : mine ? 'Not written on this phone.' : `From someone you have not paid from this phone${sinceThen()}.`} Groat never sends updates, links or help in a note.`));
 }
 
 function txRow(t, me) {
   const incoming = t.to === me && t.from !== me;
   const self = t.to === me && t.from === me;
   const other = incoming ? t.from : t.to;
-  const otherName = incoming ? t.fromName : t.toName;
-  const who = t.from === 'coinbase' ? 'Mining reward' : self ? 'To yourself' : otherName ? `@${otherName}` : short(other);
+  const claimed = book.nameFor(other, incoming ? t.fromName : t.toName); // the node's word, or the stranger's
+  const who = t.from === 'coinbase' ? 'Mining reward' : self ? 'To yourself' : book.known(other) ? `@${book.known(other)}` : claimed ? (incoming ? `calls itself @${claimed}` : `@${claimed} (not checked)`) : short(other);
   const amount = incoming ? t.amount : -(t.amount + t.fee);
   return h('div', { class: 'tx' },
     h('div', { class: `dot${incoming ? ' in' : ''}` }, icon(t.from === 'coinbase' ? 'mine' : incoming ? 'down' : 'up')),
-    h('div', { class: 'mid' }, h('div', { class: 'who' }, who), h('div', { class: 'memo' }, shownMemo(t.memo) || (t.height === null ? 'Confirming…' : ''))),
+    h('div', { class: 'mid' }, h('div', { class: 'who' }, who), noteLine(t, me)),
     h('div', { class: `val ${incoming ? 'in' : 'out'}` }, `${amount > 0 ? '+' : ''}${fmt(amount)}`, h('small', {}, ago(t.time))),
   );
 }
@@ -892,21 +1019,16 @@ function receive() {
   const amt = h('input', { inputmode: 'decimal', placeholder: 'Optional', autocomplete: 'off' });
   const memo = h('input', { maxlength: String(info.maxMemo), placeholder: 'Optional, e.g. Coffee', autocomplete: 'off' });
   const note = h('p', { class: 'center muted small' });
-  let current = '';
-  const draw = async () => {
+  let picture = '';
+  const draw = () => {
     const units = parseAmount(amt.value);
     const q = new URLSearchParams();
     if (units) q.set('amount', fmt(units).replace(/,/g, ''));
     if (memo.value.trim()) q.set('memo', memo.value.trim());
     const text = `groat:${s.address}${q.toString() ? '?' + q : ''}`;
-    current = text;
     note.textContent = units ? `Asking for ${fmt(units)} ${tk()}${memo.value.trim() ? ` for "${memo.value.trim()}"` : ''}` : amt.value.trim() ? 'That isn\'t an amount. Type it like 0.5' : 'Anyone can scan this to pay you.';
-    try {
-      const { svg } = await get(`/wallet/api/qr?d=${encodeURIComponent(text)}`);
-      if (current === text) img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
-    } catch { // offline: the address below still works, but an older picture would ask for the wrong amount
-      if (current === text) img.removeAttribute('src');
-    }
+    if (picture) URL.revokeObjectURL(picture);
+    img.src = picture = URL.createObjectURL(new Blob([qrSvg(text)], { type: 'image/svg+xml' })); // drawn here: a node could draw its own address
   };
   let t = 0;
   const later = () => { clearTimeout(t); t = setTimeout(draw, 300); };
@@ -916,7 +1038,7 @@ function receive() {
     head('Receive', home),
     h('div', { class: 'card' },
       img, note,
-      h('div', { class: 'addr-box mono' }, s.address),
+      h('div', { class: 'addr-box mono groups' }, groups(s.address)),
       h('button', { class: 'btn', type: 'button', onclick: () => copyText(s.address) }, 'Copy address'),
     ),
     h('div', { class: 'card' },
@@ -935,14 +1057,14 @@ function parseRequest(text) {
   if (m && isAddress(m[1].toLowerCase())) {
     const q = new URLSearchParams(m[2] ?? '');
     const units = parseAmount(q.get('amount'));
-    return { to: m[1].toLowerCase(), amount: units ? fmt(units).replace(/,/g, '') : '', memo: (q.get('memo') ?? '').slice(0, info.maxMemo) };
+    return { to: m[1].toLowerCase(), amount: units ? fmt(units).replace(/,/g, '') : '', memo: cleanText(q.get('memo') ?? '', info.maxMemo) };
   }
   if (/^@?[a-z0-9_]{3,15}$/i.test(text)) return { to: text.startsWith('@') ? text : `@${text}`, amount: '', memo: '' };
   return null;
 }
 
 // Scan: a photo of the QR code (works on plain http, where live camera access is blocked).
-let scanFor = 'pay'; // what the next photo of a QR code is for: a payment, or (permanent home) a node's code
+let scanFor = 'pay'; // what the next photo of a QR code is for: a payment, (permanent home) a node's code, or a function to hand the address to
 function scan(purpose = 'pay') {
   scanFor = purpose;
   const f = $('scanFile');
@@ -964,10 +1086,15 @@ $('scanFile').addEventListener('change', async (e) => {
       if (way.page !== here) return $('toast').classList.add('hidden'); // you went back meanwhile
       if (!works) return toast(`${hostOf(n)} isn't answering right now. Is the PC running it on?`, 5000);
       $('toast').classList.add('hidden');
-      setNode(n);
-      return start();
+      return confirmNode(n);
     }
     const req = parseRequest(text);
+    if (typeof scanFor === 'function') {
+      if (way.page !== here) return;
+      if (!req || !isAddress(req.to)) return toast(text ? "That code has no Groat address in it. Ask them to open Receive and show you that code." : 'No QR code found. Try again, closer and in focus.', 5000);
+      $('toast').classList.add('hidden');
+      return scanFor(req.to);
+    }
     if (!req) return toast(text ? "That QR code isn't a Groat payment request." : 'No QR code found. Try again, closer and in focus.', 4000);
     $('toast').classList.add('hidden');
     send(req);
@@ -1012,16 +1139,21 @@ function send(prefill = {}) {
     let dest = to.value.trim(), name = null;
     if (!dest) return (err.textContent = 'Who are you paying?');
     if (/^@?[a-z0-9_]{3,15}$/i.test(dest) && !dest.toLowerCase().startsWith(ADDRESS_PREFIX)) {
-      try { const r = await get(`/wallet/api/name?n=${encodeURIComponent(dest.replace(/^@/, '').toLowerCase())}`); name = r.name; dest = r.address; }
-      catch (e) { return (err.textContent = e.message); }
+      const asked = dest.replace(/^@/, '').toLowerCase();
+      try { const r = await get(`/wallet/api/name?n=${encodeURIComponent(asked)}`); name = asked; dest = String(r.address); }
+      catch (e) { return (err.textContent = e.status === 404 ? `Your node says nobody has claimed @${asked}.` : "Couldn't look up that name. Check the connection and try again."); }
+      if (!isAddress(dest)) return (err.textContent = `Your node gave no proper address for @${asked}. Ask them for their code instead.`);
       if (way.page !== here) return; // you went back meanwhile
     } else {
-      dest = dest.toLowerCase().replace(/^groat:/, '').split('?')[0];
+      dest = dest.toLowerCase().replace(/^groat:/, '').split('?')[0].replace(/\s/g, '');
       if (!isAddress(dest)) return (err.textContent = "That address isn't right: check for a typo (the last characters are a checksum).");
     }
     if (dest === s.address) return (err.textContent = "That's your own address.");
     if (bal !== null && units + FEE > bal) return (err.textContent = `Not enough: you can spend ${fmt(bal)} ${tk()} and this needs ${fmt(units + FEE)} with the fee.`);
-    confirmPay({ to: dest, name, amount: units, memo: memo.value.trim().slice(0, info.maxMemo) });
+    const p = { to: dest, name, amount: units, memo: cleanText(memo.value, info.maxMemo) };
+    const before = name && book.names.get(name);
+    if (before && before !== dest) return nameMoved(p, before);
+    confirmPay(p);
   } }, 'Next');
   show(
     head('Send', home),
@@ -1036,72 +1168,175 @@ function send(prefill = {}) {
   (prefill.to ? amt : to).focus();
 }
 
-/** What can be spent now: coins mined in the last few minutes have to wait (older nodes don't report any). */
-const spendable = (a) => a.balance - (a.maturing ?? 0);
+/** What can be spent now: coins mined in the last few minutes have to wait, and payments not in a block yet have used theirs. */
+const spendable = (a) => Math.max(0, a.balance - a.maturing - ownView(a, []).waiting);
 const maturityMinutes = () => Math.ceil(((info?.maturity ?? 100) * (info?.blockTime ?? 5)) / 60);
 
 const UNSURE = 'The payment may still go through, so check Activity before paying again.';
-/** True if the answer was lost on the way (a dropped connection, or a tunnel's own error page): the node may have the payment. */
-const answerLost = (e) => e instanceof TypeError || /^the node answered 5\d\d$/.test(e.message);
+const AGAIN = 'Trying again here sends this same payment once more. A second one is never signed without asking you.';
 const PAY_WAIT = 20_000; // how long a payment being sent holds the page
+const goBackToSend = (p) => () => send({ to: p.name ? `@${p.name}` : p.to, amount: fmt(p.amount).replace(/,/g, ''), memo: p.memo });
+
+/** A name you've paid before now leads to another address: someone else may have taken it, or the node may be lying. */
+function nameMoved(p, before) {
+  screen = 'moved';
+  const box = h('input', { placeholder: 'groat…', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false' });
+  const err = h('div', { class: 'err' });
+  const given = (address) => {
+    if (!isAddress(address)) return (err.textContent = "That isn't a whole Groat address. It starts with groat and is 77 characters long.");
+    if (address === loadStore().address) return (err.textContent = "That's your own address.");
+    if (address === p.to) return confirmPay({ ...p, checked: true });
+    confirmPay({ ...p, to: address, name: null, note: address === before ? `This is the address you paid as @${p.name} before.` : `This is neither the old nor the new address of @${p.name}. Pay it only if they gave it to you themselves.` });
+  };
+  show(
+    head('Stop: check this name', goBackToSend(p), 2),
+    h('div', { class: 'stopbox', role: 'alert' },
+      h('h2', {}, `@${p.name} now points somewhere else`),
+      h('p', {}, 'It is not the address you paid last time. They may have moved, someone else may have taken the name, or this node may be trying to trick you.')),
+    h('div', { class: 'card' },
+      h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Last time'), h('span', { class: 'mono' }, short(before))),
+      h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Now'), h('span', { class: 'mono' }, short(p.to)))),
+    h('p', {}, `Get the address from @${p.name} yourself: in person, or by phoning a number you already have. They open Receive on their phone to show it.`),
+    h('button', { class: 'btn primary', type: 'button', onclick: () => scan(given) }, icon('scan'), 'Scan their code'),
+    h('label', { class: 'or' }, 'Or paste the whole address they gave you', box),
+    err,
+    h('button', { class: 'btn gap', type: 'button', onclick: () => given(box.value.replace(/\s/g, '').toLowerCase().replace(/^groat:/, '').split('?')[0]) }, 'Use this address'),
+    h('button', { class: 'btn danger', type: 'button', onclick: home }, "Don't pay"),
+  );
+}
+
+const TAIL = 8; // characters of a new payee's address to check with them, and four more from a place this phone picks:
+// an address made to share the end alone takes hours of computing, and nobody can know the other place beforehand.
+function askPlace(address) {
+  const hex = address.slice(ADDRESS_PREFIX.length), places = Array.from({ length: 15 }, (_, i) => 4 * (i + 1));
+  const clear = places.filter((i) => hex.indexOf(hex.slice(i - 4, i)) === i - 4 && hex.lastIndexOf(hex.slice(i - 4, i)) === i - 4);
+  const from = clear.length ? clear : places, i = from[crypto.getRandomValues(new Uint32Array(1))[0] % from.length];
+  return { after: hex.slice(i - 4, i), four: hex.slice(i, i + 4), dots: ADDRESS_PREFIX + hex.slice(0, i) + '••••' + hex.slice(i + 4, -TAIL) + '•'.repeat(TAIL) };
+}
+const paidOut = (t) => `${fmt(t.amount)} ${tk()} to ${book.known(t.to) ? `@${book.known(t.to)}` : short(t.to)}`;
+/** What to say before a payment is signed while others are open. `shown`: the ids the node lists now. `tx`: the new one's id and number. */
+function aboutOpen(open, shown, tx) {
+  const many = open.length > 1, same = open.find((t) => t.txid === tx.txid);
+  const each = open.map((t) => paidOut(t) + (shown.has(t.txid) ? ' (this node now shows it as sent)' : t.sent ? " (you were told it was sent, but this node doesn't count it)" : ''));
+  if (same && !many) return [h('b', {}, 'This is the same payment again. '), `You already signed ${each[0]}. This sends that same payment once more, and it can only arrive once. To pay a second time, go back and wait until the first one has arrived.`];
+  const one = same ? ` Your ${paidOut(same)} is this same payment: it goes out once more, but can only arrive once.` : open.some((t) => t.nonce === tx.nonce) ? ' Or only one: this node gave two of them the same number, so ask before you count each as paid.' : '';
+  return [h('b', {}, 'Not signed yet: this could pay twice. '), `You already signed ${each.join(', and ')}. ${many ? 'They' : 'It'} may still arrive, whatever this node says. If you pay this as well, ${many ? 'all of them' : 'both'} may arrive.${one} If you don't want that, go back, and ask the person you paid or look on another node first.`];
+}
+const REPLACED = 'A big piece of the chain was just replaced, so payments may be undone. Ask each other before you pay or hand anything over.';
+/** How long the payee had better wait, for more than small change. (Older nodes don't say.) */
+function waitNote(amount) {
+  const blocks = (info.waits ?? []).find((w) => w.upTo === null || amount <= w.upTo)?.blocks ?? 1;
+  const s = blocks * info.blockTime;
+  return blocks > 1 ? ` For this amount, the other person should wait about ${s < 60 ? `${s} seconds` : `${+(s / 60).toFixed(1)} minutes`} before handing anything over.` : '';
+}
 function confirmPay(p) {
   screen = 'confirm';
-  const pin = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12' });
-  const err = h('div', { class: 'err' });
+  p.yes = p.goOn = null;
+  const { input: pin, box: pinBox } = lockField(ownWords());
+  const label = () => (p.goOn ?? (p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`));
+  // The node looks names up. The first time, only the payee can say that the address is really theirs.
+  const unchecked = () => p.name && !p.perk && !p.checked && book.names.get(p.name) !== p.to;
+  const tail = unchecked() ? h('input', { class: 'mono', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', maxlength: '12', placeholder: 'e.g. 3fa92c07' }) : null;
+  const place = tail && askPlace(p.to), middle = tail && h('input', { class: 'mono', autocomplete: 'off', autocapitalize: 'none', spellcheck: 'false', maxlength: '8', placeholder: 'e.g. 5b1e' });
+  const like = book.lookalike(p.to);
+  const before = book.open(); // said here already, so that the question after pressing Pay is no surprise
+  const firstTime = !p.perk && !book.paid.has(p.to);
+  const err = h('div', { class: 'err' }), ask = h('div', {});
   const pay = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
-    if (!pin.value) return (err.textContent = 'Enter your PIN to pay.');
+    if (unchecked()) {
+      const typed = tail.value.toLowerCase().replace(/[^0-9a-z]/g, ''), four = middle.value.toLowerCase().replace(/[^0-9a-z]/g, '');
+      if (!typed) return (err.textContent = `First ask @${p.name} for the last ${TAIL} characters of their address.`);
+      if (typed !== p.to.slice(-TAIL)) return (err.textContent = `Those aren't the last ${TAIL} characters of this address. Check with them once more. If they still differ, don't pay: scan their code instead.`);
+      if (four !== place.four) return (err.textContent = `Now ask @${p.name} for the four characters that come right after ${place.after}. If theirs differ, or they can't find ${place.after}, don't pay: scan their code instead.`);
+    }
+    if (!pin.value) return (err.textContent = `Enter your ${lockName()} to pay.`);
+    const yes = p.yes; // counts for this press and the payments named above it, never later
+    p.yes = p.goOn = null;
+    ask.replaceChildren();
     pay.disabled = true;
     pay.replaceChildren(h('span', { class: 'spin' }), ' Signing…');
     err.textContent = '';
     way.busy = 'Sending your payment. One moment…'; // leaving now could end in paying twice
-    const here = way.page;
+    const here = way.page, began = Date.now();
+    let late = false;
     const slow = setTimeout(() => {
+      late = true;
       way.busy = '';
       err.textContent = `No answer from the node yet. ${UNSURE}`;
     }, PAY_WAIT);
+    const tooLate = () => late || way.page !== here || Date.now() - began > PAY_WAIT; // a phone that slept stops the timer too
     const answered = () => { clearTimeout(slow); if (way.page === here) way.busy = ''; };
     try {
-      const txid = await signAndSend(p, pin.value);
+      const txid = await signAndSend(p, pin.value, yes, tooLate);
       answered();
       pin.value = '';
       if (way.page !== here) { toast(`Your payment of ${fmt(p.amount)} ${tk()} was sent`, 5000); return void refresh(); }
       done(p, txid);
     } catch (e) {
       answered();
-      if (way.page !== here) return toast(answerLost(e) ? `No answer about your payment of ${fmt(p.amount)} ${tk()}. ${UNSURE}` : `Your payment of ${fmt(p.amount)} ${tk()} wasn't sent: ${e.message}`, 8000);
-      pay.disabled = false;
-      pay.textContent = p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`;
-      err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : answerLost(e) ? `The connection dropped. ${UNSURE}` : `Not sent: ${e.message}`;
+      if (way.page !== here) return toast(e.lost ? `No answer about your payment of ${fmt(p.amount)} ${tk()}. ${UNSURE}` : `Your payment of ${fmt(p.amount)} ${tk()} ${e.refused ? `may not have gone through: ${e.message}. ${UNSURE}` : `wasn't sent${e.open ? '. Try again to see why.' : `: ${e.message}`}`}`, 8000);
+      if (e.open) {
+        p.yes = keyOf(e.open, e.tx.txid);
+        p.goOn = e.open.every((t) => t.txid === e.tx.txid) ? 'Send it once more' : 'Pay this as well';
+        ask.replaceChildren(h('div', { class: 'stopbox', role: 'alert' }, aboutOpen(e.open, e.shown, e.tx)));
+        setTimeout(() => { pay.disabled = false; }, 1200); // so that a second tap on Pay can't be the yes
+      } else pay.disabled = false;
+      pay.textContent = label();
+      err.textContent = e.open ? '' : e.message === 'wrong PIN' ? `Wrong ${lockName()}.` : e.lost ? `No clear answer came back. ${UNSURE} ${AGAIN}`
+        : e.refused ? `The node says it didn't take it: ${e.message}. It may still arrive. ${AGAIN}` : `Not sent: ${e.message}.`;
       if (e.message === 'wrong PIN') { pin.value = ''; pin.focus(); }
     }
-  } }, p.perk ? 'Use perk' : `Pay ${fmt(p.amount)} ${tk()}`);
+  } }, label());
   const stampNote = h('div', {});
   if (!p.perk) {
     get(`/wallet/api/perks?shop=${p.to}&a=${loadStore().address}`).then((r) => {
-      const earns = r.perks.filter((x) => p.amount >= x.min);
-      if (earns.length) stampNote.replaceChildren(h('div', { class: 'stamp-note' }, earns.map((x) => h('div', {}, `🎟️ Earns a stamp: ${x.reward} (${Math.min(x.have + 1, x.stamps)}/${x.stamps})`))));
+      const earns = (Array.isArray(r.perks) ? r.perks.slice(0, 5) : []).map(cleanPerk).filter((x) => x?.shop === p.to && p.amount >= x.min);
+      if (earns.length) stampNote.replaceChildren(h('div', { class: 'stamp-note' }, earns.map((x) => h('div', {}, `🎟️ Earns a stamp (${Math.min(x.have + 1, x.stamps)} of ${x.stamps})`))));
     }).catch(() => {});
   }
   show(
-    head(p.perk ? 'Use a perk' : 'Check and pay', p.perk ? home : () => send({ to: p.name ? `@${p.name}` : p.to, amount: fmt(p.amount).replace(/,/g, ''), memo: p.memo }), p.perk ? 1 : 2),
-    p.perk ? h('div', { class: 'big-total' }, `🎟️ ${p.perk.reward}`) : h('div', { class: 'big-total' }, `${fmt(p.amount)} ${tk()}`),
-    p.perk ? h('p', { class: 'muted small center' }, `Uses your full card at ${p.name ? '@' + p.name : 'this shop'}. Show the next screen at the counter; the till shows it too.`) : stampNote,
+    head(p.perk ? 'Use a perk' : 'Check and pay', p.perk ? home : goBackToSend(p), p.perk ? 1 : 2),
+    p.perk ? h('div', { class: 'big-total' }, '🎟️ Use your full card') : h('div', { class: 'big-total' }, `${fmt(p.amount)} ${tk()}`),
+    p.perk ? h('p', { class: 'muted small center' }, theySay(p.perk)) : null,
+    p.perk ? h('p', { class: 'muted small center' }, `This is a tiny payment of ${fmt(p.amount)} ${tk()} to the address below. Show the next screen at the counter; the till shows it too.`) : stampNote,
     h('div', { class: 'card' },
-      h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'To'), h('span', {}, p.name ? `@${p.name}` : '', p.name ? h('br') : null, h('span', { class: 'mono' }, short(p.to)))),
-      // A name is looked up by the node: show the whole address it gave, so it can be checked against the payee's screen.
-      p.name ? h('div', { class: 'addr-box mono small' }, p.to) : null,
-      p.memo && !p.perk ? h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Note'), h('span', {}, p.memo)) : null,
+      h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'To'), h('span', {}, p.name ? `@${p.name}` : '', p.name && !tail ? h('br') : null, tail ? null : h('span', { class: 'mono' }, short(p.to)))),
+      // A name is looked up by the node: the first time, the end of the address it gave must come from the payee.
+      h('div', { class: 'addr-box mono small groups' }, groups(tail ? place.dots : p.to)),
+      p.memo && !p.perk ? h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Note'), h('span', { dir: 'auto' }, p.memo)) : null,
       h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Network fee'), h('span', {}, `${fmt(FEE)} ${tk()}`)),
       h('div', { class: 'sheet-row' }, h('span', { class: 'muted' }, 'Total'), h('span', {}, h('b', {}, `${fmt(p.amount + FEE)} ${tk()}`))),
     ),
-    h('p', { class: 'small muted' }, 'Payments are final: nobody can reverse them. Check the name or the last characters of the address.'),
-    h('label', {}, 'PIN', pin),
-    err, pay,
+    info.replaced ? h('div', { class: 'warnbox' }, REPLACED) : null,
+    like ? h('div', { class: 'stopbox', role: 'alert' }, h('b', {}, 'This is not an address you have paid before. '), `It only looks like one of them (${short(like)}). Copying it from the wrong place is a known trick, so check every character with the person you are paying.`) : null,
+    p.note ? h('div', { class: 'warnbox' }, p.note) : null,
+    before.length ? h('p', { class: 'small muted' }, `You already signed ${before.map(paidOut).join(', and ')}, which may still arrive, whatever the node said.`) : null,
+    tail ? h('div', { class: 'card' },
+      h('b', {}, `Check @${p.name} once`),
+      h('p', { class: 'small muted' }, `The wallet remembers who you pay, so it asks this once for each name. Ask them to read you two parts of their address, the ones shown as dots here. (On a phone, their address is under Receive.) If they don't fit, this node gave you someone else's address. For anything more than pocket money, scan their code instead.`),
+      h('label', {}, `Last ${TAIL} characters`, tail),
+      h('label', {}, `The four right after ${place.after}`, middle),
+      h('button', { class: 'btn', type: 'button', onclick: () => scan((address) => (address === p.to ? confirmPay({ ...p, checked: true }) : void (err.textContent = `That code is a different address from the one this node gives for @${p.name}. Don't pay the name. To pay the code, go back and scan it from the start.`))) }, icon('scan'), 'Or scan their code')) : null,
+    p.checked ? h('p', { class: 'small ok' }, `The address matches the one you got from @${p.name}.`) : null,
+    h('p', { class: 'small muted' }, `${firstTime && !tail && !p.checked && !like ? `You have not paid this address from this phone${sinceThen(' before')}. ` : ''}Payments are final: nobody can reverse them. Check the name or the last characters of the address.`),
+    h('label', {}, LockName(), pinBox),
+    err, ask, pay,
   );
-  pin.focus();
+  (tail ?? pin).focus();
 }
 
-async function signAndSend(p, pin) {
+/** One payment at a time, also between open tabs, where the browser can do that. Without it, or when the other tab hangs, the second one finds the first still open and asks. */
+async function inTurn(work) {
+  let going = null;
+  try {
+    await navigator.locks?.request('groat.pay', { signal: limit(20_000) }, () => {
+      going = work();
+      return Promise.race([going.catch(() => {}), new Promise((r) => setTimeout(r, 15_000))]);
+    });
+  } catch { /* no turn came */ }
+  return going ?? work();
+}
+async function signAndSend(p, pin, yes, tooLate) {
   const entropy = await unlock(pin);
   let key;
   try {
@@ -1110,42 +1345,78 @@ async function signAndSend(p, pin) {
     wipe(entropy);
   }
   try {
-    const s = loadStore();
-    if (addressOf(key.spki) !== s.address) throw new Error("this wallet's keys don't match its address");
-    const a = await get(`/wallet/api/account?a=${s.address}`); // fresh nonce, counting payments still waiting
-    if (spendable(a) < p.amount + FEE) throw new Error(`not enough ${tk()}: you can spend ${fmt(spendable(a))}${a.maturing ? ` now, and ${fmt(a.maturing)} more once it's ${maturityMinutes()} minutes old` : ''}`);
-    const tx = { from: toB64(key.spki), to: p.to, amount: p.amount, fee: FEE, nonce: a.nonce, memo: p.memo };
-    const payload = enc.encode(JSON.stringify([info.chainId, tx.from, tx.to, tx.amount, tx.fee, tx.nonce, tx.memo]));
-    tx.sig = toB64(ml_dsa65.sign(payload, key.secretKey));
-    const r = await fetch(at('/p2p/tx'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tx }) });
-    const body = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(body.error ?? `the node answered ${r.status}`);
-    return toHex(sha256(payload));
+    return await inTurn(() => sendWith(key, p, yes, tooLate));
   } finally {
     wipe(key.secretKey);
   }
 }
+/** What a yes was for: these open payments, and whether the new one is one of them once more. */
+const keyOf = (open, txid) => open.map((t) => (t.txid === txid ? 'same ' : '') + t.txid).join();
+async function sendWith(key, p, yes, tooLate) {
+  const s = loadStore();
+  if (addressOf(key.spki) !== s.address) throw new Error("this wallet's keys don't match its address");
+  const a = acct = await askAccount(s.address, 15_000); // the next number, counting payments still waiting
+  const shown = new Set([...a.pending, ...a.history].map((t) => t.txid));
+  if (shown.has(p.txid)) return p.txid; // this very payment did arrive
+  if (tooLate()) throw new Error('it took too long, so this try was stopped before signing'); // you may have paid another way by now
+  if (spendable(a) < p.amount + FEE) throw new Error(`not enough ${tk()}: you can spend ${fmt(spendable(a))}${a.maturing ? ` now, and ${fmt(a.maturing)} more once it's ${maturityMinutes()} minutes old` : ''}`);
+  const tx = { from: toB64(key.spki), to: p.to, amount: p.amount, fee: FEE, nonce: a.nonce, memo: cleanText(p.memo, RULES.maxMemo) };
+  const payload = enc.encode(JSON.stringify([RULES.chainId, tx.from, tx.to, tx.amount, tx.fee, tx.nonce, tx.memo]));
+  const txid = toHex(sha256(payload));
+  // From here until the payment is noted nothing waits, so no other open page can sign one in between.
+  const open = book.open(a.nonce, txid);
+  if (open.length && yes !== keyOf(open, txid)) throw Object.assign(new Error('another payment is still open'), { open, shown, tx: { txid, nonce: tx.nonce } });
+  if (!open.length && yes?.includes('same ')) throw new Error('this node now counts the earlier payment, so this would be a second one. Press Pay again only if you want that');
+  tx.sig = toB64(ml_dsa65.sign(payload, key.secretKey));
+  if (p.txid !== txid) p.again = book.sent.some((t) => t.txid === txid); // signed before, on a page you left
+  p.txid = txid;
+  book.signed({ to: p.to, name: p.perk ? null : p.name, amount: p.amount, fee: FEE, memo: tx.memo, nonce: tx.nonce, txid, perk: !!p.perk, despite: open.map((t) => t.txid) });
+  const lost = (e) => { throw Object.assign(e, { lost: true }); };
+  const r = await fetch(at('/p2p/tx'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ tx }) }).catch(lost);
+  const body = await r.json().catch(() => ({}));
+  if (r.status >= 500) lost(new Error('no clear answer')); // perhaps a tunnel's own error page: the node may have the payment
+  if (!r.ok && body?.error !== 'transaction already known') {
+    book.mark([txid], { refused: true });
+    throw Object.assign(new Error(nodeSays(body?.error)), { refused: true });
+  }
+  return txid;
+}
+/** A payment is told once its page says so in front of you, not on a phone that's locked or showing something else. */
+let telling = null;
+function tellSent() {
+  if (screen !== 'done' || !telling || document.hidden) return;
+  book.mark([telling], { sent: true });
+  telling = null;
+}
 
 function done(p, txid) {
   screen = 'done';
+  telling = txid;
+  const again = p.again ? h('p', { class: 'center' }, 'This is the same payment you signed before, sent once more. It can only arrive once.') : null;
   if (p.perk) {
     show(
       h('div', { class: 'hero-ico' }, '🎟️'),
-      h('h1', { class: 'center' }, p.perk.reward),
+      h('h1', { class: 'center' }, 'Perk used'),
+      h('p', { class: 'center' }, theySay(p.perk)),
+      again,
       h('p', { class: 'center' }, `Show this to the staff at ${p.name ? '@' + p.name : 'the shop'}. Their till shows it as confirmed in about ${info.blockTime} seconds.`),
       h('p', { class: 'center mono small muted' }, `Perk ${p.perk.id} · ${txid.slice(0, 12)}…`),
       h('button', { class: 'btn primary', type: 'button', onclick: home }, 'Done'),
     );
+    tellSent();
     setTimeout(refresh, 1500);
     return;
   }
   show(
     h('div', { class: 'hero sent' }, heroCoin(184), h('span', { class: 'tick' }, icon('check'))),
-    h('h1', { class: 'center' }, `Sent ${fmt(p.amount)} ${tk()}`),
-    h('p', { class: 'center muted' }, `to ${p.name ? '@' + p.name : short(p.to)}. It confirms in about ${info.blockTime} seconds.`),
+    h('h1', { class: 'center' }, `Sent ${fmt(p.amount)} ${tk()}${p.again ? ' once more' : ''}`),
+    again,
+    h('p', { class: 'center muted' }, `to ${p.name ? '@' + p.name : short(p.to)}. It confirms in about ${info.blockTime} seconds.${waitNote(p.amount)} If they say it never came, look on another node before you pay again: both could arrive.`),
+    info.replaced ? h('p', { class: 'center' }, REPLACED) : null,
     h('p', { class: 'center mono small muted' }, `Payment ${txid.slice(0, 16)}…`),
     h('button', { class: 'btn primary', type: 'button', onclick: home }, 'Done'),
   );
+  tellSent();
   setTimeout(refresh, 1500);
 }
 
@@ -1163,7 +1434,9 @@ function settings() {
     h('div', { class: 'card stack' },
       h('h2', {}, 'Security'),
       h('button', { class: 'btn', type: 'button', onclick: () => askPin('Show recovery phrase', showWords) }, 'Show my 24 words'),
-      h('button', { class: 'btn', type: 'button', onclick: () => askPin('Change PIN', (entropy) => choosePin(entropy, settings, 2)) }, 'Change PIN'),
+      h('button', { class: 'btn', type: 'button', onclick: changeLock }, ownWords() ? 'Change passphrase' : 'Change PIN'),
+      h('p', { class: 'small muted' }, ownWords() ? 'Your passphrase also protects the wallet if someone copies what is saved here.' : 'A PIN only protects against someone picking up your phone. When you change it you can choose a passphrase, which is much stronger.'),
+      promises(),
     ),
     h('div', { class: 'card' },
       h('h2', {}, 'Where this wallet lives'),
@@ -1188,7 +1461,7 @@ function settings() {
 
 function askPin(title, then) {
   screen = 'askpin';
-  const pin = h('input', { class: 'pin', type: 'password', inputmode: 'numeric', autocomplete: 'off', maxlength: '12' });
+  const { input: pin, box } = lockField(ownWords());
   const err = h('div', { class: 'err' });
   const go = h('button', { class: 'btn primary', type: 'button', onclick: async () => {
     go.disabled = true;
@@ -1201,11 +1474,11 @@ function askPin(title, then) {
     } catch (e) {
       go.disabled = false;
       go.textContent = 'Continue';
-      err.textContent = e.message === 'wrong PIN' ? 'Wrong PIN.' : e.message;
+      err.textContent = e.message === 'wrong PIN' ? `Wrong ${lockName()}.` : e.message;
       pin.value = '';
     }
   } }, 'Continue');
-  show(head(title, settings, 2), h('label', {}, 'PIN', pin), err, go);
+  show(head(title, settings, 2), h('label', {}, LockName(), box), err, go);
   pin.focus();
 }
 
@@ -1215,7 +1488,7 @@ function showWords(entropy) {
   screen = 'words';
   show(
     head('Your 24 words', settings, 2),
-    h('div', { class: 'warnbox' }, 'Make sure nobody is looking. Anyone who sees these words can take your coins.'),
+    h('div', { class: 'warnbox' }, 'Make sure nobody is looking. Anyone who sees these words can take your coins, and nobody honest will ever ask for them.'),
     h('div', { class: 'words' }, words.map((w) => h('span', {}, w))),
     h('button', { class: 'btn primary', type: 'button', onclick: settings }, 'Hide them'),
   );
@@ -1227,13 +1500,16 @@ function removeWallet() {
   const err = h('div', { class: 'err' });
   show(
     head('Remove this wallet?', settings, 2),
-    h('div', { class: 'warnbox' }, h('b', {}, 'Only your 24 words can bring it back. '), `Any ${tk()} on it stays on the chain, but without the words nobody can ever spend it.`),
+    h('div', { class: 'warnbox' }, h('b', {}, 'Only your 24 words can bring it back. '), `Any ${tk()} on it stays on the chain, but without the words nobody can ever spend it. This also forgets which payments are still on their way, so check Activity first.`,
+      book.open().length ? ` These may still arrive: ${book.open().map(paidOut).join(', and ')}.` : ''),
     h('label', {}, 'Type REMOVE to confirm', conf),
     err,
     h('button', { class: 'btn danger', type: 'button', onclick: () => {
       if (conf.value.trim().toUpperCase() !== 'REMOVE') return (err.textContent = 'Type REMOVE to confirm.');
       if (mine.on) stopMining(); // it was mining for this wallet
       localStorage.removeItem(STORE);
+      localStorage.removeItem(LATER_KEY);
+      book.clear();
       acct = null; seenTx = null;
       toast('Removed from this phone');
       welcome();
@@ -1244,16 +1520,23 @@ function removeWallet() {
 // ---- start ------------------------------------------------------------------------------------------
 
 $('menuBtn').addEventListener('click', () => (screen === 'settings' ? home() : settings()));
-window.addEventListener('hashchange', () => { if (HOSTED && /node=/.test(location.hash)) start(); });
+// A node link may arrive while the wallet is open. Another page can send one too, so it never replaces a page you're in the middle of.
+const linkArrived = () => HOSTED && /node=/.test(location.hash);
+window.addEventListener('hashchange', () => {
+  if (!linkArrived()) return;
+  if (['home', 'settings', 'welcome', 'connect', 'confirmnode'].includes(screen) && !way.busy) return void start();
+  history.replaceState({ step: way.depth }, '', location.pathname + location.search); // the link may have made a step of its own
+  toast('A node link was opened. Finish here first, then open it again.', 5000);
+});
 
 // ---- connecting to a node (permanent home only) ---------------------------------------------------------
 
 /** True if `n` answers as a node of this coin. */
 async function tryNode(n) {
   try {
-    const r = await fetch(n + '/wallet/api/info', { cache: 'no-store', signal: AbortSignal.timeout(10_000) });
+    const r = await fetch(n + '/wallet/api/info', { cache: 'no-store', signal: limit(10_000) });
     const body = await r.json();
-    return r.ok && body?.chainId === HOME_CHAIN;
+    return r.ok && body?.chainId === RULES.chainId;
   } catch { return false; }
 }
 
@@ -1271,10 +1554,10 @@ function connectScreen(reason = '', from = null, depth = 0) {
     const here = way.page;
     const works = await tryNode(n);
     if (way.page !== here) return; // you went back meanwhile
-    if (works) { setNode(n); return start(); }
+    if (works) return confirmNode(n);
     go.disabled = false;
     go.textContent = 'Connect';
-    err.textContent = `That isn't a working ${HOME_CHAIN.split('-')[0]} node right now. Check the link, and that the PC running it is on.`;
+    err.textContent = `That isn't a working ${RULES.coin} node right now. Check the link, and that the PC running it is on.`;
   } }, 'Connect');
   go.className = 'btn';
   show(
@@ -1291,47 +1574,56 @@ function connectScreen(reason = '', from = null, depth = 0) {
   );
 }
 
+/** Every new node is asked about, the first one too: a link can come from anyone. */
 function confirmNode(n) {
+  if (n === node) return void start();
   screen = 'confirmnode';
   $('menuBtn').classList.add('hidden');
+  const now = node;
+  const yes = h('button', { class: 'btn primary', type: 'button', onclick: () => { setNode(n); start(); } }, now ? 'Switch' : 'Connect');
+  yes.disabled = true; // for a moment, in case this page came up under a finger meant for another button
+  setTimeout(() => { yes.disabled = false; }, 1200);
   show(
-    head('Switch node?'),
-    h('p', {}, 'This link connects your wallet to another node:'),
-    h('div', { class: 'addr-box mono' }, hostOf(n)),
-    h('p', { class: 'muted small' }, `Now: ${hostOf(node)}. Your keys stay on this phone either way: a node only shows balances and passes on payments you sign. Only switch to a node you trust.`),
-    h('button', { class: 'btn primary', type: 'button', onclick: () => { setNode(n); start(); } }, 'Switch'),
-    h('button', { class: 'btn', type: 'button', onclick: () => start() }, `Keep ${hostOf(node)}`),
+    head(now ? 'Switch node?' : 'Connect to this node?'),
+    h('p', {}, now ? 'You are about to connect your wallet to another node:' : 'You are about to connect this wallet to a node:'),
+    h('div', { class: 'addr-box mono host' }, hostOf(n)),
+    now ? h('p', { class: 'muted small' }, `Now: ${hostOf(now)}.`) : null,
+    h('div', { class: 'warnbox' }, h('b', {}, 'Did this come from the person who runs the node? '), "Say yes only if you scanned it from their screen, or they told you about it themselves. If the link just arrived in a message, check with them first."),
+    h('p', { class: 'muted small' }, 'Your keys stay on this phone either way. But a dishonest node can show you a wrong balance, payments that never happened, or the wrong address for a name.'),
+    yes,
+    h('button', { class: 'btn', type: 'button', onclick: () => start() }, now ? `Keep ${hostOf(now)}` : 'No, go back'),
   );
 }
 
 async function start() {
+  // Inside someone else's page, or opened by one: it could cover ours, or change it under your finger.
+  if ((window.top && window.top !== window.self) || window.opener) {
+    $('loading').textContent = 'For your safety the wallet only opens on a page of its own. Close this one, then open the wallet from its icon, your bookmark or the code on the PC.';
+    return;
+  }
   if (HOSTED) {
     const linked = nodeFromText(location.hash.slice(1));
     if (location.hash) history.replaceState(history.state, '', location.pathname + location.search);
     if (linked && linked !== node) {
-      if (!node || !loadStore()) setNode(linked);
-      else return confirmNode(linked);
+      return confirmNode(linked);
     }
     if (!node) return connectScreen();
   }
+  let told;
   try {
-    info = await get('/wallet/api/info');
+    told = await get('/wallet/api/info');
   } catch {
     if (HOSTED) return connectScreen(`Can't reach your node (${hostOf(node)}). If its link changed, scan its new code on the PC, or paste the new link.`);
     $('loading').textContent = "Can't reach the node. Check that it's running and open to the internet, then reload.";
     return;
   }
-  if (HOSTED && info?.chainId !== HOME_CHAIN) {
-    const other = String(info?.chainId ?? 'unknown');
+  if (told?.chainId !== RULES.chainId || told.addressPrefix !== ADDRESS_PREFIX) {
     info = null;
-    return connectScreen(`${hostOf(node)} runs a different coin (${other}). Connect to a ${HOME_CHAIN} node.`);
-  }
-  if (info?.addressPrefix !== ADDRESS_PREFIX) {
-    info = null;
-    if (HOSTED) return connectScreen(`${hostOf(node)} doesn't use ${ADDRESS_PREFIX} addresses, so it isn't a node this wallet can use.`);
-    $('loading').textContent = "This node doesn't use groat addresses, so this wallet can't use it.";
+    if (HOSTED) return connectScreen(`${hostOf(node)} runs a different coin, so this wallet can't use it. Connect to a ${RULES.coin} node.`);
+    $('loading').textContent = "This node runs a different coin, so this wallet can't use it.";
     return;
   }
+  info = { ...RULES, height: Number.isSafeInteger(told.height) && told.height >= 0 ? told.height : 0 };
   $('coinName').textContent = info.coin;
   document.title = `${info.coin} Pocket`;
   try { localStorage.setItem('groat.probe', '1'); localStorage.removeItem('groat.probe'); }

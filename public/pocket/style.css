@@ -31,7 +31,7 @@ button { font-family: inherit; cursor: pointer; }
 
 header.top { display: flex; align-items: center; justify-content: space-between; max-width: 520px; margin: 0 auto; padding: 12px 20px 4px; }
 .on-mine header.top, .on-play header.top, .on-receive header.top, .on-send header.top, .on-confirm header.top, .on-done header.top, .on-create header.top, .on-quiz header.top,
-.on-restore header.top, .on-pin header.top, .on-askpin header.top, .on-words header.top, .on-remove header.top, .on-settings header.top { display: none; }
+.on-restore header.top, .on-pin header.top, .on-askpin header.top, .on-moved header.top, .on-words header.top, .on-remove header.top, .on-settings header.top { display: none; }
 .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 17px; }
 .brand small { display: none; }
 .gem { width: 24px; height: 24px; flex: none; fill: var(--accent); }
@@ -70,6 +70,7 @@ main { max-width: 520px; margin: 0 auto; padding: 4px 20px 40px; }
 .addr .ico { width: 16px; height: 16px; }
 .addr:active { background: var(--raise); }
 .pending-note { color: var(--good); font-size: 14px; margin-top: 4px; }
+.pending-note.out { color: var(--muted); }
 
 /* Buttons */
 .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin-bottom: 30px; }
@@ -88,6 +89,7 @@ main { max-width: 520px; margin: 0 auto; padding: 4px 20px 40px; }
 .stack > * + * { margin-top: 10px; }
 .row2 { display: grid; grid-template-columns: 1fr auto; gap: 10px; align-items: center; }
 .row2 .btn { width: auto; min-height: 44px; margin-top: 6px; }
+.row2.even { grid-template-columns: auto 1fr; margin-top: 8px; }
 
 /* Panels and fields */
 .card { background: var(--panel); border-radius: 22px; padding: 20px; margin-bottom: 14px; }
@@ -100,6 +102,7 @@ input, textarea {
 ::placeholder { color: var(--dim); }
 textarea { min-height: 140px; font-family: var(--mono); font-size: 15px; resize: vertical; }
 input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 0; }
+input.phrase { font-size: 18px; }
 input.pin { font-size: 26px; letter-spacing: .4em; text-align: center; font-family: var(--mono); }
 .sum input { font-size: 34px; font-weight: 700; letter-spacing: -.03em; padding: 10px 15px; }
 .err { color: var(--bad); font-size: 14px; min-height: 20px; margin: 6px 0; }
@@ -110,6 +113,14 @@ input.pin { font-size: 26px; letter-spacing: .4em; text-align: center; font-fami
 .words span::before { counter-increment: w; content: counter(w) " "; color: var(--dim); font-size: 12px; }
 .warnbox { background: rgba(251,191,36,.1); border-radius: 16px; padding: 14px 16px; font-size: 14.5px; margin: 12px 0; }
 .warnbox b { color: var(--warn); }
+.warnbox p:last-child, .stopbox p:last-child { margin: 0; }
+.promises p { margin: 0 0 8px; }
+.stopbox { background: rgba(251,113,133,.16); border: 1px solid var(--bad); border-radius: 16px; padding: 14px 16px; font-size: 14.5px; margin: 12px 0; }
+.stopbox h2, .stopbox b { color: var(--bad); }
+.host { font-size: 16px; }
+.groups { word-break: normal; }
+.btn.gap { margin-bottom: 12px; }
+.or { margin-top: 18px; }
 .tipbox { background: rgba(96,165,250,.12); border-radius: 16px; padding: 14px 16px; font-size: 14px; line-height: 1.45; margin: 4px 0 14px; }
 
 .qr { display: block; width: 100%; max-width: 290px; margin: 4px auto 16px; border-radius: 20px; background: #fff; padding: 10px; }
@@ -123,6 +134,11 @@ h2 + .tx { border-top: 0; }
 .tx .mid { flex: 1; min-width: 0; }
 .tx .who { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tx .memo { color: var(--muted); font-size: 13.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tx [dir=auto], .sheet-row [dir=auto] { unicode-bidi: isolate; }
+.tx .hid, .sec > .hid { display: block; color: var(--muted); font-size: 13.5px; padding: 6px 0; border: 0; background: none; text-align: left; text-decoration: underline; white-space: normal; }
+.tx .open { white-space: normal; overflow-wrap: anywhere; }
+.tx .open small { display: block; color: var(--warn); }
+.caution { color: var(--warn); }
 .tx .val { font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; text-align: right; }
 .tx .val small { display: block; color: var(--muted); font-weight: 400; font-size: 13px; }
 .in { color: var(--good); }
