@@ -21,6 +21,7 @@
     "checkpoints": "node --no-warnings src/checkpoints.ts",
     "icons": "node --no-warnings src/icons.ts",
     "share": "node --no-warnings src/share.ts",
+    "release": "node --no-warnings src/release-tool.ts",
     "pocket-site": "node --no-warnings src/pocket-site.ts",
     "install-app": "node --no-warnings src/install.ts"
   },
